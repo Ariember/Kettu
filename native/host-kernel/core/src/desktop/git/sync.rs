@@ -13,6 +13,7 @@ use std::path::Path;
 
 const INVALID_REQUEST: &str = "invalid_request";
 const OPERATION_RESTRICTED: &str = "operation_restricted";
+const REQUEST_FAILED: &str = "request_failed";
 const MAX_PUSH_TAGS: usize = 200;
 const MAX_TAG_NAME_LENGTH: usize = 250;
 const UNPUSHED_COMMIT_LIMIT: usize = 1_000;
@@ -134,7 +135,7 @@ where
         "pull" => prepare_pull(root, data, old, fresh, ops),
         "push" => prepare_push(root, data, old, fresh, &ops.safe),
         "publishBranch" => prepare_publish_branch(root, data, old, fresh, branches, ops),
-        _ => Err(super::HOST),
+        _ => Err(INVALID_REQUEST),
     }
 }
 
@@ -206,7 +207,7 @@ where
         return Err(OPERATION_RESTRICTED);
     }
     if branch.starts_with('-') || !(ops.safe)(branch) {
-        return Err(super::HOST);
+        return Err(OPERATION_RESTRICTED);
     }
 
     let config_raw = (ops.run)(root, &["config", "-z", "--list"])?;
@@ -224,7 +225,7 @@ where
         ]
     } else {
         // Branch was pushed without -u: upstream was inferred from refs/remotes/<remote>/<branch>.
-        let push = fresh_s.push.as_ref().ok_or(super::HOST)?;
+        let push = fresh_s.push.as_ref().ok_or(OPERATION_RESTRICTED)?;
         if !push.allowed
             || push.remote == "."
             || format!("{}/{}", push.remote, push.branch) != upstream
@@ -232,7 +233,7 @@ where
             || !is_valid_tag_name(push.branch)
             || !(ops.safe)(push.branch)
         {
-            return Err(super::HOST);
+            return Err(OPERATION_RESTRICTED);
         }
         vec![
             "pull".to_owned(),
@@ -403,9 +404,9 @@ where
         Some(_) => return Err(INVALID_REQUEST),
     };
     if !root.is_absolute() {
-        return Err(super::HOST);
+        return Err(OPERATION_RESTRICTED);
     }
-    let st = parse_status(status, true)?;
+    let st = parse_status(status)?;
     if remote == "." || !known_remote(&st, branches, remote) {
         return Err(OPERATION_RESTRICTED);
     }
@@ -416,7 +417,7 @@ where
         return Ok(json!({ "tags": [] }));
     }
     if !is_valid_tag_name(local_branch) || !(ops.safe)(local_branch) {
-        return Err(super::HOST);
+        return Err(OPERATION_RESTRICTED);
     }
     let remote_branch = req_branch.unwrap_or(local_branch);
 
@@ -529,9 +530,9 @@ where
     S: Fn(&str) -> bool,
 {
     if !root.is_absolute() {
-        return Err(super::HOST);
+        return Err(OPERATION_RESTRICTED);
     }
-    let st = parse_status(status, false)?;
+    let st = parse_status(status)?;
     let (Some(local_branch), Some(_oid)) = (st.branch, st.oid) else {
         return Err(OPERATION_RESTRICTED);
     };
@@ -663,50 +664,44 @@ fn opt_str<'a>(obj: &'a Map<String, Value>, key: &str) -> Result<Option<&'a str>
     match obj.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) => Ok(Some(s.as_str())),
-        Some(_) => Err(super::HOST),
+        Some(_) => Err(REQUEST_FAILED),
     }
 }
 
-fn parse_status(value: &Value, allow_subfolder: bool) -> Result<ParsedStatus<'_>, &'static str> {
-    let obj = value.as_object().ok_or(super::HOST)?;
+fn parse_status(value: &Value) -> Result<ParsedStatus<'_>, &'static str> {
+    let obj = value.as_object().ok_or(REQUEST_FAILED)?;
     match obj.get("kind").and_then(Value::as_str) {
         Some("repo") => {}
         Some("empty" | "stale") => return Err(OPERATION_RESTRICTED),
-        _ => return Err(super::HOST),
-    }
-    if !allow_subfolder
-        && obj.contains_key("workspacePrefix")
-        && !matches!(opt_str(obj, "workspacePrefix")?, None | Some(""))
-    {
-        return Err(super::HOST);
+        _ => return Err(REQUEST_FAILED),
     }
     let branch = match opt_str(obj, "branch")? {
         None => None,
         Some(s) if !s.is_empty() => Some(s),
-        Some(_) => return Err(super::HOST),
+        Some(_) => return Err(REQUEST_FAILED),
     };
     let default_branch = match opt_str(obj, "defaultBranch")? {
         None => None,
         Some(s) if !s.is_empty() => Some(s),
-        Some(_) => return Err(super::HOST),
+        Some(_) => return Err(REQUEST_FAILED),
     };
     let oid = opt_str(obj, "oid")?;
     if oid.is_some_and(|s| !super::is_oid(s)) {
-        return Err(super::HOST);
+        return Err(REQUEST_FAILED);
     }
     let detached = obj
         .get("detached")
         .and_then(Value::as_bool)
-        .ok_or(super::HOST)?;
+        .ok_or(REQUEST_FAILED)?;
     let op_active = match opt_str(obj, "operation")? {
         None => false,
         Some(s) if !s.is_empty() => true,
-        Some(_) => return Err(super::HOST),
+        Some(_) => return Err(REQUEST_FAILED),
     };
     let conflicts = obj
         .get("conflicts")
         .and_then(Value::as_u64)
-        .ok_or(super::HOST)?;
+        .ok_or(REQUEST_FAILED)?;
 
     let upstream = match obj.get("upstream") {
         None | Some(Value::Null) => None,
@@ -715,19 +710,22 @@ fn parse_status(value: &Value, allow_subfolder: bool) -> Result<ParsedStatus<'_>
                 .get("name")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
-                .ok_or(super::HOST)?;
-            let ahead = up.get("ahead").and_then(Value::as_u64).ok_or(super::HOST)?;
+                .ok_or(REQUEST_FAILED)?;
+            let ahead = up
+                .get("ahead")
+                .and_then(Value::as_u64)
+                .ok_or(REQUEST_FAILED)?;
             let behind = up
                 .get("behind")
                 .and_then(Value::as_u64)
-                .ok_or(super::HOST)?;
+                .ok_or(REQUEST_FAILED)?;
             Some(UpstreamInfo {
                 name,
                 ahead,
                 behind,
             })
         }
-        Some(_) => return Err(super::HOST),
+        Some(_) => return Err(REQUEST_FAILED),
     };
 
     let remote_name = match obj.get("remote") {
@@ -735,9 +733,9 @@ fn parse_status(value: &Value, allow_subfolder: bool) -> Result<ParsedStatus<'_>
         Some(Value::Object(rem)) => match opt_str(rem, "name")? {
             None => None,
             Some(s) if !s.is_empty() => Some(s),
-            Some(_) => return Err(super::HOST),
+            Some(_) => return Err(REQUEST_FAILED),
         },
-        Some(_) => return Err(super::HOST),
+        Some(_) => return Err(REQUEST_FAILED),
     };
 
     let push = match obj.get("push") {
@@ -748,20 +746,20 @@ fn parse_status(value: &Value, allow_subfolder: bool) -> Result<ParsedStatus<'_>
                     .get("remote")
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
-                    .ok_or(super::HOST)?;
+                    .ok_or(REQUEST_FAILED)?;
                 let branch = p
                     .get("branch")
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
-                    .ok_or(super::HOST)?;
+                    .ok_or(REQUEST_FAILED)?;
                 let set_upstream = p
                     .get("setUpstream")
                     .and_then(Value::as_bool)
-                    .ok_or(super::HOST)?;
+                    .ok_or(REQUEST_FAILED)?;
                 let allowed = match p.get("allowed") {
                     None => true,
                     Some(Value::Bool(flag)) => *flag,
-                    Some(_) => return Err(super::HOST),
+                    Some(_) => return Err(REQUEST_FAILED),
                 };
                 Some(PushInfo {
                     remote,
@@ -771,9 +769,9 @@ fn parse_status(value: &Value, allow_subfolder: bool) -> Result<ParsedStatus<'_>
                 })
             }
             Some("otherName" | "noRemote" | "unknownRemote" | "localUpstream") => None,
-            _ => return Err(super::HOST),
+            _ => return Err(REQUEST_FAILED),
         },
-        Some(_) => return Err(super::HOST),
+        Some(_) => return Err(REQUEST_FAILED),
     };
 
     Ok(ParsedStatus {
@@ -795,10 +793,10 @@ fn validate_status_pair<'a>(
     allow_blocked: bool,
 ) -> Result<(ParsedStatus<'a>, ParsedStatus<'a>), &'static str> {
     if !root.is_absolute() {
-        return Err(super::HOST);
+        return Err(OPERATION_RESTRICTED);
     }
-    let old_s = parse_status(old, false)?;
-    let fresh_s = parse_status(fresh, false)?;
+    let old_s = parse_status(old)?;
+    let fresh_s = parse_status(fresh)?;
     if (!allow_blocked && (old_s.blocked || fresh_s.blocked))
         || old_s.oid != fresh_s.oid
         || old_s.branch != fresh_s.branch

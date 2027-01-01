@@ -894,7 +894,7 @@ fn push_tags_mock_handles_ls_remote_errors_pattern_cap_and_redaction() {
         "branch": "main"
     });
 
-    // Non-HOST ls-remote failure degrades cleanly to empty tags.
+    // Any ls-remote failure degrades cleanly to empty tags.
     let degraded = push_tags_with(
         root,
         &req,
@@ -917,41 +917,18 @@ fn push_tags_mock_handles_ls_remote_errors_pattern_cap_and_redaction() {
     .expect("degraded empty list");
     assert_eq!(degraded, json!({ "tags": [] }));
 
-    // Any ls-remote failure (including HOST from command::run on non-zero exit)
-    // degrades cleanly to empty tags, while local config/ref errors still propagate.
-    let degraded_host = push_tags_with(
-        root,
-        &req,
-        &st,
-        None,
-        SyncOps {
-            run: |_: &Path, args: &[&str]| match args[0] {
-                "config" => Ok("remote.origin.url\nhttps://example.com/r.git\0".to_owned()),
-                "for-each-ref" if args.last() == Some(&"refs/tags") => {
-                    Ok(format!("refs/tags/v1.0.0\0commit\0{OID_A}\0\0\n"))
-                }
-                "for-each-ref" => Ok("refs/remotes/origin/main\0commit\n".to_owned()),
-                "rev-list" => Ok(format!("{OID_A}\n")),
-                "ls-remote" => Err(super::super::HOST),
-                _ => panic!("unexpected {args:?}"),
-            },
-            safe: safe_ok,
-        },
-    )
-    .expect("degraded empty list on ls-remote error");
-    assert_eq!(degraded_host, json!({ "tags": [] }));
-
+    // Local config/ref errors still propagate as request_failed.
     let config_err = push_tags_with(
         root,
         &req,
         &st,
         None,
         SyncOps {
-            run: |_: &Path, _: &[&str]| Err(super::super::HOST),
+            run: |_: &Path, _: &[&str]| Err(REQUEST_FAILED),
             safe: safe_ok,
         },
     );
-    assert_eq!(config_err, Err(super::super::HOST));
+    assert_eq!(config_err, Err(REQUEST_FAILED));
 
     // Over 50 tag candidates omits explicit ls-remote patterns and skips unsafe tags.
     let mut many_tags = String::new();
@@ -1655,18 +1632,16 @@ fn push_tags_allows_subfolder_workspace_status_while_writes_delegate() {
         "version": 1,
         "remote": "origin"
     });
-    assert_eq!(
-        err_code(prepare_with(
-            root,
-            &fetch_req,
-            &sub_write_status,
-            &sub_write_status,
-            None,
-            SyncOps {
-                run: unused_run,
-                safe: safe_ok
-            },
-        )),
-        "needs_host"
-    );
+    let sub_plan = ok_plan(prepare_with(
+        root,
+        &fetch_req,
+        &sub_write_status,
+        &sub_write_status,
+        None,
+        SyncOps {
+            run: unused_run,
+            safe: safe_ok,
+        },
+    ));
+    assert_eq!(sub_plan.args, vec!["fetch", "--prune"]);
 }

@@ -14,7 +14,7 @@ use super::parse::{
     AuthorBatchEntry, parse_author_batch, parse_commit_header, parse_incoming_log,
     parse_name_status_with_numstat, utf16_len, valid_pane_path_structural,
 };
-use super::{HOST, History, INVALID_REQUEST, LIST_BUDGET};
+use super::{History, INVALID_REQUEST, LIST_BUDGET, REQUEST_FAILED};
 
 const INCOMING_LOG_LIMIT: &str = "20";
 const MAX_CO_AUTHORS_PER_COMMIT: usize = 8;
@@ -29,13 +29,13 @@ pub(super) fn sanitize_display<S: Fn(&str) -> bool>(
             .chars()
             .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
         {
-            return Err(HOST);
+            return Err(REQUEST_FAILED);
         }
         Ok(redact(text))
     } else if safe(text) {
         Ok(text.to_owned())
     } else {
-        Err(HOST)
+        Err(REQUEST_FAILED)
     }
 }
 
@@ -108,7 +108,7 @@ where
         ],
     )?;
 
-    let header = parse_commit_header(&header_raw, is_oid).ok_or(HOST)?;
+    let header = parse_commit_header(&header_raw, is_oid).ok_or(REQUEST_FAILED)?;
     if header.oid != oid {
         return Err(INVALID_REQUEST);
     }
@@ -183,7 +183,7 @@ fn project_files_for_pane<S: Fn(&str) -> bool>(
             continue;
         }
         if !safe(&file.path) || file.old_path.as_deref().is_some_and(|old| !safe(old)) {
-            return Err(HOST);
+            return Err(REQUEST_FAILED);
         }
         let cost = utf16_len(&file.path) + file.old_path.as_deref().map_or(0, utf16_len) + 100;
         budget -= cost as isize;
@@ -238,7 +238,7 @@ where
     };
 
     if !is_safe_incoming_ref(target_ref) || !safe(target_ref) {
-        return Err(HOST);
+        return Err(REQUEST_FAILED);
     }
 
     let range = format!("HEAD..{target_ref}");

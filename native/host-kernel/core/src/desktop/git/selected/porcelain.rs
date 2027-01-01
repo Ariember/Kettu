@@ -4,7 +4,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
 use super::fs_guard::same_depth_may_alias;
-use super::{HOST, OPERATION_RESTRICTED};
+use super::{OPERATION_RESTRICTED, REQUEST_FAILED};
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct OrdinaryEntry<'a> {
@@ -68,12 +68,6 @@ impl<'a> PorcelainState<'a> {
         }
         out
     }
-
-    pub(super) fn has_live_entry(&self, path: &str) -> bool {
-        self.entry_count_by_path.get(path).copied().unwrap_or(0) > 0
-            || self.active_paths.contains(&path)
-            || self.rename_orig_paths.contains(&path)
-    }
 }
 
 pub(super) fn is_regular_mode(mode: &str) -> bool {
@@ -116,7 +110,7 @@ pub(super) fn parse_porcelain<'a>(
             b'1' => {
                 let p: Vec<&str> = rec.splitn(9, ' ').collect();
                 if p.len() != 9 || p[0] != "1" || p[8].is_empty() {
-                    return Err(HOST);
+                    return Err(REQUEST_FAILED);
                 }
                 let path = p[8];
                 let entry = OrdinaryEntry {
@@ -143,9 +137,12 @@ pub(super) fn parse_porcelain<'a>(
             b'2' => {
                 let p: Vec<&str> = rec.splitn(10, ' ').collect();
                 if p.len() != 10 || p[0] != "2" || p[9].is_empty() {
-                    return Err(HOST);
+                    return Err(REQUEST_FAILED);
                 }
-                let orig = iter.next().filter(|s| !s.is_empty()).ok_or(HOST)?;
+                let orig = iter
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .ok_or(REQUEST_FAILED)?;
                 let path = p[9];
                 let entry = RenameEntry {
                     xy: p[1],
@@ -171,10 +168,13 @@ pub(super) fn parse_porcelain<'a>(
             }
             b'u' => return Err(OPERATION_RESTRICTED),
             b'?' => {
-                let raw_path = rec.get(2..).filter(|s| !s.is_empty()).ok_or(HOST)?;
+                let raw_path = rec
+                    .get(2..)
+                    .filter(|s| !s.is_empty())
+                    .ok_or(REQUEST_FAILED)?;
                 if let Some(dir) = raw_path.strip_suffix('/') {
                     if dir.is_empty() {
-                        return Err(HOST);
+                        return Err(REQUEST_FAILED);
                     }
                     untracked_dirs.insert(dir);
                     active_paths.push(dir);
@@ -191,15 +191,15 @@ pub(super) fn parse_porcelain<'a>(
                     .get(2..)
                     .map(|s| s.trim_end_matches('/'))
                     .filter(|s| !s.is_empty())
-                    .ok_or(HOST)?;
+                    .ok_or(REQUEST_FAILED)?;
                 active_paths.push(path);
             }
-            _ => return Err(HOST),
+            _ => return Err(REQUEST_FAILED),
         }
     }
 
     let (Some(oid), Some(head)) = (live_oid, live_head) else {
-        return Err(HOST);
+        return Err(REQUEST_FAILED);
     };
     let (live_branch, live_detached) = if head == "(detached)" {
         (None, true)

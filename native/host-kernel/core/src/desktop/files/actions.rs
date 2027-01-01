@@ -577,7 +577,7 @@ pub(super) fn handle_reveal_with_executor<E: TrashExecutor + ?Sized>(
         roots::resolve_target_root(profile, base, workspace_root, project, body.get("root"))?;
     let rel = require_safe_path(body, "path")?;
     if !allow_local {
-        return Err("needs_host");
+        return Err("operation_restricted");
     }
     let canonical_root = validate_root(&target_root)?;
     let resolved = resolve_strict(&canonical_root, rel, true, false)?;
@@ -625,7 +625,7 @@ pub(super) fn handle_open_with_executor<E: TrashExecutor + ?Sized>(
         roots::resolve_target_root(profile, base, workspace_root, project, body.get("root"))?;
     let rel = require_safe_path(body, "path")?;
     if !allow_local {
-        return Err("needs_host");
+        return Err("operation_restricted");
     }
     let canonical_root = validate_root(&target_root)?;
     let resolved = resolve_strict(&canonical_root, rel, false, true)?;
@@ -664,7 +664,7 @@ pub(super) fn handle_reveal_outside_with_executor<E: TrashExecutor + ?Sized>(
         .filter(|p| safe_outside_path(p))
         .ok_or("invalid_path")?;
     if !allow_local {
-        return Err("needs_host");
+        return Err("operation_restricted");
     }
     let stat = stat_outside_path(raw, home_override)?.ok_or("not_found")?;
     let valid = validate_local_action_path(&stat.path).ok_or("operation_restricted")?;
@@ -712,7 +712,7 @@ pub(super) fn handle_open_outside_with_executor<E: TrashExecutor + ?Sized>(
         .filter(|p| safe_outside_path(p))
         .ok_or("invalid_path")?;
     if !allow_local {
-        return Err("needs_host");
+        return Err("operation_restricted");
     }
     let stat = stat_outside_path(raw, home_override)?.ok_or("not_found")?;
     if stat.kind != "file" {
@@ -984,53 +984,52 @@ pub(super) fn handle_file_history(
             "isRepo": false,
         }));
     };
-    if repo.workspace_prefix.is_some() {
-        // Subdirectory workspace inside an outer repository delegates to host for exact path translation.
-        return Err("needs_host");
-    }
+    let git_cwd = &repo.canon_repo;
+    let prefix_slash = repo.workspace_prefix.as_deref().map(|p| format!("{p}/"));
 
-    let has_head = git_read::run_git_ro_status(
-        &canonical_root.path,
-        &["rev-parse", "--verify", "HEAD"],
-        false,
-    )?
-    .code
+    let has_head = git_read::run_git_ro_status(git_cwd, &["rev-parse", "--verify", "HEAD"], false)?
+        .code
         == Some(0);
 
     let scan_limit = (limit * 3).max(20).min(40);
     let max_count_arg = format!("-n{}", scan_limit + 1);
     let skip_arg = format!("--skip={skip}");
-    let log_args: Vec<&str> = if has_head {
-        vec![
-            "log",
-            "--branches",
-            "--remotes",
-            "--tags",
-            "HEAD",
-            "--date-order",
-            "--no-show-signature",
-            "--encoding=UTF-8",
-            "--format=%x1e%H%x00%an%x00%at%x00%s",
-            &max_count_arg,
-            &skip_arg,
-            "--",
-        ]
-    } else {
-        vec![
-            "log",
-            "--branches",
-            "--remotes",
-            "--tags",
-            "--date-order",
-            "--no-show-signature",
-            "--encoding=UTF-8",
-            "--format=%x1e%H%x00%an%x00%at%x00%s",
-            &max_count_arg,
-            &skip_arg,
-            "--",
-        ]
-    };
-    let log_out = git_read::run_git_ro_status(&canonical_root.path, &log_args, false)?;
+    let log_args: Vec<&str> = vec![
+        "log",
+        "--branches",
+        "--remotes",
+        "--tags",
+        "--date-order",
+        "--no-show-signature",
+        "--encoding=UTF-8",
+        "--format=%x1e%H%x00%an%x00%at%x00%s",
+        &max_count_arg,
+        &skip_arg,
+        "--",
+    ];
+    let log_args_with_head: Vec<&str> = vec![
+        "log",
+        "--branches",
+        "--remotes",
+        "--tags",
+        "HEAD",
+        "--date-order",
+        "--no-show-signature",
+        "--encoding=UTF-8",
+        "--format=%x1e%H%x00%an%x00%at%x00%s",
+        &max_count_arg,
+        &skip_arg,
+        "--",
+    ];
+    let log_out = git_read::run_git_ro_status(
+        git_cwd,
+        if has_head {
+            &log_args_with_head
+        } else {
+            &log_args
+        },
+        false,
+    )?;
 
     if log_out.code != Some(0) {
         if !has_head {
@@ -1041,7 +1040,7 @@ pub(super) fn handle_file_history(
                 "isRepo": true,
             }));
         }
-        return Err("needs_host");
+        return Err("request_failed");
     }
 
     let mut graph_commits = parse_graph_log(&log_out.stdout);
@@ -1051,7 +1050,10 @@ pub(super) fn handle_file_history(
     }
 
     let mut commits: Vec<Value> = Vec::new();
-    let mut tracked_path = rel_path.to_owned();
+    let mut tracked_path = match &prefix_slash {
+        Some(prefix) => format!("{prefix}{rel_path}"),
+        None => rel_path.to_owned(),
+    };
     let mut consumed = 0usize;
 
     for entry in &graph_commits {
@@ -1061,7 +1063,7 @@ pub(super) fn handle_file_history(
         consumed += 1;
 
         let names_out = git_read::run_git_ro_status(
-            &canonical_root.path,
+            git_cwd,
             &[
                 "show",
                 "--no-show-signature",
@@ -1080,7 +1082,7 @@ pub(super) fn handle_file_history(
             continue;
         }
         let numstat_out = git_read::run_git_ro_status(
-            &canonical_root.path,
+            git_cwd,
             &[
                 "show",
                 "--no-show-signature",
@@ -1110,18 +1112,36 @@ pub(super) fn handle_file_history(
         if !is_safe_path(&matched.path) {
             continue;
         }
-        let old_path = matched.old_path.filter(|p| is_safe_path(p));
+        let raw_old_path = matched.old_path.filter(|p| is_safe_path(p));
         let subject =
             redact_log_text(safe_display_text(&entry.subject, 512).unwrap_or("(no subject)"));
         let author_name =
             redact_log_text(safe_display_text(&entry.author_name, 160).unwrap_or("Unknown"));
         let short_oid = &entry.oid[..entry.oid.len().min(7)];
 
-        if let Some(ref old) = old_path
+        if let Some(ref old) = raw_old_path
             && matched.path == tracked_path
         {
             tracked_path = old.clone();
         }
+
+        let display_path = match &prefix_slash {
+            Some(prefix) => matched
+                .path
+                .strip_prefix(prefix)
+                .filter(|p| is_safe_path(p))
+                .map(str::to_owned)
+                .unwrap_or_else(|| matched.path.clone()),
+            None => matched.path.clone(),
+        };
+        let display_old_path = raw_old_path.map(|old| match &prefix_slash {
+            Some(prefix) => old
+                .strip_prefix(prefix)
+                .filter(|p| is_safe_path(p))
+                .map(str::to_owned)
+                .unwrap_or(old),
+            None => old,
+        });
 
         commits.push(json!({
             "oid": entry.oid,
@@ -1130,8 +1150,8 @@ pub(super) fn handle_file_history(
             "authorName": author_name,
             "authoredAt": entry.authored_at,
             "status": matched.status,
-            "path": matched.path,
-            "oldPath": old_path,
+            "path": display_path,
+            "oldPath": display_old_path,
             "insertions": matched.insertions,
             "deletions": matched.deletions,
         }));

@@ -1,25 +1,29 @@
-//! Native local Git context builders for `commitMessage` and `prDraft`.
+//! Native local Git context builders and lightweight model execution for
+//! `commitMessage` and `prDraft`.
 //!
-//! Mirrors the desktop request validation and Git context collection chains in
-//! `native/desktop/preview/live-git.ts`, `src/agent-host/git/service.ts`,
-//! `src/agent-host/git/commit-context.ts`, and
-//! `src/agent-host/git/pull-request-context.ts`.
-//!
-//! Pure read-only context construction: never invokes mutating Git commands or
-//! language models. Unsupported encodings, attributes, symlinked files, or
-//! malformed repository state return `Err(super::HOST)` before any side effect.
+//! Mirrors the desktop request validation, Git context collection, and model
+//! generation chains in `native/desktop/preview/live-git.ts`,
+//! `src/agent-host/git/service.ts`, `src/agent-host/git/commit-context.ts`,
+//! `src/agent-host/git/pull-request-context.ts`,
+//! `src/agent-host/commit-message.ts`, and
+//! `src/agent-host/pull-request-draft.ts`.
 
 mod commit;
+mod generate;
 mod pull_request;
 
-use serde_json::{Map, Value};
+pub(super) use generate::{generate_commit_message, generate_pr_draft};
+
+use serde_json::Value;
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
 const INVALID_REQUEST: &str = "invalid_request";
+const OPERATION_RESTRICTED: &str = "operation_restricted";
+const PROJECT_UNAVAILABLE: &str = "project_unavailable";
 const REQUEST_FAILED: &str = "request_failed";
-const HOST: &str = super::HOST;
+const AGENT_UNAVAILABLE: &str = "agent_unavailable";
 
 const MAX_PATH_U16: usize = 4_096;
 const MAX_SEGMENT_U16: usize = 255;
@@ -76,7 +80,7 @@ where
         Some("prDraft") => {
             pull_request::build(root, status, data, run_git, safe_text, check_fields, is_oid)
         }
-        _ => Err(HOST),
+        _ => Err(INVALID_REQUEST),
     }
 }
 
@@ -84,14 +88,6 @@ struct CanonicalRoot {
     path: PathBuf,
     #[cfg(unix)]
     dev: u64,
-}
-
-fn has_workspace_prefix(status: &Map<String, Value>) -> Result<bool, &'static str> {
-    match status.get("workspacePrefix") {
-        None | Some(Value::Null) => Ok(false),
-        Some(Value::String(prefix)) => Ok(!prefix.is_empty()),
-        Some(_) => Err(HOST),
-    }
 }
 
 fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
@@ -125,23 +121,23 @@ fn is_gone_error(err: &io::Error) -> bool {
 }
 
 fn validate_repo_root(root: &Path) -> Result<CanonicalRoot, &'static str> {
-    let raw = root.to_str().ok_or(HOST)?;
+    let raw = root.to_str().ok_or(OPERATION_RESTRICTED)?;
     if raw.is_empty()
         || raw.chars().any(char::is_control)
         || !root.is_absolute()
         || root.components().any(|c| matches!(c, Component::ParentDir))
     {
-        return Err(HOST);
+        return Err(OPERATION_RESTRICTED);
     }
     if cfg!(windows) {
         let stripped = match raw.strip_prefix(r"\\?\") {
             Some(rest) if rest.len() >= 3 => {
                 if rest.len() >= 5 && rest.as_bytes()[..5].eq_ignore_ascii_case(b"pipe\\") {
-                    return Err(HOST);
+                    return Err(OPERATION_RESTRICTED);
                 }
                 rest
             }
-            Some(_) => return Err(HOST),
+            Some(_) => return Err(OPERATION_RESTRICTED),
             None => raw,
         };
         let b = stripped.as_bytes();
@@ -154,25 +150,38 @@ fn validate_repo_root(root: &Path) -> Result<CanonicalRoot, &'static str> {
                 && b[1] == b':'
                 && matches!(b[2], b'\\' | b'/'))
         {
-            return Err(HOST);
+            return Err(OPERATION_RESTRICTED);
         }
     } else if !raw.starts_with('/') {
-        return Err(HOST);
+        return Err(OPERATION_RESTRICTED);
     }
 
-    let raw_meta = fs::symlink_metadata(root).map_err(|_| HOST)?;
+    let raw_meta = fs::symlink_metadata(root).map_err(|err| {
+        if is_gone_error(&err) {
+            PROJECT_UNAVAILABLE
+        } else {
+            REQUEST_FAILED
+        }
+    })?;
     if !raw_meta.is_dir() || is_symlink_or_reparse(&raw_meta) {
-        return Err(HOST);
+        return Err(OPERATION_RESTRICTED);
     }
-    let canonical = fs::canonicalize(root).map_err(|_| HOST)?;
-    let meta = fs::symlink_metadata(&canonical).map_err(|_| HOST)?;
+    let canonical = fs::canonicalize(root).map_err(|err| {
+        if is_gone_error(&err) {
+            PROJECT_UNAVAILABLE
+        } else {
+            REQUEST_FAILED
+        }
+    })?;
+    let meta = fs::symlink_metadata(&canonical).map_err(|_| REQUEST_FAILED)?;
     if !meta.is_dir() || is_symlink_or_reparse(&meta) {
-        return Err(HOST);
+        return Err(OPERATION_RESTRICTED);
     }
     // Require a direct `.git` directory or linked-worktree gitfile.
-    let git_meta = fs::symlink_metadata(canonical.join(".git")).map_err(|_| HOST)?;
+    let git_meta =
+        fs::symlink_metadata(canonical.join(".git")).map_err(|_| OPERATION_RESTRICTED)?;
     if is_symlink_or_reparse(&git_meta) || (!git_meta.is_dir() && !git_meta.is_file()) {
-        return Err(HOST);
+        return Err(OPERATION_RESTRICTED);
     }
     #[cfg(unix)]
     let dev = {
@@ -406,7 +415,7 @@ mod tests {
     }
 
     #[test]
-    fn context_with_delegates_unknown_actions_and_enforces_fields() {
+    fn context_with_rejects_unknown_actions_and_enforces_fields() {
         let root = if cfg!(windows) {
             Path::new(r"C:\nonexistent")
         } else {
@@ -419,12 +428,12 @@ mod tests {
                 root,
                 &st,
                 &unknown,
-                &|_, _| Err(HOST),
+                &|_, _| Err(REQUEST_FAILED),
                 &always_safe,
                 &test_fields,
                 &test_is_oid
             ),
-            Err(HOST)
+            Err(INVALID_REQUEST)
         );
 
         let extra_commit = json!({
@@ -439,7 +448,7 @@ mod tests {
                 root,
                 &st,
                 &extra_commit,
-                &|_, _| Err(HOST),
+                &|_, _| Err(REQUEST_FAILED),
                 &always_safe,
                 &test_fields,
                 &test_is_oid
@@ -459,7 +468,7 @@ mod tests {
                 root,
                 &st,
                 &extra_pr,
-                &|_, _| Err(HOST),
+                &|_, _| Err(REQUEST_FAILED),
                 &always_safe,
                 &test_fields,
                 &test_is_oid

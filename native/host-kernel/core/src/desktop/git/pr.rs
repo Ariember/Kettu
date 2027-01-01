@@ -7,7 +7,7 @@
 
 mod merge;
 mod model;
-mod remote;
+pub(super) mod remote;
 #[cfg(test)]
 mod tests;
 
@@ -114,10 +114,7 @@ impl PullRequests {
         status: &Value,
         data: &Value,
     ) -> Result<Value, &'static str> {
-        let has_env_glab = ["GITLAB_HOST", "GITLAB_URI", "GLAB_CONFIG_DIR"]
-            .iter()
-            .any(|k| std::env::var_os(k).is_some());
-        let env = ProdEnv { has_env_glab };
+        let env = ProdEnv;
         self.handle_with(&env, root, status, data)
     }
 
@@ -161,7 +158,7 @@ impl PullRequests {
             "mergePr" => self.handle_merge_pr(env, root, status, data),
             "createPr" => self.handle_create_pr(env, root, status, data),
             "publishRepo" => self.handle_publish_repo(env, root, status, data),
-            _ => Err(super::HOST),
+            _ => Err(INVALID_REQUEST),
         }
     }
 
@@ -178,9 +175,7 @@ impl PullRequests {
         let redact_fn = |s: &str| env.redact(s);
         let is_oid_fn = |s: &str| env.is_oid(s);
 
-        let Some(remote_provider) =
-            resolve_remote_provider(status, env.has_env_glab(), &redact_fn)?
-        else {
+        let Some(remote_provider) = resolve_remote_provider(status, &redact_fn)? else {
             return Ok(json!({ "kind": "unsupported" }));
         };
 
@@ -556,8 +551,7 @@ impl PullRequests {
         if !is_committed_branch(&fresh, &is_oid_fn) {
             return Ok(json!({ "kind": "failed", "reason": "stale", "blocker": Value::Null }));
         }
-        let Some(fresh_remote) = resolve_remote_provider(&fresh, env.has_env_glab(), &redact_fn)?
-        else {
+        let Some(fresh_remote) = resolve_remote_provider(&fresh, &redact_fn)? else {
             return Ok(json!({ "kind": "failed", "reason": "stale", "blocker": Value::Null }));
         };
 
@@ -624,8 +618,7 @@ impl PullRequests {
             return Err(OPERATION_RESTRICTED);
         }
 
-        let Some(fresh_remote) = resolve_remote_provider(&fresh, env.has_env_glab(), &redact_fn)?
-        else {
+        let Some(fresh_remote) = resolve_remote_provider(&fresh, &redact_fn)? else {
             return Err(OPERATION_RESTRICTED);
         };
         let RemoteProvider::Github(ref fresh_gh) = fresh_remote else {
@@ -867,9 +860,7 @@ impl PullRequests {
         }
 
         let redact_fn = |s: &str| env.redact(s);
-        let remote_provider = resolve_remote_provider(status, env.has_env_glab(), &redact_fn)
-            .ok()
-            .flatten();
+        let remote_provider = resolve_remote_provider(status, &redact_fn).ok().flatten();
         let config_raw = env.run_git(root, &["config", "-z", "--list"]).ok();
         let same_by_status =
             if let (Some(rp), Some(raw)) = (&remote_provider, config_raw.as_deref()) {
@@ -1096,7 +1087,6 @@ fn build_gitlab_none_view(
 
 fn is_repo_root_status(status: &Value) -> bool {
     status.get("kind").and_then(Value::as_str) == Some("repo")
-        && status.get("workspacePrefix").is_none_or(Value::is_null)
 }
 
 fn can_write_status(status: &Value) -> bool {
@@ -1362,7 +1352,6 @@ fn system_now_ms() -> u64 {
 }
 
 trait PrEnv {
-    fn has_env_glab(&self) -> bool;
     fn fields(
         &self,
         data: &Value,
@@ -1390,15 +1379,9 @@ trait PrEnv {
     fn now_ms(&self) -> u64;
 }
 
-struct ProdEnv {
-    has_env_glab: bool,
-}
+struct ProdEnv;
 
 impl PrEnv for ProdEnv {
-    fn has_env_glab(&self) -> bool {
-        self.has_env_glab
-    }
-
     fn fields(
         &self,
         data: &Value,

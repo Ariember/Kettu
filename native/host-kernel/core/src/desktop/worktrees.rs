@@ -2,14 +2,12 @@
 //!
 //! Executes session worktree inspection (`inspect`), live redacted setup log streaming
 //! (`setupLog`), local setup supervision (`retrySetup`, `skipSetup`), safe worktree removal
-//! (`remove`), multi-repo checkout (`addRepository`), creation (`create_worktree`), and
-//! recovery (`recreate_worktree`, `prune_missing_worktree`) directly against persisted
-//! profile state and hardened local Git commands without starting Node.js.
+//! (`remove`), multi-repo checkout (`addRepository`), creation (`create_worktree`),
+//! existing and external linked worktree selection (`select_existing_worktree`), rollback
+//! (`rollback_creation`), and recovery (`recreate_worktree`, `prune_missing_worktree`)
+//! directly against persisted profile state and hardened local Git commands.
 //! Validates envelopes, session bindings, snapshot versions, target drift, path boundaries,
-//! repository safety, and log redaction before every operation. Never returns `"needs_host"`
-//! after performing any side effect; genuine unsupported cases (remote `kettu-host:` paths,
-//! unsafe repository configs/submodules, active running sessions, unsettled profile markers)
-//! are delegated before any mutation.
+//! caller scope and permissions, repository safety, and log redaction before every operation.
 
 mod copy;
 mod git_inspect;
@@ -30,12 +28,12 @@ use std::sync::atomic::AtomicBool;
 use serde_json::{Map, Value, json};
 
 use git_inspect::WorktreeInspection;
-use ops::{CreateLocalParams, KeptRepo, WorktreeOpError};
+use ops::{CreateLocalParams, KeptRepo, LinkedWorktreeResolution, WorktreeOpError};
 use paths::{
     HOST_IS_WINDOWS, base_ref_problem, branch_problem, canonicalize_clean, display_repo_name,
     fill_branch_template, has_control_char, has_parent_dir_segment, is_absolute_for_platform,
-    is_clean_local_absolute_path, is_existing_dir, is_inside, path_key, relative_repo_location,
-    same_path, slug_of, utf16_len,
+    is_clean_local_absolute_path, is_existing_dir, is_inside, is_symlink_or_junction, path_key,
+    relative_repo_location, resolve_path, same_path, slug_of, utf16_len,
 };
 use sanitize::{safe_oid, sanitize_label, sanitize_worktree_text};
 use setup::{SetupManager, SetupStatus};
@@ -208,6 +206,103 @@ impl CreatedWorktree {
     }
 }
 
+/// Caller scope and permission context for attaching a new session to an existing
+/// Kettu-managed or external linked Git worktree (`sessions.create({ worktree: { path } })`).
+#[derive(Debug, Clone, Default)]
+pub struct ExistingWorktreeRequest {
+    pub project_path: String,
+    pub worktree_path: String,
+    pub is_scratch: bool,
+    pub is_bot: bool,
+    pub has_parent: bool,
+    pub mode: Option<String>,
+    pub collaboration_mode: Option<String>,
+    pub has_scope: bool,
+    pub has_authorized_roots: bool,
+    pub has_step_allowed_paths: bool,
+    pub is_delegated_or_remote: bool,
+    pub register_project: Option<bool>,
+    pub is_paired_device: bool,
+    pub project_registered: Option<bool>,
+}
+
+/// Validated existing worktree (Kettu-managed or external linked Git worktree) ready to
+/// attach to a new session record without running `prepare_worktree` or `rollback_creation`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectedWorktree {
+    pub path: String,
+    pub cwd: Option<String>,
+    pub repo: Option<String>,
+    pub branch: String,
+    pub base: String,
+    pub base_oid: String,
+    pub repositories: Vec<CreatedWorktreeRepo>,
+    pub agent_copies: Vec<CreatedAgentCopy>,
+    pub pending: bool,
+    pub external_worktree: bool,
+}
+
+impl SelectedWorktree {
+    /// Serializes this selection in the persisted `state/sessions.json` `worktree` schema.
+    pub fn to_session_value(&self) -> Value {
+        let mut obj = Map::new();
+        obj.insert("path".to_owned(), json!(self.path));
+        if let Some(ref cwd) = self.cwd {
+            obj.insert("cwd".to_owned(), json!(cwd));
+        }
+        if let Some(ref repo) = self.repo {
+            obj.insert("repo".to_owned(), json!(repo));
+        }
+        obj.insert("branch".to_owned(), json!(self.branch));
+        obj.insert("base".to_owned(), json!(self.base));
+        obj.insert("baseOid".to_owned(), json!(self.base_oid));
+        if !self.repositories.is_empty() {
+            let repos: Vec<Value> = self
+                .repositories
+                .iter()
+                .map(|r| {
+                    json!({
+                        "repo": r.repo,
+                        "path": r.path,
+                        "base": r.base,
+                        "baseOid": r.base_oid,
+                    })
+                })
+                .collect();
+            obj.insert("repositories".to_owned(), Value::Array(repos));
+        }
+        if !self.agent_copies.is_empty() {
+            let copies: Vec<Value> = self
+                .agent_copies
+                .iter()
+                .map(|c| {
+                    json!({
+                        "path": c.path,
+                        "source": c.source,
+                        "digest": c.digest,
+                    })
+                })
+                .collect();
+            obj.insert("agentCopies".to_owned(), Value::Array(copies));
+        }
+        if self.external_worktree {
+            obj.insert("externalWorktree".to_owned(), Value::Bool(true));
+        }
+        if self.pending {
+            obj.insert("pending".to_owned(), Value::Bool(true));
+        }
+        Value::Object(obj)
+    }
+
+    pub fn state(&self) -> &'static str {
+        if self.pending { "setup" } else { "ready" }
+    }
+
+    pub fn effective_cwd(&self) -> &str {
+        self.cwd.as_deref().unwrap_or(&self.path)
+    }
+}
+
 /// Stateful per-row desktop `worktrees` service handler.
 #[derive(Default)]
 pub struct Worktrees {
@@ -234,6 +329,11 @@ impl Worktrees {
     /// Clears all cached row views while preserving the monotonic version counter.
     pub fn clear_views(&mut self) {
         self.views.clear();
+    }
+
+    /// Returns the authoritative local worktree path currently bound to GPUI row `id`, if any.
+    pub fn bound_path(&self, id: usize) -> Option<&str> {
+        self.views.get(&id).map(|view| view.path.as_str())
     }
 
     /// Registers a callback invoked with the worktree path once a local setup run reaches
@@ -282,8 +382,8 @@ impl Worktrees {
 
     /// Creates a new local Git worktree (single-repo or multi-repo task folder) using the
     /// project's persisted worktree settings and `settings.json` `git.worktreeRoot`.
-    /// Delegates remote/unsafe repositories with `Err("needs_host")` before any side effect,
-    /// and rolls back atomically on failure or cancellation.
+    /// Rejects remote `kettu-host:` paths before any side effect and rolls back atomically on
+    /// failure or cancellation.
     pub fn create_worktree(
         &self,
         profile: &Path,
@@ -291,7 +391,7 @@ impl Worktrees {
         cancel: Option<&AtomicBool>,
     ) -> Result<CreatedWorktree, &'static str> {
         if request.project_path.starts_with("kettu-host:") {
-            return Err("needs_host");
+            return Err("operation_restricted");
         }
         if !is_clean_local_absolute_path(&request.project_path, HOST_IS_WINDOWS)
             || has_parent_dir_segment(&request.project_path)
@@ -300,7 +400,7 @@ impl Worktrees {
         }
         if let Some(ref root) = request.project_root {
             if root.starts_with("kettu-host:") {
-                return Err("needs_host");
+                return Err("operation_restricted");
             }
             if !is_clean_local_absolute_path(root, HOST_IS_WINDOWS) || has_parent_dir_segment(root)
             {
@@ -420,10 +520,152 @@ impl Worktrees {
         })
     }
 
+    /// Validates and selects an existing Kettu-managed worktree or (when caller scope and
+    /// permissions allow) an external mutually-linked Git worktree of `request.project_path`.
+    ///
+    /// Never creates or modifies files on disk; callers attaching the returned
+    /// `SelectedWorktree` must NOT invoke `prepare_worktree` or `rollback_creation` on it.
+    pub fn select_existing_worktree(
+        &self,
+        profile: &Path,
+        request: &ExistingWorktreeRequest,
+    ) -> Result<SelectedWorktree, &'static str> {
+        if request.project_path.starts_with("kettu-host:")
+            || request.worktree_path.starts_with("kettu-host:")
+        {
+            return Err("operation_restricted");
+        }
+        if request.worktree_path.trim().is_empty()
+            || has_parent_dir_segment(&request.worktree_path)
+            || !is_clean_local_absolute_path(&request.worktree_path, HOST_IS_WINDOWS)
+        {
+            return Err("invalid_request");
+        }
+        if !request.is_scratch
+            && (!is_clean_local_absolute_path(&request.project_path, HOST_IS_WINDOWS)
+                || has_parent_dir_segment(&request.project_path))
+        {
+            return Err("invalid_request");
+        }
+
+        let profile_state = state::load_profile_state(profile, HOST_IS_WINDOWS)?;
+        let project_registered = request.project_registered.unwrap_or_else(|| {
+            !request.is_scratch
+                && profile_state
+                    .find_project(&request.project_path, HOST_IS_WINDOWS)
+                    .is_some_and(|p| !p.archived)
+        });
+        let allow_external = evaluate_existing_worktree_access(request, project_registered)?;
+
+        let mut users = profile_state.worktree_users(&request.worktree_path, HOST_IS_WINDOWS);
+        if users.is_empty()
+            && let Some(canonical) = canonicalize_clean(&request.worktree_path, HOST_IS_WINDOWS)
+            && !same_path(&canonical, &request.worktree_path, HOST_IS_WINDOWS)
+        {
+            users = profile_state.worktree_users(&canonical, HOST_IS_WINDOWS);
+        }
+
+        if users.is_empty() {
+            if !allow_external {
+                return Err("operation_restricted");
+            }
+            return resolve_external_linked_worktree(&request.project_path, &request.worktree_path);
+        }
+
+        let target_owner = profile_state
+            .find_project(&request.project_path, HOST_IS_WINDOWS)
+            .map(|p| p.path.as_str())
+            .unwrap_or(request.project_path.as_str());
+        let matching_project: Vec<&SessionRecord> = users
+            .into_iter()
+            .filter(|user| {
+                if same_path(&user.project_path, &request.project_path, HOST_IS_WINDOWS) {
+                    return true;
+                }
+                let user_owner = user
+                    .project_owner
+                    .as_deref()
+                    .or_else(|| {
+                        profile_state
+                            .find_project(&user.project_path, HOST_IS_WINDOWS)
+                            .map(|p| p.path.as_str())
+                    })
+                    .unwrap_or(user.project_path.as_str());
+                same_path(user_owner, target_owner, HOST_IS_WINDOWS)
+            })
+            .collect();
+        if matching_project.is_empty() {
+            return Err("invalid_request");
+        }
+
+        let chosen = matching_project
+            .iter()
+            .copied()
+            .find(|u| {
+                !profile_state.is_archived(u)
+                    && same_path(&u.project_path, &request.project_path, HOST_IS_WINDOWS)
+            })
+            .or_else(|| {
+                matching_project
+                    .iter()
+                    .copied()
+                    .find(|u| !profile_state.is_archived(u))
+            })
+            .or_else(|| {
+                matching_project
+                    .iter()
+                    .copied()
+                    .find(|u| same_path(&u.project_path, &request.project_path, HOST_IS_WINDOWS))
+            })
+            .unwrap_or(matching_project[0]);
+
+        let source = chosen.worktree.as_ref().ok_or("not_found")?;
+        let wt_state = self.effective_worktree_state(source);
+        if wt_state == "removed" || wt_state == "gone" {
+            return Err("operation_restricted");
+        }
+        if wt_state == "setup-failed" {
+            return Err("conflict");
+        }
+        if wt_state == "missing" || !git_inspect::is_worktree_intact(source, HOST_IS_WINDOWS) {
+            return Err("not_found");
+        }
+
+        Ok(SelectedWorktree {
+            path: source.path.clone(),
+            cwd: source.cwd.clone(),
+            repo: source.repo.clone(),
+            branch: source.branch.clone(),
+            base: source.base.clone(),
+            base_oid: source.base_oid.clone(),
+            repositories: source
+                .repositories
+                .iter()
+                .map(|r| CreatedWorktreeRepo {
+                    repo: r.repo.clone(),
+                    path: r.path.clone(),
+                    base: r.base.clone(),
+                    base_oid: r.base_oid.clone(),
+                })
+                .collect(),
+            agent_copies: source
+                .agent_copies
+                .iter()
+                .map(|c| CreatedAgentCopy {
+                    path: c.path.clone(),
+                    source: c.source.clone(),
+                    digest: c.digest.clone(),
+                })
+                .collect(),
+            pending: wt_state == "setup",
+            external_worktree: chosen.is_external_worktree(),
+        })
+    }
+
     /// Safely rolls back a newly-created, untouched local worktree and its branch when
     /// subsequent session creation fails. Refuses with `Err("conflict")` without modifying
-    /// disk if any files, commits, detached HEAD, branch switches, or unregistered paths
-    /// are detected. Never returns `Err("needs_host")`.
+    /// disk if any files, commits, detached HEAD, branch switches, symlinks, or unregistered
+    /// paths are detected.
     pub fn rollback_creation(
         &self,
         project: &str,
@@ -440,6 +682,11 @@ impl Worktrees {
             || !git_inspect::is_commit_oid(&created.base_oid)
         {
             return Err("invalid_request");
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(&created.path)
+            && is_symlink_or_junction(Path::new(&created.path), &meta)
+        {
+            return Err("conflict");
         }
         if let Some(ref cwd) = created.cwd
             && (cwd.starts_with("kettu-host:")
@@ -468,6 +715,11 @@ impl Worktrees {
             {
                 return Err("invalid_request");
             }
+            if let Ok(meta) = std::fs::symlink_metadata(&entry.path)
+                && is_symlink_or_junction(Path::new(&entry.path), &meta)
+            {
+                return Err("conflict");
+            }
             if same_path(&entry.path, &entry.repo, HOST_IS_WINDOWS)
                 || is_inside(&entry.repo, &entry.path, HOST_IS_WINDOWS)
             {
@@ -488,6 +740,7 @@ impl Worktrees {
         let wt = StoredWorktree {
             path: created.path.clone(),
             cwd: created.cwd.clone(),
+            repo: None,
             branch: created.branch.clone(),
             base: created.base.clone(),
             base_oid: created.base_oid.clone(),
@@ -517,9 +770,8 @@ impl Worktrees {
         };
 
         self.setup.stop_and_wait(&wt.path);
-        ensure_worktree_repos_safe(project, &wt).map_err(no_needs_host)?;
-        let live =
-            git_inspect::inspect_worktree(project, &wt, HOST_IS_WINDOWS).map_err(no_needs_host)?;
+        ensure_worktree_repos_safe(project, &wt)?;
+        let live = git_inspect::inspect_worktree(project, &wt, HOST_IS_WINDOWS)?;
 
         if !live.exists && !live.branch_exists {
             // Git cannot distinguish a removed checkout from an unrelated
@@ -598,7 +850,7 @@ impl Worktrees {
 
         let outcome =
             ops::remove_worktree_local(project, &wt, &live, true, false, HOST_IS_WINDOWS, || {})
-                .map_err(|err| no_needs_host(err.into_code()))?;
+                .map_err(WorktreeOpError::into_code)?;
 
         if !outcome.kept.is_empty() || !outcome.branch_deleted {
             return Err("conflict");
@@ -626,7 +878,7 @@ impl Worktrees {
             .as_ref()
             .filter(|w| !w.is_unreadable() && w.removed.is_none())
             .ok_or("not_found")?;
-        check_user_writable_and_managed(record)?;
+        check_user_writable_and_managed(profile, record)?;
         ensure_worktree_repos_safe(&record.project_path, wt)?;
         if !git_inspect::worktree_exists_on_disk(&record.project_path, wt, HOST_IS_WINDOWS)? {
             return Err("not_found");
@@ -640,7 +892,6 @@ impl Worktrees {
         }
         self.setup
             .start_prepare(profile, &record.project_path, wt, &settings)
-            .map_err(no_needs_host)
     }
 
     /// Recreates a missing or removed (`removed == "worktree"`) local worktree checkout from
@@ -668,7 +919,10 @@ impl Worktrees {
         if wt.removed.as_deref() == Some("branch") {
             return Err("operation_restricted");
         }
-        check_user_writable_and_managed(record)?;
+        check_user_writable_and_managed(profile, record)?;
+        if profile_state.has_running_worktree_session(record, &wt.path, HOST_IS_WINDOWS) {
+            return Err("session_busy");
+        }
 
         let owner_project = find_owner_project(&profile_state, record);
         let owner_root = owner_project.map(|p| p.path.as_str());
@@ -695,7 +949,6 @@ impl Worktrees {
         )
         .map_err(WorktreeOpError::into_code)?;
 
-        // Post-mutation persistence: never emit `needs_host` after checkout succeeded.
         update_sessions_with_retry(profile, &wt.path, |wt_obj| {
             wt_obj.remove("removed");
             if !copies.is_empty() {
@@ -786,7 +1039,9 @@ impl Worktrees {
             .ok_or("session_closed")?;
 
         match req {
-            ParsedRequest::Inspect => self.inspect_loaded(id, session_id, &profile_state, record),
+            ParsedRequest::Inspect => {
+                self.inspect_loaded(profile, id, session_id, &profile_state, record)
+            }
             ParsedRequest::SetupLog { version, from } => {
                 self.setup_log(id, session_id, version, from, record)
             }
@@ -794,7 +1049,7 @@ impl Worktrees {
                 self.retry_setup(profile, id, session_id, version, &profile_state, record)
             }
             ParsedRequest::SkipSetup { version } => {
-                self.skip_setup(profile, id, session_id, version, record)
+                self.skip_setup(profile, id, session_id, version, &profile_state, record)
             }
             ParsedRequest::Remove {
                 version,
@@ -854,6 +1109,29 @@ impl Worktrees {
         }
     }
 
+    fn effective_worktree_state_for_inspect(
+        &self,
+        profile: &Path,
+        session_id: &str,
+        wt: &StoredWorktree,
+    ) -> Result<&'static str, &'static str> {
+        if wt.removed.is_none()
+            && wt.pending
+            && matches!(self.setup.status(&wt.path), Some(SetupStatus::Ready))
+        {
+            // Re-check persisted state if setup completed and cleared `pending` during git inspect.
+            let fresh = state::load_profile_state(profile, HOST_IS_WINDOWS)?;
+            if let Some(fresh_wt) = fresh
+                .find_session(session_id)
+                .and_then(|r| r.worktree.as_ref())
+                .filter(|w| !w.is_unreadable())
+            {
+                return Ok(self.effective_worktree_state(fresh_wt));
+            }
+        }
+        Ok(self.effective_worktree_state(wt))
+    }
+
     fn invalidate_path_views(&mut self, wt_path: &str) {
         self.views
             .retain(|_, view| !same_path(&view.path, wt_path, HOST_IS_WINDOWS));
@@ -865,14 +1143,12 @@ impl Worktrees {
         id: usize,
         session_id: &str,
     ) -> Result<Value, &'static str> {
-        let next_state =
-            state::load_profile_state(profile, HOST_IS_WINDOWS).map_err(no_needs_host)?;
+        let next_state = state::load_profile_state(profile, HOST_IS_WINDOWS)?;
         let next_record = next_state
             .find_session(session_id)
             .filter(|r| !next_state.is_archived(r))
             .ok_or("session_closed")?;
-        self.inspect_loaded(id, session_id, &next_state, next_record)
-            .map_err(no_needs_host)
+        self.inspect_loaded(profile, id, session_id, &next_state, next_record)
     }
 
     fn allocate_version(&mut self) -> u32 {
@@ -923,6 +1199,7 @@ impl Worktrees {
 
     fn inspect_loaded(
         &mut self,
+        profile: &Path,
         id: usize,
         session_id: &str,
         profile_state: &ProfileState,
@@ -953,7 +1230,7 @@ impl Worktrees {
             .collect();
 
         let (addable_list, addable_map) = resolve_addable_repositories(profile_state, record, wt)?;
-        let wt_state = self.effective_worktree_state(wt);
+        let wt_state = self.effective_worktree_state_for_inspect(profile, session_id, wt)?;
 
         let failure = if wt_state == "setup-failed" {
             match self.setup.status(&wt.path) {
@@ -1116,9 +1393,6 @@ impl Worktrees {
             self.views.remove(&id);
             return Err("conflict");
         }
-        if view.state == "setup" && !self.setup.is_running(&wt.path) && !allowed_transition {
-            return Err("needs_host");
-        }
 
         let (raw_log, total_written) = self.stored_setup_log(&wt.path);
         let log_u16_len = utf16_len(&raw_log) as u32;
@@ -1182,16 +1456,17 @@ impl Worktrees {
             self.views.remove(&id);
             return Err("conflict");
         }
-        check_user_writable_and_managed(record)?;
+        check_user_writable_and_managed(profile, record)?;
+        if profile_state.has_running_worktree_session(record, &wt.path, HOST_IS_WINDOWS) {
+            return Err("session_busy");
+        }
         ensure_worktree_repos_safe(&record.project_path, wt)?;
 
         let settings = trusted_worktree_settings(profile_state, record);
 
-        // Side effects begin here: never return `needs_host` past this line.
         let wt_path = wt.path.clone();
         self.setup
-            .start_prepare(profile, &record.project_path, wt, &settings)
-            .map_err(no_needs_host)?;
+            .start_prepare(profile, &record.project_path, wt, &settings)?;
         self.invalidate_path_views(&wt_path);
         self.reload_and_inspect_after_mutation(profile, id, session_id)
     }
@@ -1202,6 +1477,7 @@ impl Worktrees {
         id: usize,
         session_id: &str,
         version: u32,
+        profile_state: &ProfileState,
         record: &SessionRecord,
     ) -> Result<Value, &'static str> {
         let (view, wt) = self.require_view(id, session_id, version, record)?;
@@ -1216,9 +1492,11 @@ impl Worktrees {
             self.views.remove(&id);
             return Err("conflict");
         }
-        check_user_writable_and_managed(record)?;
+        check_user_writable_and_managed(profile, record)?;
+        if profile_state.has_running_worktree_session(record, &wt.path, HOST_IS_WINDOWS) {
+            return Err("session_busy");
+        }
 
-        // Side effects begin here: never return `needs_host` past this line.
         let wt_path = wt.path.clone();
         self.setup.stop_and_wait(&wt_path);
         self.setup.clear_status(&wt_path);
@@ -1255,7 +1533,10 @@ impl Worktrees {
             self.views.remove(&id);
             return Err("conflict");
         }
-        check_user_writable_and_managed(record)?;
+        check_user_writable_and_managed(profile, record)?;
+        if profile_state.has_running_worktree_session(record, &wt.path, HOST_IS_WINDOWS) {
+            return Err("session_busy");
+        }
         let mut current_others: Vec<String> = profile_state
             .other_worktree_sessions(record, &wt.path, HOST_IS_WINDOWS)
             .into_iter()
@@ -1281,7 +1562,6 @@ impl Worktrees {
             || self.setup.stop_and_wait(&wt.path),
         ) {
             Ok(out) => out,
-            Err(WorktreeOpError::NeedsHost) => return Err("needs_host"),
             Err(WorktreeOpError::Conflict) => {
                 self.views.remove(&id);
                 return Err("conflict");
@@ -1302,7 +1582,7 @@ impl Worktrees {
             Err(other) => return Err(other.into_code()),
         };
 
-        // Side effects have occurred: settle sessions.json and never return `needs_host`.
+        // Side effects have occurred: settle sessions.json atomically.
         let wt_path = wt.path.clone();
         let wt_branch = wt.branch.clone();
         let wt_key = path_key(&wt_path, HOST_IS_WINDOWS);
@@ -1424,7 +1704,7 @@ impl Worktrees {
             }
             RepoTargetInput::Path(raw_path) => {
                 if raw_path.starts_with("kettu-host:") {
-                    return Err("needs_host");
+                    return Err("operation_restricted");
                 }
                 if !is_clean_local_absolute_path(&raw_path, HOST_IS_WINDOWS)
                     || has_parent_dir_segment(&raw_path)
@@ -1449,7 +1729,7 @@ impl Worktrees {
             }
         };
 
-        check_user_writable_and_managed(record)?;
+        check_user_writable_and_managed(profile, record)?;
         if wt.repositories.is_empty() {
             return Err("invalid_request");
         }
@@ -1463,7 +1743,7 @@ impl Worktrees {
         });
         if already_present {
             // Avoid duplicate execution: refresh the authoritative snapshot instead.
-            return self.inspect_loaded(id, session_id, profile_state, record);
+            return self.inspect_loaded(profile, id, session_id, profile_state, record);
         }
 
         let copy_entries = find_owner_project(profile_state, record)
@@ -1480,7 +1760,6 @@ impl Worktrees {
             HOST_IS_WINDOWS,
         ) {
             Ok(res) => res,
-            Err(WorktreeOpError::NeedsHost) => return Err("needs_host"),
             Err(WorktreeOpError::Conflict) => {
                 self.views.remove(&id);
                 return Err("conflict");
@@ -1521,7 +1800,7 @@ impl Worktrees {
                 Some(&added.container_root),
                 HOST_IS_WINDOWS,
             );
-            return Err(no_needs_host(err));
+            return Err(err);
         }
 
         self.kept.remove(&path_key(&wt_path, HOST_IS_WINDOWS));
@@ -1530,30 +1809,161 @@ impl Worktrees {
     }
 }
 
-fn no_needs_host(err: &'static str) -> &'static str {
-    if err == "needs_host" {
-        "request_failed"
-    } else {
-        err
+fn is_read_only_mode(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "read-only" | "read_only" | "readonly" | "plan"
+    )
+}
+
+fn evaluate_existing_worktree_access(
+    request: &ExistingWorktreeRequest,
+    project_registered: bool,
+) -> Result<bool, &'static str> {
+    if request.is_bot || request.has_parent || request.is_scratch {
+        return Err("invalid_request");
     }
+    if request.has_authorized_roots || request.has_step_allowed_paths {
+        return Err("operation_restricted");
+    }
+    let is_read_only_create = request.mode.as_deref().is_some_and(is_read_only_mode)
+        || request.collaboration_mode.as_deref() == Some("plan");
+    if request.has_scope
+        || is_read_only_create
+        || request.is_delegated_or_remote
+        || request.register_project == Some(false)
+        || (request.is_paired_device && !project_registered)
+    {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+fn resolve_external_linked_worktree(
+    project_path: &str,
+    raw_path: &str,
+) -> Result<SelectedWorktree, &'static str> {
+    if has_parent_dir_segment(raw_path) {
+        return Err("invalid_request");
+    }
+    let target = Path::new(raw_path);
+    let meta = match std::fs::symlink_metadata(target) {
+        Ok(m) => m,
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Err("not_found");
+        }
+        Err(_) => return Err("invalid_request"),
+    };
+    if is_symlink_or_junction(target, &meta) || !meta.is_dir() {
+        return Err("invalid_request");
+    }
+
+    let normalized_raw = resolve_path(raw_path, HOST_IS_WINDOWS);
+    let real = canonicalize_clean(raw_path, HOST_IS_WINDOWS).ok_or("not_found")?;
+    if !same_path(&real, &normalized_raw, HOST_IS_WINDOWS) {
+        return Err("invalid_request");
+    }
+
+    let resolved = match ops::resolve_linked_worktree(&real, HOST_IS_WINDOWS) {
+        LinkedWorktreeResolution::NotLinkedWorktree => return Err("not_found"),
+        LinkedWorktreeResolution::Invalid => return Err("invalid_request"),
+        LinkedWorktreeResolution::Linked(info) => info,
+    };
+    if resolved.bare_main || !same_path(&real, &resolved.worktree_path, HOST_IS_WINDOWS) {
+        return Err("invalid_request");
+    }
+
+    let canonical_project = canonicalize_clean(project_path, HOST_IS_WINDOWS)
+        .unwrap_or_else(|| resolve_path(project_path, HOST_IS_WINDOWS));
+    let belongs_to_project = same_path(
+        &resolved.main_repo_path,
+        &canonical_project,
+        HOST_IS_WINDOWS,
+    ) || is_inside(
+        &resolved.main_repo_path,
+        &canonical_project,
+        HOST_IS_WINDOWS,
+    );
+    if !belongs_to_project {
+        return Err("invalid_request");
+    }
+
+    let base_oid = resolved
+        .base_oid
+        .or_else(|| resolved.head_oid.clone())
+        .unwrap_or_default();
+    let branch = resolved
+        .branch
+        .or_else(|| {
+            resolved
+                .head_oid
+                .as_deref()
+                .map(|h| h[..h.len().min(8)].to_owned())
+        })
+        .unwrap_or_default();
+    if branch.is_empty() || !git_inspect::is_commit_oid(&base_oid) {
+        return Err("invalid_request");
+    }
+
+    let repo = (!same_path(
+        &resolved.main_repo_path,
+        &canonical_project,
+        HOST_IS_WINDOWS,
+    ))
+    .then_some(resolved.main_repo_path);
+
+    Ok(SelectedWorktree {
+        path: resolved.worktree_path,
+        cwd: None,
+        repo,
+        branch,
+        base: resolved.base,
+        base_oid,
+        repositories: Vec::new(),
+        agent_copies: Vec::new(),
+        pending: false,
+        external_worktree: true,
+    })
 }
 
 fn ensure_worktree_repos_safe(project_path: &str, wt: &StoredWorktree) -> Result<(), &'static str> {
+    if project_path.starts_with("kettu-host:")
+        || wt.path.starts_with("kettu-host:")
+        || wt
+            .repo
+            .as_deref()
+            .is_some_and(|r| r.starts_with("kettu-host:"))
+    {
+        return Err("operation_restricted");
+    }
     if !is_clean_local_absolute_path(project_path, HOST_IS_WINDOWS)
         || !is_clean_local_absolute_path(&wt.path, HOST_IS_WINDOWS)
+        || wt
+            .repo
+            .as_deref()
+            .is_some_and(|r| !is_clean_local_absolute_path(r, HOST_IS_WINDOWS))
     {
-        return Err("needs_host");
+        return Err("invalid_request");
     }
     if wt.repositories.is_empty() {
-        if is_existing_dir(project_path) {
-            git_inspect::ensure_repo_safe(Path::new(project_path))?;
+        let repo_path = wt.repo.as_deref().unwrap_or(project_path);
+        if is_existing_dir(repo_path) {
+            git_inspect::ensure_repo_safe(Path::new(repo_path))?;
         }
     } else {
         for entry in &wt.repositories {
+            if entry.repo.starts_with("kettu-host:") || entry.path.starts_with("kettu-host:") {
+                return Err("operation_restricted");
+            }
             if !is_clean_local_absolute_path(&entry.repo, HOST_IS_WINDOWS)
                 || !is_clean_local_absolute_path(&entry.path, HOST_IS_WINDOWS)
             {
-                return Err("needs_host");
+                return Err("invalid_request");
             }
             if is_existing_dir(&entry.repo) {
                 git_inspect::ensure_repo_safe(Path::new(&entry.repo))?;
@@ -1584,7 +1994,7 @@ where
                 std::thread::sleep(std::time::Duration::from_millis(20));
                 continue;
             }
-            Err(err) => return Err(no_needs_host(err)),
+            Err(err) => return Err(err),
         }
     }
     Err("conflict")
@@ -1612,7 +2022,7 @@ fn verify_untouched_linked_checkout(
     expected_branch: &str,
     expected_oid: &str,
 ) -> Result<(), &'static str> {
-    let listed = git_inspect::list_worktrees(repo_path, HOST_IS_WINDOWS).map_err(no_needs_host)?;
+    let listed = git_inspect::list_worktrees(repo_path, HOST_IS_WINDOWS)?;
     let canon_wt = canonicalize_clean(wt_path, HOST_IS_WINDOWS)
         .unwrap_or_else(|| paths::resolve_path(wt_path, HOST_IS_WINDOWS));
     let Some(main) = listed.first() else {
@@ -1648,7 +2058,10 @@ fn trusted_worktree_settings(
         .unwrap_or_default()
 }
 
-fn check_user_writable_and_managed(record: &SessionRecord) -> Result<(), &'static str> {
+fn check_user_writable_and_managed(
+    profile: &Path,
+    record: &SessionRecord,
+) -> Result<(), &'static str> {
     if record.is_external_worktree() {
         return Err("operation_restricted");
     }
@@ -1656,7 +2069,15 @@ fn check_user_writable_and_managed(record: &SessionRecord) -> Result<(), &'stati
         match record.bot_visibility {
             Some(BotWorkVisibility::Project) => {}
             Some(BotWorkVisibility::BotPrivate) => return Err("operation_restricted"),
-            Some(BotWorkVisibility::Default) | None => return Err("needs_host"),
+            Some(BotWorkVisibility::Default) | None => {
+                let allowed = match record.bot_id.as_deref() {
+                    Some(bot_id) => state::bot_shows_work_in_projects(profile, bot_id)?,
+                    None => false,
+                };
+                if !allowed {
+                    return Err("operation_restricted");
+                }
+            }
         }
     }
     Ok(())

@@ -1,5 +1,5 @@
 //! Resolve visible selections against the current porcelain status before
-//! preparing every step. Only preparation may delegate to the host.
+//! preparing every step.
 
 mod fs_guard;
 mod isolated;
@@ -18,7 +18,7 @@ use porcelain::{PorcelainState, is_regular_mode, parse_porcelain};
 
 const INVALID_REQUEST: &str = "invalid_request";
 const OPERATION_RESTRICTED: &str = "operation_restricted";
-const HOST: &str = super::HOST;
+const REQUEST_FAILED: &str = "request_failed";
 const MAX_PATHS: usize = 1_000;
 const MAX_MESSAGE_U16: usize = 65_536;
 const MAX_PATH_U16: usize = 4_096;
@@ -251,7 +251,7 @@ where
         .and_then(Value::as_str)
         .ok_or(INVALID_REQUEST)?;
     if !matches!(action, "commit" | "discard") || obj.contains_key("handle") {
-        return Err(HOST);
+        return Err(INVALID_REQUEST);
     }
     obj.get("project")
         .and_then(Value::as_str)
@@ -363,7 +363,7 @@ where
         return Err(OPERATION_RESTRICTED);
     }
     let snap_files = parse_wire_files(snapshot)?;
-    let (mut snap_sel, mut delegate) = (Vec::new(), false);
+    let (mut snap_sel, mut ambiguous) = (Vec::new(), false);
     match action {
         Action::Commit(_, paths) => {
             for &p in paths {
@@ -375,7 +375,7 @@ where
                 if m.is_empty() {
                     return Err(INVALID_REQUEST);
                 }
-                delegate |= m.len() > 1;
+                ambiguous |= m.len() > 1;
                 snap_sel.extend(m);
             }
         }
@@ -389,7 +389,7 @@ where
                 if m.is_empty() {
                     return Err(INVALID_REQUEST);
                 }
-                delegate |= m.len() > 1;
+                ambiguous |= m.len() > 1;
                 snap_sel.push(m[0]);
             }
         }
@@ -415,7 +415,7 @@ where
     };
     if !writable(snapshot)
         || !writable(fresh)
-        || ["oid", "branch", "detached"]
+        || ["oid", "branch", "detached", "workspacePrefix"]
             .iter()
             .any(|&k| snapshot.get(k) != fresh.get(k))
     {
@@ -466,21 +466,14 @@ where
         }
     };
 
-    let has_prefix = |s: &Value| {
-        s.get("workspacePrefix")
-            .and_then(Value::as_str)
-            .is_some_and(|v| !v.is_empty())
-    };
-    if has_prefix(snapshot)
-        || has_prefix(fresh)
-        || delegate
-        || !matches!(fresh.get("oid"),Some(Value::String(o)) if check_oid(o))
+    if ambiguous
+        || !matches!(fresh.get("oid"), Some(Value::String(o)) if check_oid(o))
             && !(fresh["oid"].is_null()
                 && snap_sel
                     .iter()
                     .all(|f| matches!(f.status, "untracked" | "added")))
     {
-        return Err(HOST);
+        return Err(OPERATION_RESTRICTED);
     }
 
     let mut seen_key: HashSet<(&str, &str)> = HashSet::with_capacity(snap_sel.len());
@@ -491,14 +484,14 @@ where
             "modified" | "deleted" | "added" | "untracked" | "renamed"
         );
         if !supported || !seen_key.insert((f.status, f.path)) {
-            return Err(HOST);
+            return Err(OPERATION_RESTRICTED);
         }
         if f.status == "renamed" {
             if !f.old_path.is_some_and(|old| valid_path(old, safe)) {
-                return Err(HOST);
+                return Err(OPERATION_RESTRICTED);
             }
         } else if f.old_path.is_some() {
-            return Err(HOST);
+            return Err(OPERATION_RESTRICTED);
         }
         files.push(f);
     }
@@ -513,24 +506,30 @@ where
 fn parse_wire_files(status: &Value) -> Result<Vec<WireFile<'_>>, &'static str> {
     let opt_u64 = |v: Option<&Value>| match v {
         None | Some(Value::Null) => Ok(None),
-        Some(n) => n.as_u64().map(Some).ok_or(HOST),
+        Some(n) => n.as_u64().map(Some).ok_or(REQUEST_FAILED),
     };
     status
         .get("files")
         .and_then(Value::as_array)
-        .ok_or(HOST)?
+        .ok_or(REQUEST_FAILED)?
         .iter()
         .map(|item| {
-            let o = item.as_object().ok_or(HOST)?;
+            let o = item.as_object().ok_or(REQUEST_FAILED)?;
             let old_path = match o.get("oldPath") {
                 None | Some(Value::Null) => None,
                 Some(Value::String(s)) => Some(s.as_str()),
-                Some(_) => return Err(HOST),
+                Some(_) => return Err(REQUEST_FAILED),
             };
             Ok(WireFile {
-                path: o.get("path").and_then(Value::as_str).ok_or(HOST)?,
+                path: o
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .ok_or(REQUEST_FAILED)?,
                 old_path,
-                status: o.get("status").and_then(Value::as_str).ok_or(HOST)?,
+                status: o
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .ok_or(REQUEST_FAILED)?,
                 insertions: opt_u64(o.get("insertions"))?,
                 deletions: opt_u64(o.get("deletions"))?,
             })
@@ -566,22 +565,14 @@ fn verify_live_entries(
         match file.status {
             "untracked" => {
                 if !porcelain.untracked_files.contains(file.path) {
-                    return Err(if porcelain.has_live_entry(file.path) {
-                        HOST
-                    } else {
-                        OPERATION_RESTRICTED
-                    });
+                    return Err(OPERATION_RESTRICTED);
                 }
             }
             "renamed" => {
                 let Some(slot) = porcelain.renames.get(file.path) else {
-                    return Err(if porcelain.has_live_entry(file.path) {
-                        HOST
-                    } else {
-                        OPERATION_RESTRICTED
-                    });
+                    return Err(OPERATION_RESTRICTED);
                 };
-                let entry = slot.as_ref().ok_or(HOST)?;
+                let entry = slot.as_ref().ok_or(OPERATION_RESTRICTED)?;
                 if file.old_path != Some(entry.orig_path) {
                     return Err(OPERATION_RESTRICTED);
                 }
@@ -592,18 +583,14 @@ fn verify_live_entries(
                     && is_regular_mode(entry.mi)
                     && is_regular_mode(entry.mw);
                 if !ok {
-                    return Err(HOST);
+                    return Err(OPERATION_RESTRICTED);
                 }
             }
             "modified" | "deleted" | "added" => {
                 let Some(slot) = porcelain.ordinary.get(file.path) else {
-                    return Err(if porcelain.has_live_entry(file.path) {
-                        HOST
-                    } else {
-                        OPERATION_RESTRICTED
-                    });
+                    return Err(OPERATION_RESTRICTED);
                 };
-                let entry = slot.as_ref().ok_or(HOST)?;
+                let entry = slot.as_ref().ok_or(OPERATION_RESTRICTED)?;
                 let ok = entry.sub == "N..."
                     && match file.status {
                         "modified" => {
@@ -640,10 +627,10 @@ fn verify_live_entries(
                         _ => false,
                     };
                 if !ok {
-                    return Err(HOST);
+                    return Err(OPERATION_RESTRICTED);
                 }
             }
-            _ => return Err(HOST),
+            _ => return Err(OPERATION_RESTRICTED),
         }
     }
 
@@ -705,7 +692,7 @@ fn plan_commit(
                 }
             },
             "renamed" => {
-                let old_path = file.old_path.ok_or(HOST)?;
+                let old_path = file.old_path.ok_or(OPERATION_RESTRICTED)?;
                 verify_regular_file(canon_root, root_dev, file.path, dir_cache)?;
                 match inspect_target_occupancy(
                     canon_root,
@@ -715,9 +702,10 @@ fn plan_commit(
                     dir_cache,
                 )? {
                     TargetOccupancy::Safe => {}
-                    TargetOccupancy::Occupied => return Err(OPERATION_RESTRICTED),
+                    TargetOccupancy::Occupied | TargetOccupancy::Restricted => {
+                        return Err(OPERATION_RESTRICTED);
+                    }
                     TargetOccupancy::CoveredDirectory => isolate = true,
-                    TargetOccupancy::DelegateHost => return Err(HOST),
                 }
                 if commit_seen.insert(file.path) {
                     commit_paths.push(file.path);
@@ -726,7 +714,7 @@ fn plan_commit(
                     commit_paths.push(old_path);
                 }
             }
-            _ => return Err(HOST),
+            _ => return Err(OPERATION_RESTRICTED),
         }
     }
 
@@ -746,7 +734,7 @@ fn plan_commit(
             if paths_conflict(a, b) {
                 if selected_non_deleted.exact.contains(a) && selected_non_deleted.exact.contains(b)
                 {
-                    return Err(HOST);
+                    return Err(OPERATION_RESTRICTED);
                 }
                 isolate = true;
             }
@@ -766,17 +754,17 @@ fn plan_commit(
                         .strip_prefix(cp)
                         .is_some_and(|tail| tail.starts_with('/')))
         }) {
-            return Err(HOST);
+            return Err(OPERATION_RESTRICTED);
         }
     }
     // Exact `orig_path` of an unselected rename is allowed when committing an
-    // untracked file at that exact path, while case/prefix aliases delegate.
+    // untracked file at that exact path, while case/prefix aliases are refused.
     for &orig in &porcelain.rename_orig_paths {
         if commit_seen.contains(orig) {
             continue;
         }
         if commit_paths.iter().any(|&cp| paths_conflict(cp, orig)) {
-            return Err(HOST);
+            return Err(OPERATION_RESTRICTED);
         }
     }
 
@@ -857,11 +845,11 @@ fn plan_discard(
                     .ordinary
                     .get(file.path)
                     .and_then(|s| s.as_ref())
-                    .ok_or(HOST)?;
+                    .ok_or(OPERATION_RESTRICTED)?;
                 if entry.xy == "AD" {
                     if inspect_deleted_disk_kind(canon_root, file.path)? != DeletedDiskKind::Missing
                     {
-                        return Err(HOST);
+                        return Err(OPERATION_RESTRICTED);
                     }
                 } else {
                     verify_regular_file(canon_root, root_dev, file.path, dir_cache)?;
@@ -873,7 +861,7 @@ fn plan_discard(
                 restore.push(file.path);
             }
             "renamed" => {
-                let old_path = file.old_path.ok_or(HOST)?;
+                let old_path = file.old_path.ok_or(OPERATION_RESTRICTED)?;
                 verify_regular_file(canon_root, root_dev, file.path, dir_cache)?;
                 remove.push(file.path);
                 restore.push(old_path);
@@ -911,7 +899,7 @@ fn plan_discard(
                     }
                 }
             }
-            _ => return Err(HOST),
+            _ => return Err(OPERATION_RESTRICTED),
         }
     }
 
@@ -950,8 +938,9 @@ fn plan_discard(
             dir_cache,
         )? {
             TargetOccupancy::Safe | TargetOccupancy::CoveredDirectory => {}
-            TargetOccupancy::Occupied => return Err(OPERATION_RESTRICTED),
-            TargetOccupancy::DelegateHost => return Err(HOST),
+            TargetOccupancy::Occupied | TargetOccupancy::Restricted => {
+                return Err(OPERATION_RESTRICTED);
+            }
         }
         if has_index_df_conflict(
             canon_root,
@@ -988,7 +977,7 @@ fn plan_discard(
                 continue;
             }
             if paths_conflict(target, other) {
-                return Err(HOST);
+                return Err(OPERATION_RESTRICTED);
             }
         }
     }
@@ -1317,7 +1306,7 @@ mod tests {
     ) -> Result<super::super::WritePlan, &'static str> {
         match run_plan_mock(root, req, s, f, raw)? {
             ExecutionPlan::Single(plan) => Ok(plan),
-            _ => Err(HOST),
+            _ => Err("multi_phase"),
         }
     }
 
@@ -1422,7 +1411,7 @@ mod tests {
         });
         assert_eq!(
             run_prepare_mock(&repo.0, &creq, &s, &s, &raw).err(),
-            Some(HOST)
+            Some("multi_phase")
         );
         match run_plan_mock(&repo.0, &creq, &s, &s, &raw).expect("multi commit") {
             ExecutionPlan::CommitWithUntracked {
@@ -1717,7 +1706,7 @@ mod tests {
     }
 
     #[test]
-    fn delegates_complex_and_ambiguous_cases() {
+    fn rejects_complex_and_ambiguous_cases() {
         let repo = TempRepo::new();
         repo.write("a.txt", "x");
         let s = snap(json!([
@@ -1728,15 +1717,17 @@ mod tests {
         )]);
         let req_a =
             json!({"action":"commit","project":"/p","version":1,"message":"ok","paths":["a.txt"]});
-        for (req, raw) in [
-            (req_a.clone(), ita.clone()),
+        for (req, raw, expected) in [
+            (req_a.clone(), ita.clone(), OPERATION_RESTRICTED),
             (
                 json!({"action":"commit","project":"/p","version":1,"handle":"h1","message":"ok","paths":["a.txt"]}),
                 ita.clone(),
+                INVALID_REQUEST,
             ),
             (
                 json!({"action":"discard","project":"/p","version":1,"confirmed":true,"paths":["a.txt"]}),
                 ita,
+                OPERATION_RESTRICTED,
             ),
             (
                 req_a,
@@ -1744,11 +1735,12 @@ mod tests {
                     &format!("1 A. N... 000000 100644 100644 {ZERO} {OID} a.txt"),
                     &format!("1 D. N... 100644 000000 000000 {OID} {ZERO} A.txt"),
                 ]),
+                OPERATION_RESTRICTED,
             ),
         ] {
             assert_eq!(
                 run_prepare_mock(&repo.0, &req, &s, &s, &raw).err(),
-                Some(HOST)
+                Some(expected)
             );
         }
     }
@@ -1924,7 +1916,7 @@ mod tests {
             .unwrap();
         assert_eq!(steps, ["commit"]);
 
-        // Pre-flight failure on commit step delegates via HOST without running add.
+        // Pre-flight failure on commit step aborts without running add.
         let multi_commit = json!({
             "action": "commit",
             "project": "/p",
@@ -1936,12 +1928,12 @@ mod tests {
         let preflight = plan(&multi_commit).prepare_with(|p, _| {
             prepared.push(p.args[0].clone());
             if p.args[0] == "commit" {
-                Err(HOST)
+                Err(OPERATION_RESTRICTED)
             } else {
                 Ok(p)
             }
         });
-        assert_eq!(preflight.err(), Some(HOST));
+        assert_eq!(preflight.err(), Some(OPERATION_RESTRICTED));
         assert_eq!(prepared, ["add", "commit"]);
 
         for (fail, expected) in [
@@ -2037,11 +2029,11 @@ mod tests {
             &format!("2 R. N... 100644 100644 100644 {OID} {OID} R100 ren.txt\0old.txt"),
         ]);
 
-        // Symlink on selected path delegates conservatively.
+        // Symlink on selected path is rejected conservatively.
         let sel_sym = json!({"action":"discard","project":"/p","version":1,"confirmed":true,"paths":["sym.txt"]});
         assert_eq!(
             run_plan_mock(&repo.0, &sel_sym, &s, &s, &raw).err(),
-            Some(HOST)
+            Some(OPERATION_RESTRICTED)
         );
 
         // Unselected symlink occupying rename oldPath is refused.

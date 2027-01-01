@@ -19,8 +19,9 @@ use std::path::Path;
 
 use author::{AuthorMeta, CachedAuthor, remember_author};
 
-const HOST: &str = super::HOST;
 const INVALID_REQUEST: &str = "invalid_request";
+const OPERATION_RESTRICTED: &str = "operation_restricted";
+const REQUEST_FAILED: &str = "request_failed";
 const LIST_BUDGET: isize = 512 * 1024;
 const MAX_GRAPH_OIDS: usize = 5_000;
 
@@ -120,7 +121,7 @@ impl History {
         O: Fn(&str) -> bool,
     {
         if !root.is_absolute() {
-            return Err(HOST);
+            return Err(OPERATION_RESTRICTED);
         }
         let action = data
             .get("action")
@@ -152,7 +153,7 @@ impl History {
                 }
                 graph::read_graph(self, root, status, data, run_git, safe, redact, is_oid)
             }
-            _ => Err(HOST),
+            _ => Err(INVALID_REQUEST),
         }
     }
 
@@ -188,7 +189,7 @@ impl History {
         O: Fn(&str) -> bool,
     {
         if !root.is_absolute() {
-            return Err(HOST);
+            return Err(OPERATION_RESTRICTED);
         }
         details::decorate_status(self, root, status, run_git, safe, redact, is_oid)
     }

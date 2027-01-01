@@ -2,8 +2,8 @@
 //!
 //! Mirrors `native/desktop/preview/live-files.ts` and `native/host-kernel/src/file_io/mutate.rs`:
 //! symlinks are moved/copied/removed as links themselves, batch operations pre-validate all
-//! sources and destinations and roll back on I/O failure, and host-dependent trash/legacy-nonce
-//! flows delegate to `"needs_host"` strictly before any filesystem side effects.
+//! sources and destinations and roll back on I/O failure, and stateless callers without local
+//! trash/nonce context are rejected with `"operation_restricted"` before any filesystem side effects.
 
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
@@ -728,8 +728,8 @@ pub(super) fn handle_prepare_delete(body: &Map<String, Value>) -> Result<Value, 
         check_optional_fields(body, &["path"], &[])?;
     }
     let _ = require_safe_path(body, "path")?;
-    // Legacy nonce confirmation is stateful in the Node host; delegate before any side effects.
-    Err("needs_host")
+    // Stateless callers cannot own per-row confirmation nonces.
+    Err("operation_restricted")
 }
 
 /// Validates a single local trash target strictly inside `root`, rejecting every symlink,
@@ -851,18 +851,18 @@ fn handle_local_delete_with_executor<E: trash::TrashExecutor + ?Sized>(
     executor: &E,
 ) -> Result<Value, &'static str> {
     if !body.contains_key("paths") {
-        // Legacy prepareDelete + nonce delete flow.
+        // Legacy prepareDelete + nonce delete flow requires stateful confirmation store.
         check_optional_fields(body, &["path", "nonce", "permanently"], &[])?;
         let _ = require_safe_path(body, "path")?;
         body.get("permanently")
             .and_then(Value::as_bool)
             .ok_or("invalid_request")?;
-        return Err("needs_host");
+        return Err("operation_restricted");
     }
 
     check_optional_fields(body, &["paths", "permanently", "confirmed"], &["root"])?;
     if project_str.starts_with("kettu-host:") {
-        return Err("needs_host");
+        return Err("operation_restricted");
     }
     let target_root =
         resolve_target_root(profile, base, workspace_root, project_str, body.get("root"))?;
@@ -901,8 +901,8 @@ fn handle_local_delete_with_executor<E: trash::TrashExecutor + ?Sized>(
     }
 
     if !allow_trash {
-        // Stateless path without local system trash permissions delegates before any side effects.
-        return Err("needs_host");
+        // Stateless path without local system trash permissions fails closed before any side effects.
+        return Err("operation_restricted");
     }
 
     let root_meta = fs::symlink_metadata(&target_root).map_err(|err| {
@@ -1134,7 +1134,7 @@ mod tests {
     }
 
     #[test]
-    fn stateless_handle_delete_delegates_trash_and_keeps_permanent_delete() {
+    fn stateless_handle_delete_rejects_trash_and_keeps_permanent_delete() {
         let sb = Sandbox::new("stateless");
         let ws = sb.dir("ws");
         sb.write(&ws, "keep.txt", b"hello");
@@ -1151,7 +1151,7 @@ mod tests {
         );
         assert_eq!(
             handle_delete(None, &ws, &ws, proj, &trash_body),
-            Err("needs_host")
+            Err("operation_restricted")
         );
         assert!(ws.join("keep.txt").is_file());
 
@@ -1388,7 +1388,7 @@ mod tests {
             Err("operation_restricted")
         );
 
-        // Remote project and remote root -> needs_host.
+        // Remote project and remote root -> operation_restricted.
         let remote_proj = "kettu-host:0123456789abcdef0123456789abcdef:/home/alice/repo";
         let remote_body = delete_body(
             remote_proj,
@@ -1405,7 +1405,7 @@ mod tests {
                 &test_trash_options(),
                 &exec,
             ),
-            Err("needs_host")
+            Err("operation_restricted")
         );
 
         let remote_root_body = delete_body(
@@ -1428,7 +1428,7 @@ mod tests {
                 &test_trash_options(),
                 &exec,
             ),
-            Err("needs_host")
+            Err("operation_restricted")
         );
 
         // Unauthorized external root -> operation_restricted.

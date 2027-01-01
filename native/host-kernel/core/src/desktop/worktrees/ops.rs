@@ -1,8 +1,8 @@
 //! Local Git worktree mutation primitives: base resolution, saved-commit protection,
-//! atomic rollback, safe removal, multi-repo `addRepository`, creation, and recovery.
+//! atomic rollback, safe removal, multi-repo `addRepository`, creation, recovery, and
+//! external linked-worktree resolution.
 //!
 //! Mirrors `native/host-kernel/src/worktrees/ops.rs`, `rollback.rs`, and `saved_commits.rs`.
-//! Never returns `WorktreeOpError::NeedsHost` after performing any side effect.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -19,7 +19,8 @@ use super::git_inspect::{
     WorktreeRepoInspection, branch_head, ensure_repo_safe, entry_of,
     extract_unreadable_worktree_id, inspect_worktree, is_ancestor, is_branch_made_meanwhile,
     is_commit_oid, is_retryable_worktree_remove_error, is_safe_leftover_dir, list_worktrees,
-    resolve_commit, revision_count, run_git, run_git_mut, same_inspection, verify_dot_git,
+    read_dot_git_pointer, resolve_commit, revision_count, run_git, run_git_mut, same_inspection,
+    verify_dot_git, verify_mutual_worktree_links,
 };
 use super::layout::{
     DEFAULT_REMOVE_RETRY_DELAYS_MS, PrepareTargetStatus, RepoPathMapping, SelectRepositoriesResult,
@@ -52,7 +53,6 @@ pub(super) enum WorktreeOpError {
     Conflict,
     NotFound,
     Restricted,
-    NeedsHost,
     GitRefused(String),
     Failed,
 }
@@ -64,7 +64,6 @@ impl WorktreeOpError {
             Self::Conflict => "conflict",
             Self::NotFound => "not_found",
             Self::Restricted => "operation_restricted",
-            Self::NeedsHost => "needs_host",
             Self::GitRefused(_) | Self::Failed => "request_failed",
         }
     }
@@ -82,7 +81,6 @@ fn check_cancelled(cancel: Option<&AtomicBool>) -> Result<(), WorktreeOpError> {
 
 fn map_pre_err(code: &'static str) -> WorktreeOpError {
     match code {
-        "needs_host" => WorktreeOpError::NeedsHost,
         "invalid_request" => WorktreeOpError::InvalidRequest,
         "conflict" => WorktreeOpError::Conflict,
         "not_found" => WorktreeOpError::NotFound,
@@ -434,7 +432,7 @@ fn drop_saved_refs(
         args.extend(["--points-at", oid]);
     }
     args.push(SAVED_REFS);
-    let out = run_git_mut(Path::new(repo), &args, COMMAND_TIMEOUT, None, false)
+    let out = run_git_mut(Path::new(repo), &args, COMMAND_TIMEOUT, None)
         .map_err(|_| WorktreeOpError::Failed)?;
     if !out.ok() {
         return Ok(());
@@ -457,7 +455,6 @@ fn drop_saved_refs(
                 &["update-ref", "-d", reference, oid],
                 COMMAND_TIMEOUT,
                 None,
-                false,
             );
         }
     }
@@ -546,7 +543,6 @@ fn keep_before_removal(
             ],
             COMMAND_TIMEOUT,
             None,
-            false,
         )
         .map_err(|_| WorktreeOpError::Failed)?;
         if !res.ok() {
@@ -614,7 +610,6 @@ fn common_git_dir(repo: &str, is_windows: bool) -> Option<String> {
         &["rev-parse", "--git-common-dir"],
         COMMAND_TIMEOUT,
         None,
-        false,
     )
     .ok()?;
     if !res.ok() {
@@ -701,7 +696,6 @@ fn clear_failed_add(target: &RollbackWorktreeTarget, branch: &str, is_windows: b
         &["log", "-g", "--format=%gs", &ref_name, "--"],
         COMMAND_TIMEOUT,
         None,
-        false,
     ) else {
         return false;
     };
@@ -713,7 +707,6 @@ fn clear_failed_add(target: &RollbackWorktreeTarget, branch: &str, is_windows: b
         &["update-ref", "-d", &ref_name, &target.base_oid],
         COMMAND_TIMEOUT,
         None,
-        false,
     )
     .is_ok_and(|res| res.ok())
 }
@@ -726,7 +719,7 @@ fn run_worktree_add(
     cancel: Option<&AtomicBool>,
     is_windows: bool,
 ) -> Result<GitOutput, WorktreeOpError> {
-    let mut result = run_git_mut(Path::new(repo), args, WORKTREE_ADD_TIMEOUT, cancel, false)
+    let mut result = run_git_mut(Path::new(repo), args, WORKTREE_ADD_TIMEOUT, cancel)
         .map_err(|_| WorktreeOpError::Failed)?;
     for &delay in DEFAULT_ADD_RETRY_DELAYS_MS {
         if result.ok() || !met_unreadable_record(repo, target_path, &result, is_windows) {
@@ -740,7 +733,7 @@ fn run_worktree_add(
             Some((target, branch)) => clear_failed_add(target, branch, is_windows),
         };
         if cleared {
-            result = run_git_mut(Path::new(repo), args, WORKTREE_ADD_TIMEOUT, cancel, false)
+            result = run_git_mut(Path::new(repo), args, WORKTREE_ADD_TIMEOUT, cancel)
                 .map_err(|_| WorktreeOpError::Failed)?;
         }
     }
@@ -768,14 +761,8 @@ fn remove_registered_worktree_with_retry(
     args.push(worktree_path);
 
     for attempt in 0usize.. {
-        let result = run_git_mut(
-            Path::new(repo_path),
-            &args,
-            WORKTREE_REMOVE_TIMEOUT,
-            None,
-            false,
-        )
-        .map_err(|_| WorktreeOpError::Failed)?;
+        let result = run_git_mut(Path::new(repo_path), &args, WORKTREE_REMOVE_TIMEOUT, None)
+            .map_err(|_| WorktreeOpError::Failed)?;
         if result.ok() {
             return Ok(());
         }
@@ -900,7 +887,6 @@ pub(super) fn rollback_attempted_worktree(
             &["update-ref", "-d", &ref_name, &target.base_oid],
             COMMAND_TIMEOUT,
             None,
-            false,
         )
         .is_ok_and(|res| res.ok())
         {
@@ -957,7 +943,6 @@ fn delete_branch_safely(
         &["branch", "-d", "--", branch],
         COMMAND_TIMEOUT,
         None,
-        false,
     )
     .map_err(|_| WorktreeOpError::Failed)?;
     if deleted.ok() {
@@ -980,7 +965,6 @@ fn delete_branch_safely(
         &["update-ref", "-d", &ref_name, head_oid],
         COMMAND_TIMEOUT,
         None,
-        false,
     )
     .map_err(|_| WorktreeOpError::Failed)?;
     if !ref_res.ok() {
@@ -1002,7 +986,6 @@ fn is_gitlink_in_repo(parent_repo_path: &str, child_path: &str, is_windows: bool
         &["ls-files", "--stage", "--", &rel],
         COMMAND_TIMEOUT,
         None,
-        false,
     )
     .ok()
     .is_some_and(|r| r.ok() && r.stdout.starts_with("160000 "))
@@ -1015,7 +998,6 @@ fn prune_repo(repo_path: &str) {
             &["worktree", "prune"],
             COMMAND_TIMEOUT,
             None,
-            false,
         );
     }
 }
@@ -1086,7 +1068,7 @@ fn format_kept_nested(repo_name: &str, zh: bool) -> String {
 
 /// Executes local worktree removal (single-repo or multi-repo task folder) after verifying
 /// repository safety and inspection parity. Invokes `on_before_mutate` only after all
-/// pre-mutation checks pass. Never returns `NeedsHost` after side effects.
+/// pre-mutation checks pass.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn remove_worktree_local(
     project_path: &str,
@@ -1097,7 +1079,7 @@ pub(super) fn remove_worktree_local(
     is_windows: bool,
     on_before_mutate: impl FnOnce(),
 ) -> Result<RemoveLocalOutput, WorktreeOpError> {
-    // Pre-mutation safety checks: delegate unsafe repo configs BEFORE any mutation.
+    // Pre-mutation safety checks before any filesystem or Git mutation.
     if worktree.repositories.is_empty() {
         if is_existing_dir(project_path) {
             ensure_repo_safe(Path::new(project_path)).map_err(map_pre_err)?;
@@ -1507,7 +1489,7 @@ impl TakenNames {
     }
 }
 
-fn taken_names(repo: &str, allow_needs_host: bool) -> Result<TakenNames, WorktreeOpError> {
+fn taken_names(repo: &str) -> Result<TakenNames, WorktreeOpError> {
     let res = run_git_mut(
         Path::new(repo),
         &[
@@ -1518,7 +1500,6 @@ fn taken_names(repo: &str, allow_needs_host: bool) -> Result<TakenNames, Worktre
         ],
         COMMAND_TIMEOUT,
         None,
-        allow_needs_host,
     )
     .map_err(map_pre_err)?;
     if !res.ok() {
@@ -1735,7 +1716,7 @@ fn create_single_local(
         }
     };
 
-    let taken = taken_names(repo_root, true)?;
+    let taken = taken_names(repo_root)?;
     let root = ensure_worktree_root(params.configured_root.as_deref(), repo_root, is_windows)
         .map_err(map_pre_err)?;
     let registered: Vec<String> = list_worktrees(repo_root, is_windows)
@@ -1893,7 +1874,7 @@ fn create_task_folder_local(
         let mut taken_list = Vec::with_capacity(selected.len());
         let mut registered = Vec::new();
         for repo in &selected {
-            taken_list.push(taken_names(repo, false)?);
+            taken_list.push(taken_names(repo)?);
             if let Ok(list) = list_worktrees(repo, is_windows) {
                 registered.extend(list.into_iter().map(|e| e.path));
             }
@@ -2400,4 +2381,215 @@ pub(super) fn prune_missing_worktree_local(
         }
     }
     Ok(pruned)
+}
+
+// ---------------------------------------------------------------------------
+// External linked worktree resolution (mirrors `host-kernel/src/worktrees/ops.rs`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub(super) struct LinkedWorktreeInfo {
+    pub(super) main_repo_path: String,
+    pub(super) worktree_path: String,
+    pub(super) branch: Option<String>,
+    pub(super) head_oid: Option<String>,
+    pub(super) base: String,
+    pub(super) base_oid: Option<String>,
+    pub(super) bare_main: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(super) enum LinkedWorktreeResolution {
+    NotLinkedWorktree,
+    Invalid,
+    Linked(LinkedWorktreeInfo),
+}
+
+fn is_worktree_gitdir_pointer(pointer: &str) -> bool {
+    let normalized = pointer.replace('\\', "/");
+    let trimmed = normalized.trim_end_matches('/');
+    let Some((prefix, leaf)) = trimmed.rsplit_once('/') else {
+        return false;
+    };
+    if leaf.is_empty() {
+        return false;
+    }
+    let parent = prefix.rsplit('/').next().unwrap_or(prefix);
+    parent.eq_ignore_ascii_case("worktrees")
+}
+
+fn stderr_mentions_broken_worktree(stderr: &str) -> bool {
+    for raw_line in stderr.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let lower = line.to_ascii_lowercase();
+        let Some(pos) = lower.find("not a git repository:") else {
+            continue;
+        };
+        let rest = line[pos + "not a git repository:".len()..].trim_start();
+        if is_worktree_gitdir_pointer(rest) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Verifies via Git metadata and mutual `.git` <-> `gitdir` pointer checks whether `target_path`
+/// is an active linked Git worktree and resolves its owning main repository and base metadata.
+pub(super) fn resolve_linked_worktree(
+    target_path: &str,
+    is_windows: bool,
+) -> LinkedWorktreeResolution {
+    let requested_path = canonicalize_clean(target_path, is_windows)
+        .unwrap_or_else(|| resolve_path(target_path, is_windows));
+
+    let dot_git = join_path(&requested_path, ".git", is_windows);
+    if let Ok(meta) = fs::symlink_metadata(&dot_git)
+        && is_symlink_or_junction(Path::new(&dot_git), &meta)
+    {
+        return LinkedWorktreeResolution::Invalid;
+    }
+
+    let rev = match run_git(
+        Path::new(&requested_path),
+        &[
+            "rev-parse",
+            "--show-toplevel",
+            "--absolute-git-dir",
+            "--git-common-dir",
+        ],
+        COMMAND_TIMEOUT,
+    ) {
+        Ok(out) => out,
+        Err("operation_restricted") => return LinkedWorktreeResolution::Invalid,
+        Err(_) => {
+            if let Some(pointer) = read_dot_git_pointer(&requested_path, is_windows)
+                && is_worktree_gitdir_pointer(&pointer)
+            {
+                return LinkedWorktreeResolution::Invalid;
+            }
+            return LinkedWorktreeResolution::NotLinkedWorktree;
+        }
+    };
+
+    if !rev.ok() {
+        if let Some(pointer) = read_dot_git_pointer(&requested_path, is_windows)
+            && is_worktree_gitdir_pointer(&pointer)
+        {
+            return LinkedWorktreeResolution::Invalid;
+        }
+        if stderr_mentions_broken_worktree(&rev.stderr) {
+            return LinkedWorktreeResolution::Invalid;
+        }
+        return LinkedWorktreeResolution::NotLinkedWorktree;
+    }
+
+    let lines: Vec<&str> = rev
+        .stdout
+        .split('\n')
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.len() < 3 {
+        return LinkedWorktreeResolution::NotLinkedWorktree;
+    }
+
+    let resolved_top = resolve_git_path(&requested_path, lines[0], is_windows);
+    let resolved_git = resolve_git_path(&requested_path, lines[1], is_windows);
+    let resolved_common = resolve_git_path(&requested_path, lines[2], is_windows);
+    let toplevel = canonicalize_clean(&resolved_top, is_windows).unwrap_or(resolved_top);
+    let git_dir = canonicalize_clean(&resolved_git, is_windows).unwrap_or(resolved_git);
+    let common_dir = canonicalize_clean(&resolved_common, is_windows).unwrap_or(resolved_common);
+
+    if same_path(&git_dir, &common_dir, is_windows) {
+        return LinkedWorktreeResolution::NotLinkedWorktree;
+    }
+    if !is_inside(&git_dir, &common_dir, is_windows) {
+        return LinkedWorktreeResolution::Invalid;
+    }
+
+    let Ok(listed) = list_worktrees(&toplevel, is_windows) else {
+        return LinkedWorktreeResolution::Invalid;
+    };
+    if listed.is_empty() {
+        return LinkedWorktreeResolution::Invalid;
+    }
+    let main_entry = &listed[0];
+    let Some(matched) = listed
+        .get(1..)
+        .unwrap_or(&[])
+        .iter()
+        .find(|entry| same_path(&entry.path, &toplevel, is_windows))
+    else {
+        if same_path(&main_entry.path, &toplevel, is_windows) {
+            return LinkedWorktreeResolution::NotLinkedWorktree;
+        }
+        return LinkedWorktreeResolution::Invalid;
+    };
+    if matched.prunable {
+        return LinkedWorktreeResolution::Invalid;
+    }
+
+    if verify_mutual_worktree_links(&toplevel, &git_dir, &common_dir, is_windows).is_err() {
+        return LinkedWorktreeResolution::Invalid;
+    }
+    if !main_entry.bare {
+        let main_matched = list_worktrees(&main_entry.path, is_windows)
+            .ok()
+            .and_then(|list| {
+                list.into_iter()
+                    .skip(1)
+                    .find(|entry| same_path(&entry.path, &toplevel, is_windows))
+            });
+        if main_matched.is_none_or(|entry| entry.prunable) {
+            return LinkedWorktreeResolution::Invalid;
+        }
+    }
+
+    let branch = if matched.detached {
+        None
+    } else {
+        matched.branch.clone()
+    };
+    let head_oid = match matched.head.clone() {
+        Some(oid) => Some(oid),
+        None => resolve_commit(&toplevel, "HEAD").ok().flatten(),
+    };
+    let default_resolved = if main_entry.bare {
+        None
+    } else {
+        resolve_default_base(&main_entry.path).ok().flatten()
+    };
+
+    let (base, base_oid) = if let Some(def) = default_resolved {
+        let mut out_oid = def.base_oid.clone();
+        if let Some(ref h_oid) = head_oid
+            && let Ok(mb) = run_git(
+                Path::new(&main_entry.path),
+                &["merge-base", &def.base_oid, h_oid],
+                COMMAND_TIMEOUT,
+            )
+            && mb.ok()
+        {
+            let trimmed = mb.stdout.trim();
+            if is_commit_oid(trimmed) {
+                out_oid = trimmed.to_owned();
+            }
+        }
+        (def.base, Some(out_oid))
+    } else {
+        (
+            branch.clone().unwrap_or_else(|| "HEAD".to_owned()),
+            head_oid.clone(),
+        )
+    };
+
+    LinkedWorktreeResolution::Linked(LinkedWorktreeInfo {
+        main_repo_path: main_entry.path.clone(),
+        worktree_path: matched.path.clone(),
+        branch,
+        head_oid,
+        base,
+        base_oid,
+        bare_main: main_entry.bare,
+    })
 }

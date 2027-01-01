@@ -243,9 +243,11 @@ pub(super) fn stat_outside_path(
     let sep = if is_windows { '\\' } else { '/' };
 
     let written = if raw.starts_with("~/") || raw.starts_with(r"~\") {
-        let home = match home_override {
-            Some(h) if !h.is_empty() => h.to_owned(),
-            _ => os_home_dir().ok_or("needs_host")?,
+        let Some(home) = (match home_override {
+            Some(h) if !h.is_empty() => Some(h.to_owned()),
+            _ => os_home_dir(),
+        }) else {
+            return Ok(None);
         };
         format!("{home}{sep}{}", &raw[2..])
     } else {

@@ -81,11 +81,11 @@ fn run_real_git(dir: &Path, args: &[&str]) -> Result<String, &'static str> {
             if cfg!(windows) { "NUL" } else { "/dev/null" },
         )
         .output()
-        .map_err(|_| HOST)?;
+        .map_err(|_| REQUEST_FAILED)?;
     if !out.status.success() {
-        return Err(HOST);
+        return Err(REQUEST_FAILED);
     }
-    String::from_utf8(out.stdout).map_err(|_| HOST)
+    String::from_utf8(out.stdout).map_err(|_| REQUEST_FAILED)
 }
 
 fn test_is_oid(s: &str) -> bool {
@@ -954,7 +954,7 @@ fn rejects_invalid_inputs_and_unsafe_text_without_mutating_state() {
         Err(INVALID_REQUEST)
     );
 
-    // Redaction-sensitive subject delegates to HOST before mutating `revision`.
+    // Redaction-sensitive subject fails before mutating `revision`.
     let mut mock_git = |_dir: &Path, args: &[&str]| -> Result<String, &'static str> {
         if args.contains(&"-s") {
             Ok(format!(
@@ -973,7 +973,7 @@ fn rejects_invalid_inputs_and_unsafe_text_without_mutating_state() {
         &test_fields,
         &test_is_oid,
     );
-    assert_eq!(unsafe_res, Err(HOST));
+    assert_eq!(unsafe_res, Err(REQUEST_FAILED));
     assert!(history.revision.is_none());
 }
 

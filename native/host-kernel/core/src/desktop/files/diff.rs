@@ -6,16 +6,15 @@
 //! `native/host-kernel/src/file_diff.rs`.
 //!
 //! Reuses `git_read` hardened read-only Git execution (`--no-optional-locks`,
-//! `GIT_OPTIONAL_LOCKS=0`, safe repo config / submodule / filter guards).
+//! `GIT_OPTIONAL_LOCKS=0`, neutralized repo-local filters).
 //! Decodes UTF-8, UTF-16, and persisted/detected legacy encodings natively via
-//! `encoding.rs`; delegates nested-subdirectory repos, external filters, and
-//! ambiguous refs to `Err("needs_host")` before producing any imprecise result.
+//! `encoding.rs`, including subdirectory workspaces inside an outer Git repository.
 
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::ops::Range;
-use std::path::{Component, Path};
+use std::path::Path;
 
 use serde_json::{Map, Value, json};
 
@@ -30,8 +29,6 @@ use super::{
     is_symlink_or_reparse, open_verified_regular_file, path_key, redact_log_text,
     require_safe_path, resolve_confined, utf16_len, validate_root, within_key,
 };
-
-const NEEDS_HOST: &str = "needs_host";
 
 const DIFF_SIDE_LIMIT: u64 = 1024 * 1024;
 const LARGE_DISK_BINARY_SNIFF_BYTES: usize = 8 * 1024;
@@ -138,53 +135,55 @@ pub(super) fn handle_diff(
         // Matches `git.fileDiff` throwing `notRepository` -> safe `request_failed`.
         return Err("request_failed");
     };
-    if repo.workspace_prefix.is_some() {
-        // Subdirectory workspace inside an outer git repo: host resolves paths against
-        // the outer repo root; delegate rather than guessing path prefix translation.
-        return Err(NEEDS_HOST);
-    }
+    let git_cwd = &repo.canon_repo;
+    let to_repo_path = |p: &str| match repo.workspace_prefix.as_deref() {
+        Some(prefix) => format!("{prefix}/{p}"),
+        None => p.to_owned(),
+    };
 
     let place = resolve_encoding_place(
         profile,
         base,
         workspace_root,
         &target_root,
-        &canonical_root.path,
+        git_cwd,
         rel_path,
     )?;
     let choice = load_encoding_choice(profile, &place)?;
 
     let old_name = old_path.unwrap_or(rel_path);
+    let git_rel_path = to_repo_path(rel_path);
+    let git_old_name = to_repo_path(old_name);
+    let git_old_path = old_path.map(to_repo_path);
     let (old_side, new_side, commit_revs): (RawSide, RawSide, Option<(String, String)>) =
         match git_ref {
             None => {
                 let disk_side = read_disk_side(&canonical_root, rel_path)?;
-                let head_side = if is_unborn_head(&canonical_root.path)? {
+                let head_side = if is_unborn_head(git_cwd)? {
                     RawSide::Missing
                 } else {
-                    match probe_tree_entry(&canonical_root.path, "HEAD", old_name)? {
+                    match probe_tree_entry(git_cwd, "HEAD", &git_old_name)? {
                         TreeEntry::Missing => RawSide::Missing,
                         TreeEntry::Blob { size, .. } if size > DIFF_SIDE_LIMIT => RawSide::TooLarge,
                         TreeEntry::Blob {
                             size,
                             is_symlink: true,
-                        } => read_raw_blob(&canonical_root.path, "HEAD", old_name, size)?,
+                        } => read_raw_blob(git_cwd, "HEAD", &git_old_name, size)?,
                         TreeEntry::Blob {
                             size,
                             is_symlink: false,
-                        } => read_checkout_blob(&canonical_root.path, old_name, size)?,
+                        } => read_checkout_blob(git_cwd, &git_old_name, size)?,
                     }
                 };
                 (head_side, disk_side, None)
             }
             Some(raw_ref) => {
-                let (resolved_oid, parent_oid) =
-                    resolve_commit_parents(&canonical_root.path, raw_ref)?;
+                let (resolved_oid, parent_oid) = resolve_commit_parents(git_cwd, raw_ref)?;
                 let old_side = match parent_oid.as_deref() {
                     None => RawSide::Missing,
-                    Some(parent) => read_commit_side(&canonical_root.path, parent, old_name)?,
+                    Some(parent) => read_commit_side(git_cwd, parent, &git_old_name)?,
                 };
-                let new_side = read_commit_side(&canonical_root.path, &resolved_oid, rel_path)?;
+                let new_side = read_commit_side(git_cwd, &resolved_oid, &git_rel_path)?;
                 let revs = parent_oid.map(|parent| (parent, resolved_oid));
                 (old_side, new_side, revs)
             }
@@ -220,8 +219,11 @@ pub(super) fn handle_diff(
         if old_side.is_present() && new_side.is_present() {
             return build_large_patch_view(
                 &canonical_root,
+                git_cwd,
                 rel_path,
                 old_path,
+                &git_rel_path,
+                git_old_path.as_deref(),
                 git_ref,
                 commit_revs.as_ref().map(|(p, c)| (p.as_str(), c.as_str())),
                 choice,
@@ -293,32 +295,8 @@ pub(super) fn handle_diff(
 // Working-tree and Git object readers (read-only, symlink-safe)
 // ---------------------------------------------------------------------------
 
-fn verify_confined_segments(root: &Path, canonical: &Path, segments: &[&str]) -> bool {
-    let Ok(rel) = canonical.strip_prefix(root) else {
-        return false;
-    };
-    let mut comps = rel.components();
-    for seg in segments {
-        let Some(Component::Normal(os)) = comps.next() else {
-            return false;
-        };
-        let Some(name) = os.to_str() else {
-            return false;
-        };
-        let same = if cfg!(windows) {
-            name == *seg || name.to_lowercase() == seg.to_lowercase()
-        } else {
-            name == *seg
-        };
-        if !same {
-            return false;
-        }
-    }
-    comps.next().is_none()
-}
-
 fn read_symlink_target_bytes(path: &Path) -> Result<RawSide, &'static str> {
-    let target = fs::read_link(path).map_err(|_| NEEDS_HOST)?;
+    let target = fs::read_link(path).map_err(|_| "request_failed")?;
     #[cfg(unix)]
     let bytes = {
         use std::os::unix::ffi::OsStrExt;
@@ -349,26 +327,27 @@ fn read_disk_side(root: &CanonicalRoot, rel: &str) -> Result<RawSide, &'static s
         let meta = match fs::symlink_metadata(&current) {
             Ok(meta) => meta,
             Err(err) if is_gone_error(&err) => return Ok(RawSide::Missing),
-            Err(_) => return Err(NEEDS_HOST),
+            Err(_) => return Err("request_failed"),
         };
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
             if meta.dev() != root.dev {
-                return Err(NEEDS_HOST);
+                return Err("operation_restricted");
             }
         }
         if idx + 1 < segments.len() {
             if is_symlink_or_reparse(&meta) {
-                // Reject parent symlinks escaping the workspace; delegate in-repo parent symlinks.
-                let escaped = fs::canonicalize(&current)
-                    .map(|canon| !within_key(&root.key, &path_key(&canon)))
-                    .unwrap_or(true);
-                return Err(if escaped {
-                    "operation_restricted"
-                } else {
-                    NEEDS_HOST
-                });
+                let canon = match fs::canonicalize(&current) {
+                    Ok(canon) => canon,
+                    Err(err) if is_gone_error(&err) => return Ok(RawSide::Missing),
+                    Err(_) => return Err("operation_restricted"),
+                };
+                if !within_key(&root.key, &path_key(&canon)) {
+                    return Err("operation_restricted");
+                }
+                current = canon;
+                continue;
             }
             if meta.is_dir() {
                 continue;
@@ -376,7 +355,7 @@ fn read_disk_side(root: &CanonicalRoot, rel: &str) -> Result<RawSide, &'static s
             return if meta.is_file() {
                 Ok(RawSide::Missing)
             } else {
-                Err(NEEDS_HOST)
+                Err("operation_restricted")
             };
         }
 
@@ -385,28 +364,31 @@ fn read_disk_side(root: &CanonicalRoot, rel: &str) -> Result<RawSide, &'static s
             return read_symlink_target_bytes(&current);
         }
         if is_symlink_or_reparse(&meta) {
-            return Err(NEEDS_HOST);
+            return Err("operation_restricted");
         }
         if meta.is_dir() {
             return Ok(RawSide::Missing);
         }
         if !meta.is_file() {
-            return Err(NEEDS_HOST);
+            return Err("operation_restricted");
         }
-        return read_regular_disk_file(root, &current, &segments, &meta);
+        return read_regular_disk_file(root, &current, &meta);
     }
-    Err(NEEDS_HOST)
+    Err("invalid_path")
 }
 
 fn read_regular_disk_file(
     root: &CanonicalRoot,
     current: &Path,
-    segments: &[&str],
     pre: &fs::Metadata,
 ) -> Result<RawSide, &'static str> {
-    let canonical = fs::canonicalize(current).map_err(|_| NEEDS_HOST)?;
-    if !verify_confined_segments(&root.path, &canonical, segments) {
-        return Err(NEEDS_HOST);
+    let canonical = match fs::canonicalize(current) {
+        Ok(c) => c,
+        Err(err) if is_gone_error(&err) => return Ok(RawSide::Missing),
+        Err(_) => return Err("request_failed"),
+    };
+    if !within_key(&root.key, &path_key(&canonical)) {
+        return Err("operation_restricted");
     }
     let mut opts = OpenOptions::new();
     opts.read(true);
@@ -423,17 +405,17 @@ fn read_regular_disk_file(
     let file = match opts.open(&canonical) {
         Ok(file) => file,
         Err(err) if is_gone_error(&err) => return Ok(RawSide::Missing),
-        Err(_) => return Err(NEEDS_HOST),
+        Err(_) => return Err("request_failed"),
     };
-    let post = file.metadata().map_err(|_| NEEDS_HOST)?;
+    let post = file.metadata().map_err(|_| "request_failed")?;
     if is_symlink_or_reparse(&post) || !post.is_file() {
-        return Err(NEEDS_HOST);
+        return Err("operation_restricted");
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if post.dev() != pre.dev() || post.ino() != pre.ino() || post.nlink() > 1 {
-            return Err(NEEDS_HOST);
+        if post.dev() != pre.dev() || post.ino() != pre.ino() {
+            return Err("request_failed");
         }
     }
     #[cfg(not(unix))]
@@ -443,14 +425,14 @@ fn read_regular_disk_file(
         let mut probe = Vec::with_capacity(LARGE_DISK_BINARY_SNIFF_BYTES);
         file.take(LARGE_DISK_BINARY_SNIFF_BYTES as u64)
             .read_to_end(&mut probe)
-            .map_err(|_| NEEDS_HOST)?;
+            .map_err(|_| "request_failed")?;
         return Ok(classify_large_probe(&probe));
     }
 
     let mut bytes = Vec::with_capacity((post.len() as usize).min(64 * 1024));
     file.take(DIFF_SIDE_LIMIT + 1)
         .read_to_end(&mut bytes)
-        .map_err(|_| NEEDS_HOST)?;
+        .map_err(|_| "request_failed")?;
     if (bytes.len() as u64) > DIFF_SIDE_LIMIT {
         return Ok(classify_large_probe(
             &bytes[..bytes.len().min(LARGE_DISK_BINARY_SNIFF_BYTES)],
@@ -470,7 +452,7 @@ fn is_unborn_head(repo_root: &Path) -> Result<bool, &'static str> {
         if is_full_oid(trimmed) {
             return Ok(false);
         }
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     }
     if out.code == Some(1) && out.stdout.trim().is_empty() {
         let status = git_read::run_git_ro(
@@ -490,7 +472,7 @@ fn is_unborn_head(repo_root: &Path) -> Result<bool, &'static str> {
             return Ok(true);
         }
     }
-    Err(NEEDS_HOST)
+    Err("request_failed")
 }
 
 fn resolve_commit_parents(
@@ -503,20 +485,20 @@ fn resolve_commit_parents(
     )?;
     let trimmed = out.trim_end_matches(['\r', '\n']);
     if trimmed.is_empty() || trimmed.contains(['\r', '\n']) {
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     }
     let mut parts = trimmed.split_ascii_whitespace();
-    let commit = parts.next().ok_or(NEEDS_HOST)?;
+    let commit = parts.next().ok_or("request_failed")?;
     if !is_full_oid(commit)
         || commit.len() < raw_ref.len()
         || !commit[..raw_ref.len()].eq_ignore_ascii_case(raw_ref)
     {
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     }
     let mut first_parent = None;
     for parent in parts {
         if !is_full_oid(parent) {
-            return Err(NEEDS_HOST);
+            return Err("request_failed");
         }
         if first_parent.is_none() {
             first_parent = Some(parent.to_owned());
@@ -545,13 +527,13 @@ fn parse_ls_tree_entry(output: &str, expected_path: &str) -> Result<TreeEntry, &
     if output.is_empty() {
         return Ok(TreeEntry::Missing);
     }
-    let record = output.strip_suffix('\0').ok_or(NEEDS_HOST)?;
+    let record = output.strip_suffix('\0').ok_or("request_failed")?;
     if record.contains('\0') {
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     }
-    let (meta, entry_path) = record.split_once('\t').ok_or(NEEDS_HOST)?;
+    let (meta, entry_path) = record.split_once('\t').ok_or("request_failed")?;
     if entry_path != expected_path {
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     }
     let mut parts = meta.split_ascii_whitespace();
     let (Some(mode), Some(obj_type), Some(oid), Some(size_str), None) = (
@@ -561,10 +543,10 @@ fn parse_ls_tree_entry(output: &str, expected_path: &str) -> Result<TreeEntry, &
         parts.next(),
         parts.next(),
     ) else {
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     };
     if !is_full_oid(oid) {
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     }
     if obj_type != "blob" {
         return Ok(TreeEntry::Missing);
@@ -577,15 +559,18 @@ fn parse_ls_tree_entry(output: &str, expected_path: &str) -> Result<TreeEntry, &
         || size_str.is_empty()
         || !size_str.bytes().all(|b| b.is_ascii_digit())
     {
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     }
-    let size = size_str.parse::<u64>().map_err(|_| NEEDS_HOST)?;
+    let size = size_str.parse::<u64>().map_err(|_| "request_failed")?;
     Ok(TreeEntry::Blob { size, is_symlink })
 }
 
-fn check_attr_safe(repo_root: &Path, path: &str) -> Result<(), &'static str> {
-    // Refuse external smudge filters and working-tree-encoding re-encoding before
-    // invoking `--filters` or working-tree `git diff`.
+/// Returns `-c` overrides neutralizing any `filter=<name>` attribute declared for `path`
+/// so read-only `cat-file --filters` and `git diff` never execute external filter commands.
+fn collect_path_filter_overrides(
+    repo_root: &Path,
+    path: &str,
+) -> Result<Vec<String>, &'static str> {
     let attr_out = git_read::run_git_ro(
         repo_root,
         &[
@@ -593,27 +578,31 @@ fn check_attr_safe(repo_root: &Path, path: &str) -> Result<(), &'static str> {
             "check-attr",
             "-z",
             "filter",
-            "working-tree-encoding",
             "--",
             path,
         ],
     )?;
     let fields: Vec<&str> = attr_out
         .strip_suffix('\0')
-        .ok_or(NEEDS_HOST)?
+        .ok_or("request_failed")?
         .split('\0')
         .collect();
-    if fields.len() != 6
-        || fields[0] != path
-        || fields[1] != "filter"
-        || !matches!(fields[2], "unspecified" | "unset")
-        || fields[3] != path
-        || fields[4] != "working-tree-encoding"
-        || !matches!(fields[5], "unspecified" | "unset")
-    {
-        return Err(NEEDS_HOST);
+    if fields.len() != 3 || fields[0] != path || fields[1] != "filter" {
+        return Err("request_failed");
     }
-    Ok(())
+    let val = fields[2];
+    if matches!(val, "unspecified" | "unset")
+        || val.is_empty()
+        || val.contains(['\0', '\r', '\n', '='])
+    {
+        return Ok(Vec::new());
+    }
+    Ok(vec![
+        format!("filter.{val}.clean="),
+        format!("filter.{val}.smudge="),
+        format!("filter.{val}.process="),
+        format!("filter.{val}.required=false"),
+    ])
 }
 
 fn read_checkout_blob(
@@ -621,7 +610,8 @@ fn read_checkout_blob(
     old_name: &str,
     size: u64,
 ) -> Result<RawSide, &'static str> {
-    check_attr_safe(repo_root, old_name)?;
+    let filter_overrides = collect_path_filter_overrides(repo_root, old_name)?;
+    let extra_refs: Vec<&str> = filter_overrides.iter().map(String::as_str).collect();
     if size == 0 {
         return Ok(RawSide::Bytes(Vec::new()));
     }
@@ -629,13 +619,13 @@ fn read_checkout_blob(
     let out = git_read::run_git_ro_bytes_bounded(
         repo_root,
         &["cat-file", "--filters", &spec],
-        &[],
+        &extra_refs,
         DIFF_EXTRA_ENV,
         BLOB_FILTER_MAX_BYTES,
         false,
     )?;
     if out.code != Some(0) || out.truncated {
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     }
     Ok(RawSide::Bytes(out.stdout))
 }
@@ -659,7 +649,7 @@ fn read_raw_blob(
         false,
     )?;
     if out.code != Some(0) || out.truncated {
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     }
     Ok(RawSide::Bytes(out.stdout))
 }
@@ -760,8 +750,10 @@ fn has_single_section_and_hunk(patch: &str) -> bool {
 
 fn read_patch_sample(
     canonical_root: &CanonicalRoot,
+    repo_root: &Path,
     rel_path: &str,
-    old_name: &str,
+    git_rel_path: &str,
+    git_old_name: &str,
     commit_revs: Option<(&str, &str)>,
     side: PatchSide,
 ) -> Option<Vec<u8>> {
@@ -778,9 +770,9 @@ fn read_patch_sample(
             Some(buf)
         }
         (None, PatchSide::Before) => {
-            let spec = format!("HEAD:{old_name}");
+            let spec = format!("HEAD:{git_old_name}");
             git_read::run_git_ro_bytes_bounded(
-                &canonical_root.path,
+                repo_root,
                 &["cat-file", "blob", &spec],
                 DIFF_EXTRA_CONFIG,
                 DIFF_EXTRA_ENV,
@@ -793,11 +785,11 @@ fn read_patch_sample(
         }
         (Some((parent, commit)), side) => {
             let spec = match side {
-                PatchSide::Before => format!("{parent}:{old_name}"),
-                PatchSide::After => format!("{commit}:{rel_path}"),
+                PatchSide::Before => format!("{parent}:{git_old_name}"),
+                PatchSide::After => format!("{commit}:{git_rel_path}"),
             };
             git_read::run_git_ro_bytes_bounded(
-                &canonical_root.path,
+                repo_root,
                 &["cat-file", "blob", &spec],
                 DIFF_EXTRA_CONFIG,
                 DIFF_EXTRA_ENV,
@@ -811,22 +803,26 @@ fn read_patch_sample(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_large_patch_view(
     canonical_root: &CanonicalRoot,
+    repo_root: &Path,
     rel_path: &str,
     old_path: Option<&str>,
+    git_rel_path: &str,
+    git_old_path: Option<&str>,
     git_ref: Option<&str>,
     commit_revs: Option<(&str, &str)>,
     choice: EncodingChoice,
 ) -> Result<Value, &'static str> {
-    let repo_root = &canonical_root.path;
-    let old_name = old_path.unwrap_or(rel_path);
-    let renamed = old_path.is_some_and(|old| old != rel_path);
+    let git_old_name = git_old_path.unwrap_or(git_rel_path);
+    let renamed = git_old_path.is_some_and(|old| old != git_rel_path);
 
+    let mut extra_owned: Vec<String> = Vec::new();
     if git_ref.is_none() {
-        check_attr_safe(repo_root, old_name)?;
+        extra_owned.extend(collect_path_filter_overrides(repo_root, git_old_name)?);
         if renamed {
-            check_attr_safe(repo_root, rel_path)?;
+            extra_owned.extend(collect_path_filter_overrides(repo_root, git_rel_path)?);
         }
     } else if commit_revs.is_none() {
         return Ok(json!({
@@ -857,17 +853,20 @@ fn build_large_patch_view(
         }
     }
     args.push("--");
-    if let Some(old) = old_path
+    if let Some(old) = git_old_path
         && renamed
     {
         args.push(old);
     }
-    args.push(rel_path);
+    args.push(git_rel_path);
+
+    let mut extra_cfg: Vec<&str> = DIFF_EXTRA_CONFIG.to_vec();
+    extra_cfg.extend(extra_owned.iter().map(String::as_str));
 
     let out = git_read::run_git_ro_bytes_bounded(
         repo_root,
         &args,
-        DIFF_EXTRA_CONFIG,
+        &extra_cfg,
         DIFF_EXTRA_ENV,
         DIFF_PATCH_MAX_BUFFER,
         true,
@@ -910,7 +909,15 @@ fn build_large_patch_view(
     }
 
     let decoded = decode_patch(&out.stdout, choice, |side| {
-        read_patch_sample(canonical_root, rel_path, old_name, commit_revs, side)
+        read_patch_sample(
+            canonical_root,
+            repo_root,
+            rel_path,
+            git_rel_path,
+            git_old_name,
+            commit_revs,
+            side,
+        )
     });
     let patch = decoded.patch.as_str();
     if out.stdout.len() > DIFF_PATCH_MAX_BYTES {

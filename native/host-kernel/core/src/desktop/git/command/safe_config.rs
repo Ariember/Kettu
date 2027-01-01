@@ -9,8 +9,8 @@
 //! silently commit plaintext or check out unsmudged blobs.
 
 use super::{
-    MAX_CONFIG_BYTES, NEEDS_HOST, RepoDirs, is_symlink_or_reparse, read_bounded_utf8,
-    resolve_git_marker,
+    MAX_CONFIG_BYTES, OPERATION_RESTRICTED, REQUEST_FAILED, RepoDirs, is_symlink_or_reparse,
+    read_bounded_utf8, resolve_git_marker,
 };
 use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::fs::{self, File};
@@ -55,8 +55,8 @@ pub(super) fn verify_repo_config_files(dirs: &RepoDirs) -> Result<(), &'static s
 
 /// Discovers every `[filter "<name>"]` subsection defined by a repository's
 /// local config, worktree config, included files, submodules, or embedded
-/// gitlink repositories. Fails closed via `Err(NEEDS_HOST)` on symlinked,
-/// oversized, unreadable, non-UTF-8, or over-limit configs/indexes.
+/// gitlink repositories. Fails closed via `Err(OPERATION_RESTRICTED)` on
+/// symlinked, oversized, unreadable, non-UTF-8, or over-limit configs/indexes.
 pub(super) fn discover_repo_local_filter_names(
     dirs: &RepoDirs,
     explicit_index: Option<&Path>,
@@ -72,17 +72,17 @@ pub(super) fn discover_repo_local_filter_names(
             let mut saw_sha256 = false;
             while let Some((file, depth)) = queue.pop_front() {
                 if depth > MAX_INCLUDE_DEPTH {
-                    return Err(NEEDS_HOST);
+                    return Err(OPERATION_RESTRICTED);
                 }
                 let Some(text) = read_bounded_utf8(&file, MAX_CONFIG_BYTES)? else {
                     continue;
                 };
-                let canonical = fs::canonicalize(&file).map_err(|_| NEEDS_HOST)?;
+                let canonical = fs::canonicalize(&file).map_err(|_| OPERATION_RESTRICTED)?;
                 if !visited_configs.insert(canonical) {
                     continue;
                 }
                 if files_read >= MAX_CONFIG_FILES {
-                    return Err(NEEDS_HOST);
+                    return Err(OPERATION_RESTRICTED);
                 }
                 files_read += 1;
 
@@ -115,12 +115,12 @@ pub(super) fn discover_repo_local_filter_names(
     ));
 
     while let Some((current, index_file)) = repo_queue.pop_front() {
-        let repo_key = fs::canonicalize(&current.git_dir).map_err(|_| NEEDS_HOST)?;
+        let repo_key = fs::canonicalize(&current.git_dir).map_err(|_| OPERATION_RESTRICTED)?;
         if !visited_repos.insert(repo_key) {
             continue;
         }
         if visited_repos.len() > MAX_CONFIG_FILES {
-            return Err(NEEDS_HOST);
+            return Err(OPERATION_RESTRICTED);
         }
 
         config_queue.push_back((current.common_dir.join("config"), 0));
@@ -151,7 +151,7 @@ pub(super) fn discover_repo_local_filter_names(
             if let Some(joined) = join_safe_rel(repo_root, &rel) {
                 push_candidate(joined);
             } else {
-                return Err(NEEDS_HOST);
+                return Err(OPERATION_RESTRICTED);
             }
         }
 
@@ -163,7 +163,7 @@ pub(super) fn discover_repo_local_filter_names(
                 if let Some(joined) = join_safe_rel(repo_root, &rel) {
                     push_candidate(joined);
                 } else {
-                    return Err(NEEDS_HOST);
+                    return Err(OPERATION_RESTRICTED);
                 }
             }
         }
@@ -182,10 +182,10 @@ pub(super) fn discover_repo_local_filter_names(
                 Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
                     continue;
                 }
-                Err(_) => return Err(NEEDS_HOST),
+                Err(_) => return Err(OPERATION_RESTRICTED),
             };
             if repo_queue.len() + visited_repos.len() >= MAX_CONFIG_FILES {
-                return Err(NEEDS_HOST);
+                return Err(OPERATION_RESTRICTED);
             }
             let (git_dir, common_dir) = resolve_git_marker(&sub_root, &marker, &meta)?;
             let sub_index = git_dir.join("index");
@@ -415,7 +415,7 @@ fn read_config_value(content: &str, i: &mut usize) -> String {
 
 fn resolve_include_target(include_path: &str, from_config: &Path) -> Result<PathBuf, &'static str> {
     if include_path.is_empty() || include_path.chars().any(char::is_control) {
-        return Err(NEEDS_HOST);
+        return Err(OPERATION_RESTRICTED);
     }
     if let Some(rest) = include_path
         .strip_prefix("~/")
@@ -424,10 +424,10 @@ fn resolve_include_target(include_path: &str, from_config: &Path) -> Result<Path
         let home = std::env::var_os("HOME")
             .or_else(|| std::env::var_os("USERPROFILE"))
             .filter(|v| !v.is_empty())
-            .ok_or(NEEDS_HOST)?;
+            .ok_or(OPERATION_RESTRICTED)?;
         let home_path = PathBuf::from(home);
         if !home_path.is_absolute() {
-            return Err(NEEDS_HOST);
+            return Err(OPERATION_RESTRICTED);
         }
         return Ok(home_path.join(rest));
     }
@@ -435,7 +435,7 @@ fn resolve_include_target(include_path: &str, from_config: &Path) -> Result<Path
     if path.is_absolute() {
         Ok(path.to_path_buf())
     } else {
-        let base = from_config.parent().ok_or(NEEDS_HOST)?;
+        let base = from_config.parent().ok_or(OPERATION_RESTRICTED)?;
         Ok(base.join(path))
     }
 }
@@ -467,10 +467,10 @@ fn collect_module_configs(modules_dir: &Path) -> Result<Vec<PathBuf>, &'static s
         Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
             return Ok(Vec::new());
         }
-        Err(_) => return Err(NEEDS_HOST),
+        Err(_) => return Err(OPERATION_RESTRICTED),
     };
     if is_symlink_or_reparse(&meta) || !meta.is_dir() {
-        return Err(NEEDS_HOST);
+        return Err(OPERATION_RESTRICTED);
     }
     let mut found = Vec::new();
     let mut queue: VecDeque<(PathBuf, usize)> = VecDeque::new();
@@ -478,26 +478,26 @@ fn collect_module_configs(modules_dir: &Path) -> Result<Vec<PathBuf>, &'static s
 
     while let Some((dir, depth)) = queue.pop_front() {
         if depth > MAX_MODULE_WALK_DEPTH {
-            return Err(NEEDS_HOST);
+            return Err(OPERATION_RESTRICTED);
         }
-        let entries = fs::read_dir(&dir).map_err(|_| NEEDS_HOST)?;
+        let entries = fs::read_dir(&dir).map_err(|_| REQUEST_FAILED)?;
         for entry in entries {
-            let entry = entry.map_err(|_| NEEDS_HOST)?;
+            let entry = entry.map_err(|_| REQUEST_FAILED)?;
             let name = entry.file_name();
             let Some(name_str) = name.to_str() else {
                 continue;
             };
             let full = entry.path();
-            let meta = fs::symlink_metadata(&full).map_err(|_| NEEDS_HOST)?;
+            let meta = fs::symlink_metadata(&full).map_err(|_| OPERATION_RESTRICTED)?;
             if is_symlink_or_reparse(&meta) {
                 if matches!(name_str, "config" | "config.worktree") {
-                    return Err(NEEDS_HOST);
+                    return Err(OPERATION_RESTRICTED);
                 }
                 continue;
             }
             if meta.is_file() && matches!(name_str, "config" | "config.worktree") {
                 if found.len() >= MAX_CONFIG_FILES {
-                    return Err(NEEDS_HOST);
+                    return Err(OPERATION_RESTRICTED);
                 }
                 found.push(full);
             } else if meta.is_dir() {
@@ -517,43 +517,43 @@ fn read_index_gitlinks(index_path: &Path, sha256: bool) -> Result<Vec<String>, &
         Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
             return Ok(Vec::new());
         }
-        Err(_) => return Err(NEEDS_HOST),
+        Err(_) => return Err(OPERATION_RESTRICTED),
     };
     if is_symlink_or_reparse(&lmeta) || !lmeta.is_file() || lmeta.len() > MAX_INDEX_BYTES {
-        return Err(NEEDS_HOST);
+        return Err(OPERATION_RESTRICTED);
     }
     let file = match File::open(index_path) {
         Ok(f) => f,
         Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
             return Ok(Vec::new());
         }
-        Err(_) => return Err(NEEDS_HOST),
+        Err(_) => return Err(REQUEST_FAILED),
     };
-    let fmeta = file.metadata().map_err(|_| NEEDS_HOST)?;
+    let fmeta = file.metadata().map_err(|_| REQUEST_FAILED)?;
     if is_symlink_or_reparse(&fmeta) || !fmeta.is_file() || fmeta.len() > MAX_INDEX_BYTES {
-        return Err(NEEDS_HOST);
+        return Err(OPERATION_RESTRICTED);
     }
     let mut bytes = Vec::with_capacity((fmeta.len() as usize).min(64 * 1024));
     file.take(MAX_INDEX_BYTES + 1)
         .read_to_end(&mut bytes)
-        .map_err(|_| NEEDS_HOST)?;
+        .map_err(|_| REQUEST_FAILED)?;
     if bytes.len() as u64 > MAX_INDEX_BYTES {
-        return Err(NEEDS_HOST);
+        return Err(OPERATION_RESTRICTED);
     }
     parse_git_index_gitlinks(&bytes, if sha256 { 32 } else { 20 })
 }
 
 fn parse_git_index_gitlinks(buf: &[u8], hash_size: usize) -> Result<Vec<String>, &'static str> {
     if buf.len() < 12 || &buf[0..4] != b"DIRC" {
-        return Err(NEEDS_HOST);
+        return Err(OPERATION_RESTRICTED);
     }
     let version = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
     if !(2..=4).contains(&version) {
-        return Err(NEEDS_HOST);
+        return Err(OPERATION_RESTRICTED);
     }
     let raw_count = u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]) as usize;
     if raw_count > MAX_INDEX_ENTRIES {
-        return Err(NEEDS_HOST);
+        return Err(OPERATION_RESTRICTED);
     }
 
     let mut gitlinks = Vec::new();
@@ -564,7 +564,7 @@ fn parse_git_index_gitlinks(buf: &[u8], hash_size: usize) -> Result<Vec<String>,
     for _ in 0..raw_count {
         let entry_start = offset;
         if entry_start + fixed_size > buf.len() {
-            return Err(NEEDS_HOST);
+            return Err(OPERATION_RESTRICTED);
         }
         let mode = u32::from_be_bytes([
             buf[entry_start + 24],
@@ -580,26 +580,27 @@ fn parse_git_index_gitlinks(buf: &[u8], hash_size: usize) -> Result<Vec<String>,
         if version >= 3 && (flags & 0x4000) != 0 {
             offset += 2;
             if offset > buf.len() {
-                return Err(NEEDS_HOST);
+                return Err(OPERATION_RESTRICTED);
             }
         }
         if version < 4 {
             let Some(rel_nul) = memchr::memchr(0, &buf[offset..]) else {
-                return Err(NEEDS_HOST);
+                return Err(OPERATION_RESTRICTED);
             };
             let nul = offset + rel_nul;
             if (mode & S_IFMT) == S_IFGITLINK {
                 if gitlinks.len() >= MAX_CONFIG_FILES {
-                    return Err(NEEDS_HOST);
+                    return Err(OPERATION_RESTRICTED);
                 }
-                let path = std::str::from_utf8(&buf[offset..nul]).map_err(|_| NEEDS_HOST)?;
+                let path =
+                    std::str::from_utf8(&buf[offset..nul]).map_err(|_| OPERATION_RESTRICTED)?;
                 gitlinks.push(path.to_owned());
             }
             let raw_len = nul - entry_start + 1;
             offset = entry_start + ((raw_len + 7) & !7);
         } else {
             if offset >= buf.len() {
-                return Err(NEEDS_HOST);
+                return Err(OPERATION_RESTRICTED);
             }
             let mut byte = buf[offset];
             offset += 1;
@@ -607,7 +608,7 @@ fn parse_git_index_gitlinks(buf: &[u8], hash_size: usize) -> Result<Vec<String>,
             let mut shift_rounds = 0u8;
             while (byte & 0x80) != 0 {
                 if offset >= buf.len() || shift_rounds >= 4 {
-                    return Err(NEEDS_HOST);
+                    return Err(OPERATION_RESTRICTED);
                 }
                 byte = buf[offset];
                 offset += 1;
@@ -615,21 +616,24 @@ fn parse_git_index_gitlinks(buf: &[u8], hash_size: usize) -> Result<Vec<String>,
                 shift_rounds += 1;
             }
             let Some(rel_nul) = memchr::memchr(0, &buf[offset..]) else {
-                return Err(NEEDS_HOST);
+                return Err(OPERATION_RESTRICTED);
             };
             let nul = offset + rel_nul;
             let suffix = &buf[offset..nul];
-            let keep = prev_path.len().checked_sub(strip).ok_or(NEEDS_HOST)?;
+            let keep = prev_path
+                .len()
+                .checked_sub(strip)
+                .ok_or(OPERATION_RESTRICTED)?;
             if keep.saturating_add(suffix.len()) > MAX_INDEX_PATH_BYTES {
-                return Err(NEEDS_HOST);
+                return Err(OPERATION_RESTRICTED);
             }
             prev_path.truncate(keep);
             prev_path.extend_from_slice(suffix);
             if (mode & S_IFMT) == S_IFGITLINK {
                 if gitlinks.len() >= MAX_CONFIG_FILES {
-                    return Err(NEEDS_HOST);
+                    return Err(OPERATION_RESTRICTED);
                 }
-                let path = std::str::from_utf8(&prev_path).map_err(|_| NEEDS_HOST)?;
+                let path = std::str::from_utf8(&prev_path).map_err(|_| OPERATION_RESTRICTED)?;
                 gitlinks.push(path.to_owned());
             }
             offset = nul + 1;
@@ -753,7 +757,7 @@ mod tests {
 
         assert_eq!(
             parse_git_index_gitlinks(&v2[..v2.len() - 12], 20),
-            Err(NEEDS_HOST)
+            Err(OPERATION_RESTRICTED)
         );
 
         // Build minimal v4 DIRC with prefix-compressed gitlink path.
@@ -783,7 +787,7 @@ mod tests {
             vec!["vendor/sub".to_owned()]
         );
         v4[strip_at] = 9;
-        assert_eq!(parse_git_index_gitlinks(&v4, 20), Err(NEEDS_HOST));
+        assert_eq!(parse_git_index_gitlinks(&v4, 20), Err(OPERATION_RESTRICTED));
     }
 
     #[test]

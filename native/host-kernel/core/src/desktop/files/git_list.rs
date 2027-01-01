@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 
 use super::git_read::{
-    ensure_safe_repo_config, resolve_repo_dirs, run_git_check_ignore, run_git_ro, run_git_ro_status,
+    resolve_repo_dirs, run_git_check_ignore, try_run_git_ro, try_run_git_ro_status,
 };
 use super::{
     CanonicalRoot, FILE_MATCH_CHARS, FILE_SEARCH_LIMIT, LinkKind, SEARCH_RESPONSE_MAX_BYTES,
@@ -323,19 +323,25 @@ fn list_git_recursive(
     folder_limit: usize,
     max_depth: usize,
     depth: usize,
-) -> Result<GitListWithMeta, &'static str> {
-    let Some(dirs) = resolve_repo_dirs(&canonical_root.path)? else {
-        return Err("needs_host");
-    };
-    ensure_safe_repo_config(&dirs)?;
+) -> Result<Option<GitListWithMeta>, &'static str> {
+    if resolve_repo_dirs(&canonical_root.path)?.is_none() {
+        return Ok(None);
+    }
 
-    let cached = run_git_ro(&canonical_root.path, &["ls-files", "-z", "--stage"])?;
-    let extra = run_git_ro(
+    let Some(cached) = try_run_git_ro(&canonical_root.path, &["ls-files", "-z", "--stage"])? else {
+        return Ok(None);
+    };
+    let Some(extra) = try_run_git_ro(
         &canonical_root.path,
         &["ls-files", "-z", "--others", "--exclude-standard"],
-    )?;
-    let gone = run_git_ro(&canonical_root.path, &["ls-files", "-z", "--deleted"])?;
-    let folders = run_git_ro(
+    )?
+    else {
+        return Ok(None);
+    };
+    let Some(gone) = try_run_git_ro(&canonical_root.path, &["ls-files", "-z", "--deleted"])? else {
+        return Ok(None);
+    };
+    let Some(folders) = try_run_git_ro(
         &canonical_root.path,
         &[
             "ls-files",
@@ -344,8 +350,11 @@ fn list_git_recursive(
             "--directory",
             "--exclude-standard",
         ],
-    )?;
-    let ignored = run_git_ro(
+    )?
+    else {
+        return Ok(None);
+    };
+    let Some(ignored) = try_run_git_ro(
         &canonical_root.path,
         &[
             "ls-files",
@@ -355,7 +364,10 @@ fn list_git_recursive(
             "--directory",
             "--exclude-standard",
         ],
-    )?;
+    )?
+    else {
+        return Ok(None);
+    };
 
     let missing: HashSet<&str> = gone.split('\0').collect();
     let mut raw_files: Vec<String> = Vec::new();
@@ -425,7 +437,7 @@ fn list_git_recursive(
             list_root_children(canonical_root, limit)?;
         let partial = collect_partial_folders(&kept, &empty, &dropped, &[], folder_limit);
         let root_truncated = dropped.iter().any(|p| !p.contains('/')) || own_trunc;
-        return Ok(GitListWithMeta {
+        return Ok(Some(GitListWithMeta {
             list: WalkFileList {
                 paths: kept,
                 folders: empty,
@@ -436,7 +448,7 @@ fn list_git_recursive(
                 truncated: paths_truncated || own_trunc,
             },
             root_truncated,
-        });
+        }));
     }
 
     if nested.is_empty() || depth >= MAX_NESTED_REPO_DEPTH {
@@ -464,7 +476,7 @@ fn list_git_recursive(
             ignored_entries_tagged(&ignored, ignored_budget);
         let (ign_files, ign_folders) = split_tagged_ignored(own_ignored_tagged);
         let root_truncated = selected.dropped.iter().any(|p| !p.contains('/'));
-        return Ok(GitListWithMeta {
+        return Ok(Some(GitListWithMeta {
             list: WalkFileList {
                 paths: selected.paths,
                 folders: empty,
@@ -475,7 +487,7 @@ fn list_git_recursive(
                 truncated: selected.truncated || nested_truncated || own_ignored_trunc,
             },
             root_truncated,
-        });
+        }));
     }
 
     let own_groups = group_by_top_segment(&own_paths);
@@ -500,9 +512,25 @@ fn list_git_recursive(
         };
         let has_git = fs::symlink_metadata(sub_dir.join(".git")).is_ok();
         let sub_res = if has_git {
-            list_git_recursive(&sub_canon, sub_limit, folder_limit, max_depth, depth + 1).ok()
+            list_git_recursive(&sub_canon, sub_limit, folder_limit, max_depth, depth + 1)
+                .ok()
+                .flatten()
+                .or_else(|| {
+                    super::walk_project_at_depth(
+                        &sub_canon,
+                        sub_limit,
+                        folder_limit,
+                        max_depth,
+                        depth + 1,
+                    )
+                    .ok()
+                    .map(|list| GitListWithMeta {
+                        list,
+                        root_truncated: false,
+                    })
+                })
         } else {
-            super::walk_non_git_project(&sub_canon, sub_limit, folder_limit, max_depth)
+            super::walk_project_at_depth(&sub_canon, sub_limit, folder_limit, max_depth, depth + 1)
                 .ok()
                 .map(|list| GitListWithMeta {
                     list,
@@ -624,7 +652,7 @@ fn list_git_recursive(
         };
     let root_truncated = selected.dropped.iter().any(|p| !p.contains('/'));
 
-    Ok(GitListWithMeta {
+    Ok(Some(GitListWithMeta {
         list: WalkFileList {
             paths: kept,
             folders: all_folders,
@@ -635,7 +663,7 @@ fn list_git_recursive(
             truncated: truncated_paths || own_ignored_trunc || merged_ign_trunc,
         },
         root_truncated,
-    })
+    }))
 }
 
 pub(super) fn list_git_project(
@@ -643,23 +671,36 @@ pub(super) fn list_git_project(
     limit: usize,
     folder_limit: usize,
     max_depth: usize,
-) -> Result<WalkFileList, &'static str> {
-    list_git_recursive(canonical_root, limit, folder_limit, max_depth, 0).map(|res| res.list)
+) -> Result<Option<WalkFileList>, &'static str> {
+    list_git_project_at_depth(canonical_root, limit, folder_limit, max_depth, 0)
+}
+
+pub(super) fn list_git_project_at_depth(
+    canonical_root: &CanonicalRoot,
+    limit: usize,
+    folder_limit: usize,
+    max_depth: usize,
+    depth: usize,
+) -> Result<Option<WalkFileList>, &'static str> {
+    Ok(
+        list_git_recursive(canonical_root, limit, folder_limit, max_depth, depth)?
+            .map(|res| res.list),
+    )
 }
 
 /// Runs read-only `git grep` for literal case-insensitive content search inside a Git repo,
 /// mirroring `FilesService.search` (`src/agent-host/files.ts`) and `projectSearch`
-/// (`native/desktop/preview/live-files.ts`).
+/// (`native/desktop/preview/live-files.ts`). Returns `Ok(None)` when `git` is unavailable or
+/// the directory is not a valid git repository so callers fall back to bounded file scanning.
 pub(super) fn search_git_project(
     canonical_root: &CanonicalRoot,
     query: &str,
-) -> Result<Value, &'static str> {
-    let Some(dirs) = resolve_repo_dirs(&canonical_root.path)? else {
-        return Err("needs_host");
-    };
-    ensure_safe_repo_config(&dirs)?;
+) -> Result<Option<Value>, &'static str> {
+    if resolve_repo_dirs(&canonical_root.path)?.is_none() {
+        return Ok(None);
+    }
 
-    let out = run_git_ro_status(
+    let Some(out) = try_run_git_ro_status(
         &canonical_root.path,
         &[
             "grep",
@@ -676,16 +717,23 @@ pub(super) fn search_git_project(
             "--",
         ],
         true,
-    )?;
+    )?
+    else {
+        return Ok(None);
+    };
 
     if !out.truncated && out.code == Some(1) {
-        return Ok(json!({
+        return Ok(Some(json!({
             "matches": [],
             "truncated": false,
-        }));
+        })));
     }
     if !out.truncated && out.code != Some(0) {
-        return Err("needs_host");
+        // Exit code 128 indicates a non-repository directory (such as a stub `.git`); fall back.
+        if out.code == Some(128) {
+            return Ok(None);
+        }
+        return Err("request_failed");
     }
 
     let lower_query = query.to_lowercase();
@@ -732,10 +780,10 @@ pub(super) fn search_git_project(
         }
     }
 
-    Ok(json!({
+    Ok(Some(json!({
         "matches": matches,
         "truncated": truncated,
-    }))
+    })))
 }
 
 /// Returns `true` when the caller should stop scanning due to limit/budget truncation.

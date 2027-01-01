@@ -76,7 +76,7 @@ fn write_verifies_disk_version_preserves_editor_raw_text_and_blocks_non_editor_s
     let initial_ver = sha256_hex(b"hello\n");
     let bad_ver = sha256_hex(b"stale\n");
 
-    // Stale disk version returns conflict (never needs_host) and leaves file untouched.
+    // Stale disk version returns conflict and leaves file untouched.
     assert_eq!(
         files(
             &ws,
@@ -195,7 +195,7 @@ fn write_verifies_disk_version_preserves_editor_raw_text_and_blocks_non_editor_s
     assert_eq!(bin_saved["size"], 8);
     assert_eq!(fs::read(ws.join("bin.dat")).unwrap(), b"replaced");
 
-    // Non-UTF-8 file is read-only -> operation_restricted, never needs_host.
+    // Non-UTF-8 file is read-only -> operation_restricted.
     let latin_ver = sha256_hex(&[0x80, 0x81, 0xff]);
     assert_eq!(
         files(
@@ -575,7 +575,7 @@ fn create_rename_move_copy_upload_and_delete_work_end_to_end_with_rollback() {
     );
     assert!(!ws.join("dropped/.git").exists());
 
-    // delete: unconfirmed -> operation_restricted; trash -> side-effect-free needs_host;
+    // delete: unconfirmed -> operation_restricted; stateless trash/prepareDelete -> operation_restricted;
     // permanent confirmed -> removes files/folders and skips missing
     assert_eq!(
         files(
@@ -603,7 +603,7 @@ fn create_rename_move_copy_upload_and_delete_work_end_to_end_with_rollback() {
                 "confirmed": true,
             })
         ),
-        Err("needs_host")
+        Err("operation_restricted")
     );
     assert!(ws.join("dropped").is_dir());
 
@@ -617,7 +617,7 @@ fn create_rename_move_copy_upload_and_delete_work_end_to_end_with_rollback() {
                 "permanently": true,
             })
         ),
-        Err("needs_host")
+        Err("operation_restricted")
     );
 
     let deleted = files(
@@ -724,7 +724,7 @@ fn multi_root_and_worktree_scoping_enforce_boundaries_and_encoding_overrides() {
         "updated-secondary"
     );
 
-    // Unlisted root is rejected with operation_restricted (never needs_host).
+    // Unlisted root is rejected with operation_restricted.
     assert_eq!(
         handle_scoped(
             &profile,
@@ -845,7 +845,7 @@ fn multi_root_and_worktree_scoping_enforce_boundaries_and_encoding_overrides() {
         "primary-data"
     );
 
-    // Corrupt file-encodings.json delegates cleanly before any side effects.
+    // Corrupt file-encodings.json fails closed on read/write with request_failed before any side effects.
     fs::write(profile.join("state/file-encodings.json"), b"{corrupt").unwrap();
     assert_eq!(
         handle_scoped(
@@ -854,7 +854,7 @@ fn multi_root_and_worktree_scoping_enforce_boundaries_and_encoding_overrides() {
             &primary,
             &json!({"action": "read", "project": primary_str, "path": "main.txt"}),
         ),
-        Err("needs_host")
+        Err("request_failed")
     );
     assert_eq!(
         handle_scoped(
@@ -870,11 +870,33 @@ fn multi_root_and_worktree_scoping_enforce_boundaries_and_encoding_overrides() {
                 "editor": true,
             }),
         ),
-        Err("needs_host")
+        Err("request_failed")
     );
+    // Explicit setEncoding quarantines corrupt file-encodings.json and writes a valid v1 store.
+    handle_scoped(
+        &profile,
+        &primary,
+        &primary,
+        &json!({
+            "action": "setEncoding",
+            "project": primary_str,
+            "path": "main.txt",
+            "encoding": "gb18030",
+        }),
+    )
+    .unwrap();
+    let has_corrupt_backup = fs::read_dir(profile.join("state"))
+        .unwrap()
+        .flatten()
+        .any(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("file-encodings.json.corrupt-")
+        });
+    assert!(has_corrupt_backup);
     fs::remove_file(profile.join("state/file-encodings.json")).unwrap();
 
-    // Corrupt projects.json delegates cleanly before side effects.
+    // Corrupt projects.json returns request_failed; newer schema returns unsupported_version.
     fs::write(profile.join("state/projects.json"), b"{corrupt").unwrap();
     assert_eq!(
         handle_scoped(
@@ -883,7 +905,21 @@ fn multi_root_and_worktree_scoping_enforce_boundaries_and_encoding_overrides() {
             &primary,
             &json!({"action": "roots", "project": primary_str}),
         ),
-        Err("needs_host")
+        Err("request_failed")
+    );
+    fs::write(
+        profile.join("state/projects.json"),
+        b"{\"version\":99,\"projects\":[]}",
+    )
+    .unwrap();
+    assert_eq!(
+        handle_scoped(
+            &profile,
+            &primary,
+            &primary,
+            &json!({"action": "roots", "project": primary_str}),
+        ),
+        Err("unsupported_version")
     );
 }
 
@@ -1343,19 +1379,16 @@ fn git_changes_list_search_and_launcher_stay_read_only_without_writing_index() {
         Err("operation_restricted")
     );
 
-    // Fail-closed: repo with `[filter "..."]` or `.gitmodules` delegates to host.
+    // Repositories containing `.gitmodules` are listed and inspected natively.
     sb.write(&secondary, ".gitmodules", b"[submodule \"x\"]\n");
-    assert_eq!(
-        files(
-            &secondary,
-            &json!({"action": "changes", "project": sec_str})
-        ),
-        Err("needs_host")
-    );
-    assert_eq!(
-        files(&secondary, &json!({"action": "list", "project": sec_str})),
-        Err("needs_host")
-    );
+    let sec_changes = files(
+        &secondary,
+        &json!({"action": "changes", "project": sec_str}),
+    )
+    .unwrap();
+    assert!(sec_changes["files"].is_array());
+    let sec_list = files(&secondary, &json!({"action": "list", "project": sec_str})).unwrap();
+    assert!(sec_list["paths"].is_array());
 
     // Unborn repository (before first commit): staged file gets --cached numstat,
     // untracked file gets line count.
@@ -1487,7 +1520,7 @@ fn agent_folder_and_read_agent_file_enforce_session_scope_and_cold_state() {
         ]),
     );
 
-    // Legacy `handle_scoped` (without explicit session scope) never fabricates `{folder: null}`.
+    // Legacy `handle_scoped` (without explicit session scope) rejects rather than fabricating `{folder: null}`.
     assert_eq!(
         handle_scoped(
             &profile,
@@ -1495,7 +1528,7 @@ fn agent_folder_and_read_agent_file_enforce_session_scope_and_cold_state() {
             &proj_a,
             &json!({"action": "agentFolder", "project": proj_a_str}),
         ),
-        Err("needs_host")
+        Err("operation_restricted")
     );
 
     // Explicit unbound row (`None`): `agentFolder` -> `{folder: null}`, `readAgentFile` -> restricted.
@@ -1691,25 +1724,24 @@ fn agent_folder_and_read_agent_file_enforce_session_scope_and_cold_state() {
         Err("operation_restricted")
     );
 
-    // Non-empty `running-sessions.json` delegates to host (never fabricates cold state).
+    // Non-empty `running-sessions.json` still resolves persisted session ownership natively.
     fs::write(
         profile.join("state/running-sessions.json"),
         serde_json::to_vec(&json!({"version": 1, "sessions": ["s-agy"]})).unwrap(),
     )
     .unwrap();
-    assert_eq!(
-        handle_scoped_with_session(
-            &profile,
-            &proj_a,
-            &proj_a,
-            Some("s-agy"),
-            &json!({"action": "agentFolder", "project": proj_a_str}),
-        ),
-        Err("needs_host")
-    );
+    let active_folder = handle_scoped_with_session(
+        &profile,
+        &proj_a,
+        &proj_a,
+        Some("s-agy"),
+        &json!({"action": "agentFolder", "project": proj_a_str}),
+    )
+    .unwrap();
+    assert!(active_folder["folder"].is_string());
     fs::remove_file(profile.join("state/running-sessions.json")).unwrap();
 
-    // `sessions-unreadable.json` delegates to host.
+    // `sessions-unreadable.json` classifies the unreadable session store as `request_failed`.
     fs::write(profile.join("state/sessions-unreadable.json"), b"{}").unwrap();
     assert_eq!(
         handle_scoped_with_session(
@@ -1719,7 +1751,7 @@ fn agent_folder_and_read_agent_file_enforce_session_scope_and_cold_state() {
             Some("s-agy"),
             &json!({"action": "agentFolder", "project": proj_a_str}),
         ),
-        Err("needs_host")
+        Err("request_failed")
     );
     fs::remove_file(profile.join("state/sessions-unreadable.json")).unwrap();
 
@@ -1900,7 +1932,7 @@ fn diff_handles_working_tree_commits_renames_redaction_binary_and_large_patches(
     init_git_repo(&repo);
     let repo_str = path_str(&repo);
 
-    // Non-git workspace returns terminal `request_failed` (never `needs_host`).
+    // Non-git workspace returns terminal `request_failed`.
     assert_eq!(
         files(
             &non_git,
@@ -2201,7 +2233,7 @@ fn diff_handles_working_tree_commits_renames_redaction_binary_and_large_patches(
             &repo,
             &json!({"action": "diff", "project": repo_str, "path": "init.txt", "ref": "deadbeef"})
         ),
-        Err("needs_host")
+        Err("request_failed")
     );
     let text = "这是一个简体中文测试文档，用来验证自动编码识别功能是否正常工作。";
     let (bytes, _, _) = encoding_rs::GB18030.encode(text);
@@ -2327,17 +2359,19 @@ fn diff_enforces_multi_root_worktree_encoding_and_special_repo_config_guards() {
         Err("operation_restricted")
     );
 
-    // Subdirectory of an outer git repo delegates via `needs_host`.
+    // Subdirectory of an outer git repo diffs natively with workspace-relative paths.
     let sub_dir = primary.join("sub");
-    assert_eq!(
-        files(
-            &sub_dir,
-            &json!({"action": "diff", "project": path_str(&sub_dir), "path": "inner.txt"})
-        ),
-        Err("needs_host")
-    );
+    let sub_diff = files(
+        &sub_dir,
+        &json!({"action": "diff", "project": path_str(&sub_dir), "path": "inner.txt"}),
+    )
+    .unwrap();
+    assert_eq!(sub_diff["kind"], "text");
+    assert_eq!(sub_diff["path"], "inner.txt");
+    assert_eq!(sub_diff["additions"], 1);
+    assert_eq!(sub_diff["deletions"], 1);
 
-    // Encoding override in `file-encodings.json` is applied natively to `diff` (and corrupt store delegates).
+    // Encoding override in `file-encodings.json` is applied natively to `diff` (and newer schema fails closed).
     handle_scoped(
         &profile,
         &primary,
@@ -2375,58 +2409,106 @@ fn diff_enforces_multi_root_worktree_encoding_and_special_repo_config_guards() {
             &primary,
             &json!({"action": "diff", "project": pri_str, "root": sec_str, "path": "sec.txt"}),
         ),
-        Err("needs_host")
+        Err("unsupported_version")
+    );
+    // Newer-version store is never overwritten by `setEncoding`.
+    assert_eq!(
+        handle_scoped(
+            &profile,
+            &primary,
+            &primary,
+            &json!({
+                "action": "setEncoding",
+                "project": pri_str,
+                "root": sec_str,
+                "path": "sec.txt",
+                "encoding": "utf-8",
+            }),
+        ),
+        Err("unsupported_version")
     );
     fs::remove_file(profile.join("state/file-encodings.json")).unwrap();
 
-    // `.gitattributes` with `filter=lfs` or `working-tree-encoding` delegates via `needs_host`.
+    // `.gitattributes` with `filter=lfs` or `working-tree-encoding` runs safely with filters neutralized.
     sb.write(&secondary, ".gitattributes", b"sec.txt filter=lfs\n");
-    assert_eq!(
-        files(
-            &secondary,
-            &json!({"action": "diff", "project": sec_str, "path": "sec.txt"})
-        ),
-        Err("needs_host")
-    );
+    let lfs_diff = files(
+        &secondary,
+        &json!({"action": "diff", "project": sec_str, "path": "sec.txt"}),
+    )
+    .unwrap();
+    assert_eq!(lfs_diff["kind"], "text");
+    assert_eq!(lfs_diff["additions"], 1);
+    assert_eq!(lfs_diff["deletions"], 1);
+
     sb.write(
         &secondary,
         ".gitattributes",
         b"sec.txt working-tree-encoding=UTF-16LE\n",
     );
-    assert_eq!(
-        files(
-            &secondary,
-            &json!({"action": "diff", "project": sec_str, "path": "sec.txt"})
-        ),
-        Err("needs_host")
-    );
+    let wte_diff = files(
+        &secondary,
+        &json!({"action": "diff", "project": sec_str, "path": "sec.txt"}),
+    )
+    .unwrap();
+    assert!(matches!(wte_diff["kind"].as_str(), Some("text" | "binary")));
     fs::remove_file(secondary.join(".gitattributes")).unwrap();
 
-    // `.gitmodules` and repo `[filter]` / `[include]` config delegate via `needs_host`.
+    // `.gitmodules` and repo `[filter]` config run natively with filter drivers neutralized.
     sb.write(&secondary, ".gitmodules", b"[submodule \"x\"]\n");
-    assert_eq!(
-        files(
-            &secondary,
-            &json!({"action": "diff", "project": sec_str, "path": "sec.txt"})
-        ),
-        Err("needs_host")
-    );
+    let submod_diff = files(
+        &secondary,
+        &json!({"action": "diff", "project": sec_str, "path": "sec.txt"}),
+    )
+    .unwrap();
+    assert_eq!(submod_diff["kind"], "text");
     fs::remove_file(secondary.join(".gitmodules")).unwrap();
 
     let cfg_path = secondary.join(".git/config");
     let orig_cfg = fs::read_to_string(&cfg_path).unwrap();
+    let marker = secondary.join("filter-ran.txt");
+    // Use forward slashes and `git config` so Windows paths stay valid Git config syntax.
+    let marker_posix = path_str(&marker).replace('\\', "/");
+    let marker_cmd = format!("touch '{marker_posix}'");
+    let included_cfg = sb.root.join("extra-filter.inc");
     fs::write(
-        &cfg_path,
-        format!("{orig_cfg}\n[filter \"demo\"]\n\tclean = cat\n"),
+        &included_cfg,
+        format!(
+            "[filter.incdemo]\n\tclean = {marker_cmd}\n\tsmudge = {marker_cmd}\n\trequired = true\n"
+        ),
     )
     .unwrap();
-    assert_eq!(
-        files(
-            &secondary,
-            &json!({"action": "diff", "project": sec_str, "path": "sec.txt"})
-        ),
-        Err("needs_host")
+    run_git_fixture(&secondary, &["config", "filter.demo.clean", &marker_cmd]);
+    run_git_fixture(&secondary, &["config", "filter.demo.smudge", &marker_cmd]);
+    run_git_fixture(&secondary, &["config", "filter.demo.process", &marker_cmd]);
+    run_git_fixture(&secondary, &["config", "filter.demo.required", "true"]);
+    run_git_fixture(&secondary, &["config", "core.fsmonitor", &marker_cmd]);
+    run_git_fixture(&secondary, &["config", "diff.external", &marker_cmd]);
+    run_git_fixture(
+        &secondary,
+        &["config", "include.path", &path_str(&included_cfg)],
     );
+    sb.write(&secondary, ".gitattributes", b"sec.txt filter=demo\n");
+    let filtered_diff = files(
+        &secondary,
+        &json!({"action": "diff", "project": sec_str, "path": "sec.txt"}),
+    )
+    .unwrap();
+    assert_eq!(filtered_diff["kind"], "text");
+    assert_eq!(filtered_diff["additions"], 1);
+    assert_eq!(filtered_diff["deletions"], 1);
+    assert!(!marker.exists());
+
+    sb.write(&secondary, ".gitattributes", b"sec.txt filter=incdemo\n");
+    let included_filter_diff = files(
+        &secondary,
+        &json!({"action": "diff", "project": sec_str, "path": "sec.txt"}),
+    )
+    .unwrap();
+    assert_eq!(included_filter_diff["kind"], "text");
+    assert!(!marker.exists());
+
+    fs::remove_file(secondary.join(".gitattributes")).unwrap();
+    let _ = fs::remove_file(&included_cfg);
     fs::write(&cfg_path, orig_cfg).unwrap();
 }
 
@@ -2495,7 +2577,7 @@ fn viewer_part_streams_media_chunks_and_enforces_isolation_limits_and_ttl() {
     let sec_str = path_str(&secondary);
     let wt_str = path_str(&wt);
 
-    // Stateless entry points must delegate `viewerPart` via `needs_host`.
+    // Stateless entry points reject `viewerPart` with `operation_restricted`.
     let req_wav = json!({
         "action": "viewerPart",
         "project": pri_str,
@@ -2503,10 +2585,10 @@ fn viewer_part_streams_media_chunks_and_enforces_isolation_limits_and_ttl() {
         "offset": 0,
         "stream": null,
     });
-    assert_eq!(files(&primary, &req_wav), Err("needs_host"));
+    assert_eq!(files(&primary, &req_wav), Err("operation_restricted"));
     assert_eq!(
         handle_scoped_with_session(&profile, &primary, &primary, Some("s1"), &req_wav),
-        Err("needs_host")
+        Err("operation_restricted")
     );
 
     let mut svc = Files::new();
@@ -3473,13 +3555,15 @@ fn preview_handles_exif_jpeg_svg_audio_video_pdf_and_office_archives() {
         "empty.docx",
         &build_stored_zip(&[("word/document.xml", b"<w:document><w:body/></w:document>")]),
     );
-    assert_eq!(
-        files(
-            &ws,
-            &json!({"action": "preview", "project": p, "path": "empty.docx"}),
-        ),
-        Err("needs_host")
-    );
+    let empty_docx = files(
+        &ws,
+        &json!({"action": "preview", "project": p, "path": "empty.docx"}),
+    )
+    .unwrap();
+    assert_eq!(empty_docx["kind"], "office");
+    assert_eq!(empty_docx["format"], "docx");
+    assert_eq!(empty_docx["blocks"], json!([]));
+    assert_eq!(empty_docx["tables"], json!([]));
 
     // 7. XLSX preview (sharedStrings, numbers, booleans, formulas).
     let xlsx = build_stored_zip(&[
@@ -3656,7 +3740,7 @@ fn file_history_tracks_renames_paginates_and_enforces_boundaries() {
     assert_eq!(commits2[0]["status"], "added");
     assert_eq!(page2["hasMore"], false);
 
-    // Sensitive file is blocked, and subdirectory workspace delegates cleanly.
+    // Sensitive file is blocked, and subdirectory workspace resolves fileHistory natively.
     assert_eq!(
         files(
             &repo,
@@ -3665,13 +3749,17 @@ fn file_history_tracks_renames_paginates_and_enforces_boundaries() {
         Err("operation_restricted")
     );
     let sub_dir = repo.join("sub");
-    assert_eq!(
-        files(
-            &sub_dir,
-            &json!({"action": "fileHistory", "project": path_str(&sub_dir), "path": "inner.txt"})
-        ),
-        Err("needs_host")
-    );
+    let sub_hist = files(
+        &sub_dir,
+        &json!({"action": "fileHistory", "project": path_str(&sub_dir), "path": "inner.txt"}),
+    )
+    .unwrap();
+    assert_eq!(sub_hist["isRepo"], true);
+    let sub_commits = sub_hist["commits"].as_array().unwrap();
+    assert_eq!(sub_commits.len(), 1);
+    assert_eq!(sub_commits[0]["subject"], "initial alpha");
+    assert_eq!(sub_commits[0]["path"], "inner.txt");
+    assert_eq!(sub_commits[0]["status"], "added");
 }
 
 #[test]
@@ -4018,7 +4106,7 @@ fn legacy_prepare_delete_nonce_and_mocked_reveal_open_actions_enforce_security()
         ),
         Err("operation_restricted")
     );
-    // `allow_local = false` delegates via `needs_host` before running the executor.
+    // `allow_local = false` fails closed with `operation_restricted` before running the executor.
     assert_eq!(
         actions::handle_open_outside_with_executor(
             out_open_body.as_object().unwrap(),
@@ -4027,7 +4115,7 @@ fn legacy_prepare_delete_nonce_and_mocked_reveal_open_actions_enforce_security()
             &host_opts,
             &host_open,
         ),
-        Err("needs_host")
+        Err("operation_restricted")
     );
 }
 
@@ -4220,30 +4308,30 @@ fn files_proxy_attachment_read_update_held_parity_and_boundaries() {
         Err("invalid_request")
     );
 
-    // Unscoped `files()` without profile delegates cleanly with `needs_host`.
+    // Unscoped `files()` without profile returns `operation_restricted`.
     assert_eq!(
         files(
             &ws,
             &json!({ "action": "attachmentRead", "project": ws_str, "id": img_id }),
         ),
-        Err("needs_host")
+        Err("operation_restricted")
     );
     assert_eq!(
         files(
             &ws,
             &json!({ "action": "attachmentUpdate", "project": ws_str, "id": img_id, "thumb": Value::Null }),
         ),
-        Err("needs_host")
+        Err("operation_restricted")
     );
     assert_eq!(
         files(
             &ws,
             &json!({ "action": "attachmentHeld", "project": ws_str, "ids": [img_id] }),
         ),
-        Err("needs_host")
+        Err("operation_restricted")
     );
 
-    // Remote `kettu-host:` projects always delegate to `needs_host`.
+    // Remote `kettu-host:` projects are restricted on local desktop files.
     assert_eq!(
         svc.handle_scoped_with_session(
             &profile,
@@ -4257,6 +4345,110 @@ fn files_proxy_attachment_read_update_held_parity_and_boundaries() {
                 "id": img_id,
             }),
         ),
-        Err("needs_host")
+        Err("operation_restricted")
     );
+}
+
+#[test]
+fn non_git_workspace_lists_nested_git_repos_with_gitignore_parity() {
+    let sb = Sandbox::new("nested-git-walk");
+    let ws = sb.dir("workspace");
+    let sub = ws.join("child-repo");
+    fs::create_dir_all(&sub).unwrap();
+    sb.write(&ws, "top.txt", b"root\n");
+    init_git_repo(&sub);
+    sb.write(&sub, ".gitignore", b"ignored.log\n");
+    sb.write(&sub, "kept.rs", b"fn main() {}\n");
+    sb.write(&sub, "ignored.log", b"noise\n");
+    run_git_fixture(&sub, &["add", ".gitignore", "kept.rs"]);
+    run_git_fixture(&sub, &["commit", "-m", "init child"]);
+
+    let ws_str = path_str(&ws);
+    let listed = files(&ws, &json!({"action": "list", "project": ws_str})).unwrap();
+    let paths: Vec<&str> = listed["paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(paths.contains(&"top.txt"));
+    assert!(paths.contains(&"child-repo/kept.rs"));
+    assert!(!paths.contains(&"child-repo/ignored.log"));
+    let ignored: Vec<&str> = listed["ignored"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(ignored.contains(&"child-repo/ignored.log"));
+}
+
+#[cfg(unix)]
+#[test]
+fn link_target_classifies_outside_folder_add_states() {
+    use std::os::unix::fs::symlink;
+
+    let sb = Sandbox::new("link-target-add");
+    let profile = sb.dir("profile");
+    let primary = sb.dir("primary");
+    let secondary = sb.dir("secondary");
+    let external = sb.dir("external");
+    let ssh_dir = sb.dir(".ssh");
+
+    sb.write_projects(
+        &profile,
+        json!([{
+            "path": path_str(&primary),
+            "folders": [path_str(&secondary)],
+        }]),
+    );
+
+    symlink(&external, primary.join("ext-link")).unwrap();
+    symlink(&secondary, primary.join("sec-link")).unwrap();
+    symlink(&ssh_dir, primary.join("ssh-link")).unwrap();
+
+    let pri_str = path_str(&primary);
+    let sec_str = path_str(&secondary);
+
+    let ok_res = handle_scoped(
+        &profile,
+        &primary,
+        &primary,
+        &json!({"action": "linkTarget", "project": pri_str, "path": "ext-link"}),
+    )
+    .unwrap();
+    assert_eq!(ok_res["kind"], "outside");
+    assert_eq!(ok_res["path"], "ext-link");
+    assert_eq!(ok_res["add"], json!({"state": "ok"}));
+
+    let added_res = handle_scoped(
+        &profile,
+        &primary,
+        &primary,
+        &json!({"action": "linkTarget", "project": pri_str, "path": "sec-link"}),
+    )
+    .unwrap();
+    assert_eq!(added_res["kind"], "outside");
+    assert_eq!(
+        added_res["add"],
+        json!({"state": "added", "within": sec_str})
+    );
+
+    let restricted_res = handle_scoped(
+        &profile,
+        &primary,
+        &primary,
+        &json!({"action": "linkTarget", "project": pri_str, "path": "ssh-link"}),
+    )
+    .unwrap();
+    assert_eq!(restricted_res["kind"], "outside");
+    assert_eq!(restricted_res["add"], json!({"state": "restricted"}));
+
+    let no_proj = files(
+        &primary,
+        &json!({"action": "linkTarget", "project": pri_str, "path": "ext-link"}),
+    )
+    .unwrap();
+    assert_eq!(no_proj["kind"], "outside");
+    assert_eq!(no_proj["add"], json!({"state": "no-project"}));
 }

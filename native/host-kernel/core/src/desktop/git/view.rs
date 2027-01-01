@@ -2,8 +2,8 @@
 //! row has its own lists of visible revisions, files and confirmation tokens.
 
 use super::{
-    Emit, HOST, INVALID, RESTRICTED, Watch, advanced, fields, history, pr, repositories, selected,
-    stash, status, switch, sync, writable,
+    Emit, FAILED, INVALID, RESTRICTED, UNAVAILABLE, Watch, advanced, fields, history, pr,
+    repositories, selected, stash, status, switch, sync, writable,
 };
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -128,12 +128,21 @@ impl View {
 
 impl Repository {
     fn load(root: &Path, require_root_match: bool) -> Result<Self, &'static str> {
-        let canonical = root.canonicalize().map_err(|_| HOST)?;
+        let canonical = root.canonicalize().map_err(|err| {
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) {
+                UNAVAILABLE
+            } else {
+                FAILED
+            }
+        })?;
         let (mut status, remote_config, repo_root) = status::snapshot_with_root(root)?;
         if require_root_match && status["kind"] == "repo" && !status["workspacePrefix"].is_null() {
             return Err(RESTRICTED);
         }
-        let canonical_repo = repo_root.canonicalize().map_err(|_| HOST)?;
+        let canonical_repo = repo_root.canonicalize().map_err(|_| FAILED)?;
         let mut history = history::History::default();
         if status["kind"] == "repo" {
             history.decorate(&repo_root, &mut status)?;
@@ -251,11 +260,12 @@ impl Repository {
         data: &Value,
     ) -> Result<selected::Prepared, &'static str> {
         let old = &self.status;
-        if old["kind"] == "repo" && !old["workspacePrefix"].is_null() {
-            // Subfolder writes still delegate cleanly before any mutation.
-            return Err(HOST);
-        }
         let root = &self.root;
+        let target_root = if action == "init" {
+            &self.root
+        } else {
+            &self.repo_root
+        };
         let allow_blocked = matches!(
             action,
             "stashDrop" | "fetch" | "continueOperation" | "abortOperation"
@@ -274,42 +284,49 @@ impl Repository {
         if !allowed(&fresh)
             || (matches!(action, "fetch" | "pull" | "push" | "publishBranch")
                 && remotes != self.remote_config)
-            || ["oid", "branch", "detached"]
+            || ["oid", "branch", "detached", "workspacePrefix"]
                 .iter()
                 .any(|&k| old[k] != fresh[k])
         {
             return Err(RESTRICTED);
         }
         use selected::ExecutionPlan;
-        let plan = match action {
-            "commit" | "discard" => selected::prepare(root, data, old, &fresh)?,
-            "switch" => {
-                ExecutionPlan::Single(switch::prepare(root, data, &fresh, self.branches.as_ref())?)
-            }
-            "stashPush" | "stashApply" | "stashPop" | "stashDrop" => ExecutionPlan::Single(
-                stash::prepare(root, data, old, &fresh, self.stashes.as_ref())?,
-            ),
-            "fetch" | "pull" | "push" | "publishBranch" => ExecutionPlan::Single(sync::prepare(
-                root,
-                data,
-                old,
-                &fresh,
-                self.branches.as_ref(),
-            )?),
-            "init" | "amend" | "createBranch" | "createTag" | "cherryPick" | "revert"
-            | "continueOperation" | "abortOperation" => advanced::prepare(root, data, old, &fresh)?,
-            _ => return Err(INVALID),
-        };
-        plan.preflight(root)
+        let plan =
+            match action {
+                "commit" | "discard" => selected::prepare(target_root, data, old, &fresh)?,
+                "switch" => ExecutionPlan::Single(switch::prepare(
+                    target_root,
+                    data,
+                    &fresh,
+                    self.branches.as_ref(),
+                )?),
+                "stashPush" | "stashApply" | "stashPop" | "stashDrop" => ExecutionPlan::Single(
+                    stash::prepare(target_root, data, old, &fresh, self.stashes.as_ref())?,
+                ),
+                "fetch" | "pull" | "push" | "publishBranch" => ExecutionPlan::Single(
+                    sync::prepare(target_root, data, old, &fresh, self.branches.as_ref())?,
+                ),
+                "init" | "amend" | "createBranch" | "createTag" | "cherryPick" | "revert"
+                | "continueOperation" | "abortOperation" => {
+                    advanced::prepare(target_root, data, old, &fresh)?
+                }
+                _ => return Err(INVALID),
+            };
+        plan.preflight(target_root)
     }
 
-    pub(super) fn list(&mut self, action: &str, data: &Value) -> Result<Value, &'static str> {
+    pub(super) fn list(
+        &mut self,
+        profile: &Path,
+        action: &str,
+        data: &Value,
+    ) -> Result<Value, &'static str> {
         fields(data, &[], &[])?;
         if self.status["kind"] != "repo" {
             return Err(INVALID);
         }
         if action == "branches" {
-            let list = switch::branches(&self.repo_root)?;
+            let list = switch::branches_for_profile(&self.repo_root, Some(profile))?;
             self.branches = Some(list.clone());
             Ok(list)
         } else {

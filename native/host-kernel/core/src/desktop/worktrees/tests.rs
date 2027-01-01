@@ -12,7 +12,7 @@ use tempfile::TempDir;
 
 use super::paths::{HOST_IS_WINDOWS, canonicalize_clean, same_path};
 use super::sanitize::sanitize_worktree_text;
-use super::{CreateWorktreeRequest, CreatedWorktree, Worktrees};
+use super::{CreateWorktreeRequest, CreatedWorktree, ExistingWorktreeRequest, Worktrees};
 
 const SECRET_TOKEN: &str = "sk-worktree-canary-secret-1234567890abcdef";
 const SECRET_GH: &str = "ghp_WorktreeSecretCanaryToken9876543210";
@@ -398,7 +398,7 @@ fn inspect_multi_repo_task_folder_hides_paths_and_mints_opaque_handles() {
     assert!(!repos_json.contains(&frontend.to_string_lossy().to_string()));
     assert!(!addable_json.contains(&backend.to_string_lossy().to_string()));
 
-    // Unauthorized rogue repositoryPath is rejected BEFORE needs_host.
+    // Unauthorized rogue repositoryPath is rejected with operation_restricted.
     assert_eq!(
         svc.service(
             &fx.profile,
@@ -769,7 +769,7 @@ fn setup_log_redacts_secrets_strips_ansi_slices_offsets_and_truncates_tail() {
 }
 
 #[test]
-fn version_drift_detach_duplicate_guards_and_needs_host_boundaries() {
+fn version_drift_detach_duplicate_guards_and_busy_boundaries() {
     let fx = Fixture::new();
     let (repo, base_oid) = fx.init_repo("repo");
     let wt = fx.add_worktree(&repo, "repo-worktrees/guard", "kettu/guard");
@@ -813,7 +813,7 @@ fn version_drift_detach_duplicate_guards_and_needs_host_boundaries() {
         .unwrap();
     let v = insp["version"].as_u64().unwrap();
 
-    // Remove while other sessions share worktree without stopOthers -> invalid_request (not needs_host).
+    // Remove while other sessions share worktree without stopOthers -> invalid_request.
     assert_eq!(
         svc.service(
             &fx.profile,
@@ -823,10 +823,15 @@ fn version_drift_detach_duplicate_guards_and_needs_host_boundaries() {
         ),
         Err("invalid_request")
     );
-    // Running-sessions marker forces needs_host before any local mutation side effect.
+    // Active running session on this worktree blocks mutations with session_busy before any side effect.
     fx.write_profile_json(
         "state/running-sessions.json",
-        &json!({ "version": 1, "sessions": ["s1"] }),
+        &json!({
+            "version": 1,
+            "updatedAt": 1_700_000_010_000u64,
+            "gracefulShutdown": false,
+            "sessions": [{ "sessionId": "s2", "startedAt": 1_700_000_010_000u64, "waitingForUser": false }]
+        }),
     );
     for action in [
         json!({ "action": "remove", "version": v, "branch": "keep", "stopOthers": true }),
@@ -835,10 +840,15 @@ fn version_drift_detach_duplicate_guards_and_needs_host_boundaries() {
     ] {
         assert_eq!(
             svc.service(&fx.profile, 1, Some("s1"), &action),
-            Err("needs_host"),
+            Err("session_busy"),
             "action under active running-sessions: {action}"
         );
     }
+    // Read-only inspect still succeeds while a session on the worktree is running.
+    let while_busy = svc
+        .service(&fx.profile, 1, Some("s1"), &json!({ "action": "inspect" }))
+        .expect("inspect succeeds while session is running");
+    let v = while_busy["version"].as_u64().unwrap();
     fs::remove_file(fx.profile.join("state/running-sessions.json")).unwrap();
     // Worktree is completely untouched on disk.
     assert!(wt.exists());
@@ -941,7 +951,7 @@ fn version_drift_detach_duplicate_guards_and_needs_host_boundaries() {
 }
 
 #[test]
-fn plain_session_returns_none_and_unsettled_profile_delegates_to_host() {
+fn plain_session_returns_none_and_unsettled_profile_fails_closed() {
     let fx = Fixture::new();
     let (repo, _) = fx.init_repo("repo");
     fx.write_profile_json(
@@ -963,7 +973,7 @@ fn plain_session_returns_none_and_unsettled_profile_delegates_to_host() {
         .unwrap();
     assert_eq!(res, json!({ "kind": "none" }));
 
-    // Active running sessions file forces needs_host so cold reads never mask live setup/removal.
+    // Active running sessions still allow read-only inspection.
     fx.write_profile_json(
         "state/running-sessions.json",
         &json!({ "version": 1, "sessions": ["plain"] }),
@@ -975,11 +985,24 @@ fn plain_session_returns_none_and_unsettled_profile_delegates_to_host() {
             Some("plain"),
             &json!({ "action": "inspect" })
         ),
-        Err("needs_host")
+        Ok(json!({ "kind": "none" }))
     );
     fs::remove_file(fx.profile.join("state/running-sessions.json")).unwrap();
 
-    // Pending update-resume marker forces needs_host.
+    // Unreadable sessions marker fails closed with request_failed.
+    fx.write_profile_json("state/sessions-unreadable.json", &json!({ "version": 1 }));
+    assert_eq!(
+        svc.service(
+            &fx.profile,
+            3,
+            Some("plain"),
+            &json!({ "action": "inspect" })
+        ),
+        Err("request_failed")
+    );
+    fs::remove_file(fx.profile.join("state/sessions-unreadable.json")).unwrap();
+
+    // Pending update-resume marker fails closed with conflict.
     fx.write_profile_json("update-resume.json", &json!({ "version": 1 }));
     assert_eq!(
         svc.service(
@@ -988,7 +1011,7 @@ fn plain_session_returns_none_and_unsettled_profile_delegates_to_host() {
             Some("plain"),
             &json!({ "action": "inspect" })
         ),
-        Err("needs_host")
+        Err("conflict")
     );
 }
 
@@ -1057,16 +1080,39 @@ fn sanitize_handles_unicode_surrogate_safe_truncation() {
 }
 
 #[test]
-fn unsafe_repo_config_and_remote_project_delegate_fail_closed() {
+fn repo_filters_neutralized_while_corrupt_config_and_remote_fail_closed() {
     let fx = Fixture::new();
     let (repo, base_oid) = fx.init_repo("repo");
     let wt = fx.add_worktree(&repo, "repo-worktrees/safe", "kettu/safe");
+    let filter_sentinel = fx.root.join("filter-ran.txt");
 
-    // Inject a repo-local [filter] section into .git/config -> must delegate with needs_host.
+    // Inject a repo-local [filter], an [include] file with another [filter], and a .gitmodules file.
+    // Use forward slashes and escaped quotes so Git's config parser accepts the value on Windows.
+    let included_cfg = repo.join(".git").join("extra.config");
+    let sentinel_posix = filter_sentinel.to_string_lossy().replace('\\', "/");
+    let evil_cmd = format!("sh -c 'echo pwn > \\\"{sentinel_posix}\\\"'");
+    fs::write(
+        &included_cfg,
+        format!("[filter \"inc\"]\n\tclean = {evil_cmd}\n\tsmudge = {evil_cmd}\n"),
+    )
+    .unwrap();
     let cfg_path = repo.join(".git").join("config");
     let mut cfg = fs::read_to_string(&cfg_path).unwrap();
-    cfg.push_str("\n[filter \"evil\"]\n\tclean = echo pwn\n");
+    cfg.push_str(&format!(
+        "\n[filter \"evil\"]\n\tclean = {evil_cmd}\n\tsmudge = {evil_cmd}\n[include]\n\tpath = extra.config\n"
+    ));
     fs::write(&cfg_path, cfg).unwrap();
+    fs::write(wt.join(".gitattributes"), "*.txt filter=evil\n").unwrap();
+    fs::write(wt.join("probe.txt"), "hello\n").unwrap();
+    fs::write(repo.join(".gitmodules"), "").unwrap();
+
+    let (corrupt_repo, corrupt_oid) = fx.init_repo("corrupt-repo");
+    let corrupt_wt = fx.add_worktree(&corrupt_repo, "corrupt-worktrees/wt", "kettu/corrupt");
+    fs::write(
+        corrupt_repo.join(".git").join("config"),
+        [0xffu8, 0xfe, 0xfd],
+    )
+    .unwrap();
 
     let mut remote_session = make_session(
         "s-remote",
@@ -1092,7 +1138,89 @@ fn unsafe_repo_config_and_remote_project_delegate_fail_closed() {
                     "base": "main",
                     "baseOid": base_oid,
                 }))),
+                make_session("s-corrupt", &corrupt_repo, Some("Corrupt"), Some(json!({
+                    "path": corrupt_wt.to_string_lossy(),
+                    "branch": "kettu/corrupt",
+                    "base": "main",
+                    "baseOid": corrupt_oid,
+                }))),
                 remote_session,
+            ]
+        }),
+    );
+
+    let mut svc = Worktrees::default();
+    let inspected = svc
+        .service(
+            &fx.profile,
+            1,
+            Some("s-filter"),
+            &json!({ "action": "inspect" }),
+        )
+        .expect("repo with filters, includes, and .gitmodules inspects natively");
+    assert_eq!(inspected["kind"], "worktree");
+    assert_eq!(inspected["worktree"]["uncommitted"], 2);
+    assert!(
+        !filter_sentinel.exists(),
+        "neutralized repo-local filter must never execute during inspect"
+    );
+
+    assert_eq!(
+        svc.service(
+            &fx.profile,
+            2,
+            Some("s-remote"),
+            &json!({ "action": "inspect" })
+        ),
+        Err("operation_restricted")
+    );
+    assert_eq!(
+        svc.service(
+            &fx.profile,
+            3,
+            Some("s-corrupt"),
+            &json!({ "action": "inspect" })
+        ),
+        Err("request_failed")
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_unc_config_include_and_gitdir_fail_closed() {
+    let fx = Fixture::new();
+    let (unc_repo, unc_oid) = fx.init_repo("unc-repo");
+    let unc_wt = fx.add_worktree(&unc_repo, "unc-worktrees/wt", "kettu/unc");
+    let cfg_path = unc_repo.join(".git").join("config");
+    let mut cfg = fs::read_to_string(&cfg_path).unwrap();
+    cfg.push_str("\n[include]\n\tpath = //127.0.0.1/share/evil.config\n");
+    fs::write(&cfg_path, cfg).unwrap();
+
+    let (gitdir_repo, gitdir_oid) = fx.init_repo("gitdir-repo");
+    let gitdir_wt = fx.add_worktree(&gitdir_repo, "gitdir-worktrees/wt", "kettu/gitdir");
+    fs::write(
+        gitdir_wt.join(".git"),
+        "gitdir: //127.0.0.1/share/evil.git\n",
+    )
+    .unwrap();
+
+    fx.write_profile_json(
+        "state/sessions.json",
+        &json!({
+            "version": 1,
+            "sessions": [
+                make_session("s-unc", &unc_repo, Some("Unc"), Some(json!({
+                    "path": unc_wt.to_string_lossy(),
+                    "branch": "kettu/unc",
+                    "base": "main",
+                    "baseOid": unc_oid,
+                }))),
+                make_session("s-gitdir", &gitdir_repo, Some("Gitdir"), Some(json!({
+                    "path": gitdir_wt.to_string_lossy(),
+                    "branch": "kettu/gitdir",
+                    "base": "main",
+                    "baseOid": gitdir_oid,
+                }))),
             ]
         }),
     );
@@ -1102,19 +1230,19 @@ fn unsafe_repo_config_and_remote_project_delegate_fail_closed() {
         svc.service(
             &fx.profile,
             1,
-            Some("s-filter"),
+            Some("s-unc"),
             &json!({ "action": "inspect" })
         ),
-        Err("needs_host")
+        Err("operation_restricted")
     );
     assert_eq!(
         svc.service(
             &fx.profile,
             2,
-            Some("s-remote"),
+            Some("s-gitdir"),
             &json!({ "action": "inspect" })
         ),
-        Err("needs_host")
+        Err("operation_restricted")
     );
 }
 
@@ -1192,7 +1320,7 @@ fn bot_work_visibility_and_other_session_title_fallbacks() {
             .contains("other-raw-id")
     );
 
-    // Read-only bot_work rejects remove with operation_restricted before needs_host.
+    // Read-only bot_work rejects remove with operation_restricted.
     assert_eq!(
         svc.service(
             &fx.profile,
@@ -1202,6 +1330,56 @@ fn bot_work_visibility_and_other_session_title_fallbacks() {
         ),
         Err("operation_restricted")
     );
+
+    // Omitted bot.visibility resolves from bots/<botId>/bot.json showWorkInProjects (default bot_private).
+    let wt_bot_def = fx.add_worktree(&repo, "repo-worktrees/bot-def", "kettu/bot-def");
+    let mut bot_default = make_session(
+        "s-bot-default",
+        &repo,
+        Some("Bot Default"),
+        Some(json!({
+            "path": wt_bot_def.to_string_lossy(),
+            "branch": "kettu/bot-def",
+            "base": "main",
+            "baseOid": base_oid,
+        })),
+    );
+    bot_default["origin"] = json!("bot_work");
+    bot_default["bot"] = json!({ "botId": "bot-vis", "role": "work" });
+    fx.write_profile_json(
+        "state/sessions.json",
+        &json!({ "version": 1, "sessions": [bot_default] }),
+    );
+    let def_insp = svc
+        .service(
+            &fx.profile,
+            8,
+            Some("s-bot-default"),
+            &json!({ "action": "inspect" }),
+        )
+        .unwrap();
+    assert_eq!(
+        svc.service(
+            &fx.profile,
+            8,
+            Some("s-bot-default"),
+            &json!({ "action": "remove", "version": def_insp["version"], "branch": "keep" })
+        ),
+        Err("operation_restricted")
+    );
+    fx.write_profile_json(
+        "bots/bot-vis/bot.json",
+        &json!({ "id": "bot-vis", "showWorkInProjects": true }),
+    );
+    let removed_bot = svc
+        .service(
+            &fx.profile,
+            8,
+            Some("s-bot-default"),
+            &json!({ "action": "remove", "version": def_insp["version"], "branch": "keep" }),
+        )
+        .expect("bot with showWorkInProjects: true allows worktree mutation");
+    assert_eq!(removed_bot["kind"], "removed");
 }
 
 #[test]
@@ -1378,7 +1556,7 @@ fn resume_and_restore_round_trip_single_and_multi_repo_with_handles_and_checkout
     let mut restored = Worktrees::default();
     restored.restore(parsed_wire).expect("restore succeeds");
 
-    // Restored views support setupLog directly, preserve views on pre-mutation needs_host,
+    // Restored views support setupLog directly, preserve views on pre-mutation session_busy,
     // and execute local mutations with restored opaque handles without reusing versions.
     let log = restored
         .service(
@@ -1390,7 +1568,7 @@ fn resume_and_restore_round_trip_single_and_multi_repo_with_handles_and_checkout
         .unwrap();
     assert_eq!(log["version"], 1);
 
-    // Pre-mutation needs_host (active running sessions) keeps restored views intact for re-export.
+    // Pre-mutation session_busy (active running session on this worktree) keeps restored views intact.
     fx.write_profile_json(
         "state/running-sessions.json",
         &json!({ "version": 1, "sessions": ["s-multi"] }),
@@ -1399,18 +1577,17 @@ fn resume_and_restore_round_trip_single_and_multi_repo_with_handles_and_checkout
         json!({ "action": "retrySetup", "version": 1 }),
         json!({ "action": "skipSetup", "version": 1 }),
         json!({ "action": "remove", "version": 1, "branch": "keep", "stopOthers": true }),
-        json!({ "action": "addRepository", "version": 1, "repoHandle": backend_handle }),
     ] {
         assert_eq!(
             restored.service(&fx.profile, 10, Some("s-multi"), &action),
-            Err("needs_host"),
+            Err("session_busy"),
             "action: {action}"
         );
     }
     fs::remove_file(fx.profile.join("state/running-sessions.json")).unwrap();
 
-    // View survives needs_host so broker can re-export it to Node.
-    let re_exported = restored.resume().expect("re-exported after needs_host");
+    // View survives pre-mutation session_busy so resume export retains it.
+    let re_exported = restored.resume().expect("re-exported after session_busy");
     assert_eq!(re_exported["nextVersion"], 3);
     assert_eq!(re_exported["views"].as_array().unwrap().len(), 2);
 
@@ -1681,7 +1858,7 @@ fn restored_view_detects_drift_forged_handle_and_keeps_other_rows_isolated() {
     let mut restored = Worktrees::default();
     restored.restore(seed).unwrap();
 
-    // Forged repoHandle pointing outside the project fails closed with conflict (never needs_host).
+    // Forged repoHandle pointing outside the project fails closed with conflict.
     assert_eq!(
         restored.service(
             &fx.profile,
@@ -2055,7 +2232,7 @@ fn skip_setup_cancels_running_process_and_clears_pending_across_sessions() {
     assert_eq!(running["worktree"]["canRemove"], false);
     assert!(svc.has_active_setup());
 
-    // Live setupLog reads directly without needs_host while setup is running.
+    // Live setupLog reads directly while setup is running.
     let live_log = svc
         .service(
             &fx.profile,
@@ -2687,11 +2864,12 @@ fn on_setup_changed_fires_after_persistence_and_wait_for_setup_idle_does_not_can
     let (repo, base_oid) = fx.init_repo("repo");
     let wt = fx.add_worktree(&repo, "repo-worktrees/cb-ok", "kettu/cb-ok");
     let marker = wt.join("ran-to-completion.txt");
+    let gate = wt.join("release-setup.gate");
 
     #[cfg(windows)]
-    let ok_cmd = "ping -n 2 127.0.0.1 >nul & echo done > ran-to-completion.txt";
+    let ok_cmd = "(for /L %i in (1,1,30) do if not exist release-setup.gate ping -n 2 127.0.0.1 >nul) & echo done > ran-to-completion.txt";
     #[cfg(not(windows))]
-    let ok_cmd = "sleep 0.3 && printf done > ran-to-completion.txt";
+    let ok_cmd = "i=0; while [ ! -f release-setup.gate ] && [ $i -lt 300 ]; do sleep 0.05; i=$((i+1)); done && printf done > ran-to-completion.txt";
 
     let mut project = make_project(&repo, "Repo");
     project["worktree"] = json!({ "setup": ok_cmd, "setupMinutes": 10 });
@@ -2743,7 +2921,8 @@ fn on_setup_changed_fires_after_persistence_and_wait_for_setup_idle_does_not_can
     assert_eq!(started["worktree"]["state"], "setup");
     assert!(svc.has_active_setup());
 
-    // Normal handoff waits for active setup without cancelling it.
+    // Release the gate and verify normal handoff waits without cancelling setup.
+    fs::write(&gate, "go\n").unwrap();
     svc.wait_for_setup_idle()
         .expect("wait_for_setup_idle joins cleanly");
     assert!(!svc.has_active_setup());
@@ -2843,6 +3022,77 @@ fn on_setup_changed_fires_after_persistence_and_wait_for_setup_idle_does_not_can
         HOST_IS_WINDOWS
     ));
     assert!(recorded[2].1);
+}
+
+#[test]
+fn fast_setup_completion_never_reports_setup_failed_during_retry_inspect() {
+    let fx = Fixture::new();
+    let (repo, base_oid) = fx.init_repo("repo");
+    let wt = fx.add_worktree(&repo, "repo-worktrees/fast-ok", "kettu/fast-ok");
+
+    #[cfg(windows)]
+    let fast_cmd = "echo fast-ok > fast-marker.txt";
+    #[cfg(not(windows))]
+    let fast_cmd = "printf fast-ok > fast-marker.txt";
+
+    let mut project = make_project(&repo, "Repo");
+    project["worktree"] = json!({ "setup": fast_cmd, "setupMinutes": 10 });
+    fx.write_profile_json(
+        "state/projects.json",
+        &json!({ "version": 1, "projects": [project] }),
+    );
+    fx.write_profile_json(
+        "state/sessions.json",
+        &json!({
+            "version": 1,
+            "sessions": [make_session("s-fast", &repo, Some("Fast"), Some(json!({
+                "path": wt.to_string_lossy(),
+                "branch": "kettu/fast-ok",
+                "base": "main",
+                "baseOid": base_oid,
+                "pending": true,
+            })))]
+        }),
+    );
+
+    let mut svc = Worktrees::default();
+    let before = svc
+        .service(
+            &fx.profile,
+            1,
+            Some("s-fast"),
+            &json!({ "action": "inspect" }),
+        )
+        .unwrap();
+    assert_eq!(before["worktree"]["state"], "setup-failed");
+
+    let retried = svc
+        .service(
+            &fx.profile,
+            1,
+            Some("s-fast"),
+            &json!({ "action": "retrySetup", "version": before["version"] }),
+        )
+        .unwrap();
+    let state = retried["worktree"]["state"].as_str().unwrap();
+    assert!(
+        matches!(state, "setup" | "ready"),
+        "fast successful setup must report setup or ready, never setup-failed (got {state})"
+    );
+    svc.wait_for_setup_idle()
+        .expect("wait_for_setup_idle joins fast setup");
+    assert!(wt.join("fast-marker.txt").is_file());
+
+    let after = svc
+        .service(
+            &fx.profile,
+            1,
+            Some("s-fast"),
+            &json!({ "action": "inspect" }),
+        )
+        .unwrap();
+    assert_eq!(after["worktree"]["state"], "ready");
+    assert_eq!(after["worktree"]["failure"], Value::Null);
 }
 
 #[test]
@@ -3307,7 +3557,7 @@ fn rollback_creation_removes_untouched_and_refuses_touched_or_unsafe_worktrees()
     );
     assert!(Path::new(&multi_dirty.path).is_dir());
 
-    // 5. Invalid, forged, main-repo, and unregistered targets are rejected without needs_host.
+    // 5. Invalid, forged, main-repo, and unregistered targets are rejected cleanly.
     let bogus_main = CreatedWorktree {
         path: frontend.to_string_lossy().into_owned(),
         cwd: None,
@@ -3353,27 +3603,28 @@ fn rollback_creation_removes_untouched_and_refuses_touched_or_unsafe_worktrees()
         Err("invalid_request")
     );
 
-    // Unsafe repo config must return request_failed (never needs_host) during rollback.
-    let (unsafe_repo, unsafe_oid) = fx.init_repo("unsafe-repo");
-    let unsafe_wt = fx.add_worktree(&unsafe_repo, "unsafe-repo-worktrees/wt", "kettu/unsafe");
-    let cfg_path = unsafe_repo.join(".git").join("config");
-    let mut cfg = fs::read_to_string(&cfg_path).unwrap();
-    cfg.push_str("\n[filter \"evil\"]\n\tclean = echo pwn\n");
-    fs::write(&cfg_path, cfg).unwrap();
-    let unsafe_created = CreatedWorktree {
-        path: unsafe_wt.to_string_lossy().into_owned(),
+    // Corrupted repo config must return request_failed and preserve the checkout during rollback.
+    let (corrupt_repo, corrupt_oid) = fx.init_repo("corrupt-rb-repo");
+    let corrupt_wt = fx.add_worktree(&corrupt_repo, "corrupt-rb-worktrees/wt", "kettu/corrupt-rb");
+    fs::write(
+        corrupt_repo.join(".git").join("config"),
+        [0xffu8, 0xfe, 0xfd],
+    )
+    .unwrap();
+    let corrupt_created = CreatedWorktree {
+        path: corrupt_wt.to_string_lossy().into_owned(),
         cwd: None,
-        branch: "kettu/unsafe".to_owned(),
+        branch: "kettu/corrupt-rb".to_owned(),
         base: "main".to_owned(),
-        base_oid: unsafe_oid,
+        base_oid: corrupt_oid,
         repositories: Vec::new(),
         agent_copies: Vec::new(),
     };
     assert_eq!(
-        svc.rollback_creation(&unsafe_repo.to_string_lossy(), &unsafe_created),
+        svc.rollback_creation(&corrupt_repo.to_string_lossy(), &corrupt_created),
         Err("request_failed")
     );
-    assert!(unsafe_wt.is_dir());
+    assert!(corrupt_wt.is_dir());
 }
 
 #[test]
@@ -3445,5 +3696,620 @@ fn setup_command_only_runs_from_active_trusted_project_and_never_untrusted_input
     assert!(
         !marker.exists(),
         "archived project setup command must not run"
+    );
+}
+
+#[test]
+fn select_existing_worktree_managed_states_multi_repo_and_project_boundaries() {
+    let fx = Fixture::new();
+    let workspace = fx.root.join("workspace");
+    let (repo_a, oid_a) = fx.init_repo("repo-a");
+    let (repo_b, _oid_b) = fx.init_repo("repo-b");
+    let (frontend, f_oid) = fx.init_repo("workspace/frontend");
+    let (backend, b_oid) = fx.init_repo("workspace/backend");
+
+    let wt_ready = fx.add_worktree(&repo_a, "repo-a-worktrees/ready", "kettu/ready");
+    let wt_failed = fx.add_worktree(&repo_a, "repo-a-worktrees/failed", "kettu/failed");
+    let wt_removed = fx.add_worktree(&repo_a, "repo-a-worktrees/removed", "kettu/removed");
+    let wt_broken = fx.add_worktree(&repo_a, "repo-a-worktrees/broken", "kettu/broken");
+    fs::remove_file(wt_broken.join(".git")).unwrap();
+
+    let wt_multi_root = fx.root.join("workspace-worktrees/multi-select");
+    let wt_frontend = fx.add_worktree(
+        &frontend,
+        "workspace-worktrees/multi-select/frontend",
+        "kettu/multi-select",
+    );
+    let wt_backend = fx.add_worktree(
+        &backend,
+        "workspace-worktrees/multi-select/backend",
+        "kettu/multi-select",
+    );
+
+    fx.write_profile_json(
+        "state/projects.json",
+        &json!({
+            "version": 1,
+            "projects": [
+                make_project(&repo_a, "Repo A"),
+                make_project(&repo_b, "Repo B"),
+                make_project(&workspace, "Workspace"),
+            ]
+        }),
+    );
+    fx.write_profile_json(
+        "state/sessions.json",
+        &json!({
+            "version": 1,
+            "sessions": [
+                make_session("s-ready", &repo_a, Some("Ready"), Some(json!({
+                    "path": wt_ready.to_string_lossy(),
+                    "branch": "kettu/ready",
+                    "base": "main",
+                    "baseOid": oid_a,
+                }))),
+                make_session("s-failed", &repo_a, Some("Failed"), Some(json!({
+                    "path": wt_failed.to_string_lossy(),
+                    "branch": "kettu/failed",
+                    "base": "main",
+                    "baseOid": oid_a,
+                    "pending": true,
+                }))),
+                make_session("s-removed", &repo_a, Some("Removed"), Some(json!({
+                    "path": wt_removed.to_string_lossy(),
+                    "branch": "kettu/removed",
+                    "base": "main",
+                    "baseOid": oid_a,
+                    "removed": "worktree",
+                }))),
+                make_session("s-broken", &repo_a, Some("Broken"), Some(json!({
+                    "path": wt_broken.to_string_lossy(),
+                    "branch": "kettu/broken",
+                    "base": "main",
+                    "baseOid": oid_a,
+                }))),
+                make_session("s-multi", &workspace, Some("Multi"), Some(json!({
+                    "path": wt_multi_root.to_string_lossy(),
+                    "branch": "kettu/multi-select",
+                    "base": "main",
+                    "baseOid": f_oid,
+                    "repositories": [
+                        {
+                            "repo": frontend.to_string_lossy(),
+                            "path": wt_frontend.to_string_lossy(),
+                            "base": "main",
+                            "baseOid": f_oid,
+                        },
+                        {
+                            "repo": backend.to_string_lossy(),
+                            "path": wt_backend.to_string_lossy(),
+                            "base": "main",
+                            "baseOid": b_oid,
+                        },
+                    ]
+                }))),
+            ]
+        }),
+    );
+
+    let svc = Worktrees::default();
+
+    // 1. Ready managed single-repo worktree attaches cleanly without pending or externalWorktree.
+    let sel = svc
+        .select_existing_worktree(
+            &fx.profile,
+            &ExistingWorktreeRequest {
+                project_path: repo_a.to_string_lossy().into_owned(),
+                worktree_path: wt_ready.to_string_lossy().into_owned(),
+                ..ExistingWorktreeRequest::default()
+            },
+        )
+        .expect("select ready managed worktree");
+    assert_eq!(sel.branch, "kettu/ready");
+    assert_eq!(sel.state(), "ready");
+    assert!(!sel.pending);
+    assert!(!sel.external_worktree);
+    let wire = sel.to_session_value();
+    assert!(wire.get("pending").is_none());
+    assert!(wire.get("externalWorktree").is_none());
+
+    // 2. Multi-repo managed worktree preserves all repositories.
+    let multi = svc
+        .select_existing_worktree(
+            &fx.profile,
+            &ExistingWorktreeRequest {
+                project_path: workspace.to_string_lossy().into_owned(),
+                worktree_path: wt_multi_root.to_string_lossy().into_owned(),
+                ..ExistingWorktreeRequest::default()
+            },
+        )
+        .expect("select ready multi-repo worktree");
+    assert_eq!(multi.repositories.len(), 2);
+    assert_eq!(
+        multi.to_session_value()["repositories"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // 3. Another project cannot attach to Repo A's managed worktree.
+    assert_eq!(
+        svc.select_existing_worktree(
+            &fx.profile,
+            &ExistingWorktreeRequest {
+                project_path: repo_b.to_string_lossy().into_owned(),
+                worktree_path: wt_ready.to_string_lossy().into_owned(),
+                ..ExistingWorktreeRequest::default()
+            },
+        ),
+        Err("invalid_request")
+    );
+
+    // 4. setup-failed -> conflict, removed -> operation_restricted, broken .git -> not_found.
+    assert_eq!(
+        svc.select_existing_worktree(
+            &fx.profile,
+            &ExistingWorktreeRequest {
+                project_path: repo_a.to_string_lossy().into_owned(),
+                worktree_path: wt_failed.to_string_lossy().into_owned(),
+                ..ExistingWorktreeRequest::default()
+            },
+        ),
+        Err("conflict")
+    );
+    assert_eq!(
+        svc.select_existing_worktree(
+            &fx.profile,
+            &ExistingWorktreeRequest {
+                project_path: repo_a.to_string_lossy().into_owned(),
+                worktree_path: wt_removed.to_string_lossy().into_owned(),
+                ..ExistingWorktreeRequest::default()
+            },
+        ),
+        Err("operation_restricted")
+    );
+    assert_eq!(
+        svc.select_existing_worktree(
+            &fx.profile,
+            &ExistingWorktreeRequest {
+                project_path: repo_a.to_string_lossy().into_owned(),
+                worktree_path: wt_broken.to_string_lossy().into_owned(),
+                ..ExistingWorktreeRequest::default()
+            },
+        ),
+        Err("not_found")
+    );
+}
+
+#[test]
+fn select_existing_worktree_external_linked_security_boundaries() {
+    let fx = Fixture::new();
+    let (repo_a, _) = fx.init_repo("repo-a");
+    let (repo_b, _) = fx.init_repo("repo-b");
+    let workspace = fx.root.join("workspace");
+    let (nested_repo, _) = fx.init_repo("workspace/nested");
+
+    let wt_a = fx.add_worktree(&repo_a, "ext/wt-a", "feat/a");
+    let wt_b = fx.add_worktree(&repo_b, "ext/wt-b", "feat/b");
+    let wt_nested = fx.add_worktree(&nested_repo, "ext/wt-nested", "feat/nested");
+
+    fx.write_profile_json(
+        "state/projects.json",
+        &json!({
+            "version": 1,
+            "projects": [
+                make_project(&repo_a, "Repo A"),
+                make_project(&workspace, "Workspace"),
+            ]
+        }),
+    );
+    fx.write_profile_json(
+        "state/sessions.json",
+        &json!({ "version": 1, "sessions": [] }),
+    );
+
+    let mut svc = Worktrees::default();
+
+    // 1. Mutually linked external worktree of project_path succeeds and marks externalWorktree.
+    let ext = svc
+        .select_existing_worktree(
+            &fx.profile,
+            &ExistingWorktreeRequest {
+                project_path: repo_a.to_string_lossy().into_owned(),
+                worktree_path: wt_a.to_string_lossy().into_owned(),
+                ..ExistingWorktreeRequest::default()
+            },
+        )
+        .expect("accept mutually linked external worktree");
+    assert!(ext.external_worktree);
+    assert_eq!(ext.branch, "feat/a");
+    assert!(ext.repo.is_none());
+    let ext_val = ext.to_session_value();
+    assert_eq!(ext_val["externalWorktree"], true);
+    assert!(ext_val.get("pending").is_none());
+
+    // 2. External linked worktree of a nested sub-repository records `repo` and inspects cleanly.
+    let nested_ext = svc
+        .select_existing_worktree(
+            &fx.profile,
+            &ExistingWorktreeRequest {
+                project_path: workspace.to_string_lossy().into_owned(),
+                worktree_path: wt_nested.to_string_lossy().into_owned(),
+                ..ExistingWorktreeRequest::default()
+            },
+        )
+        .expect("accept nested sub-repo external worktree");
+    assert!(nested_ext.external_worktree);
+    assert!(nested_ext.repo.as_deref().is_some_and(|r| same_path(
+        r,
+        &nested_repo.to_string_lossy(),
+        HOST_IS_WINDOWS
+    )));
+    fx.write_profile_json(
+        "state/sessions.json",
+        &json!({
+            "version": 1,
+            "sessions": [make_session("s-ext-nested", &workspace, Some("Nested Ext"), Some(nested_ext.to_session_value()))]
+        }),
+    );
+    let inspected_nested = svc
+        .service(
+            &fx.profile,
+            1,
+            Some("s-ext-nested"),
+            &json!({ "action": "inspect" }),
+        )
+        .expect("inspect external worktree of nested sub-repo");
+    assert_eq!(inspected_nested["worktree"]["branch"], "feat/nested");
+    assert_eq!(inspected_nested["worktree"]["state"], "ready");
+    // External worktrees remain protected from removal.
+    assert_eq!(
+        svc.service(
+            &fx.profile,
+            1,
+            Some("s-ext-nested"),
+            &json!({ "action": "remove", "version": inspected_nested["version"], "branch": "keep" }),
+        ),
+        Err("operation_restricted")
+    );
+
+    // Reset empty sessions for remaining external resolution checks.
+    fx.write_profile_json(
+        "state/sessions.json",
+        &json!({ "version": 1, "sessions": [] }),
+    );
+
+    // 3. Forged one-way .git pointer is rejected with invalid_request.
+    let forged = fx.root.join("ext/forged");
+    fs::create_dir_all(&forged).unwrap();
+    fs::write(forged.join(".git"), fs::read(wt_a.join(".git")).unwrap()).unwrap();
+    assert_eq!(
+        svc.select_existing_worktree(
+            &fx.profile,
+            &ExistingWorktreeRequest {
+                project_path: repo_a.to_string_lossy().into_owned(),
+                worktree_path: forged.to_string_lossy().into_owned(),
+                ..ExistingWorktreeRequest::default()
+            },
+        ),
+        Err("invalid_request")
+    );
+
+    // 4. Tampered back-pointer (`gitdir` redirected elsewhere) is rejected with invalid_request.
+    let wt_tampered = fx.add_worktree(&repo_a, "ext/wt-tampered", "feat/tampered");
+    let dot_git_text = fs::read_to_string(wt_tampered.join(".git")).unwrap();
+    let git_dir = dot_git_text.trim().strip_prefix("gitdir:").unwrap().trim();
+    fs::write(
+        Path::new(git_dir).join("gitdir"),
+        format!("{}\n", wt_a.join(".git").display()),
+    )
+    .unwrap();
+    assert_eq!(
+        svc.select_existing_worktree(
+            &fx.profile,
+            &ExistingWorktreeRequest {
+                project_path: repo_a.to_string_lossy().into_owned(),
+                worktree_path: wt_tampered.to_string_lossy().into_owned(),
+                ..ExistingWorktreeRequest::default()
+            },
+        ),
+        Err("invalid_request")
+    );
+
+    // 5. Traversal segment `..` is rejected with invalid_request.
+    let sub_dir = fx.root.join("ext/sub");
+    fs::create_dir_all(&sub_dir).unwrap();
+    assert_eq!(
+        svc.select_existing_worktree(
+            &fx.profile,
+            &ExistingWorktreeRequest {
+                project_path: repo_a.to_string_lossy().into_owned(),
+                worktree_path: format!("{}/../wt-a", sub_dir.display()),
+                ..ExistingWorktreeRequest::default()
+            },
+        ),
+        Err("invalid_request")
+    );
+
+    // 6. Another repo's worktree, parent-repo widening, and subdirectory inside a worktree are rejected.
+    assert_eq!(
+        svc.select_existing_worktree(
+            &fx.profile,
+            &ExistingWorktreeRequest {
+                project_path: repo_a.to_string_lossy().into_owned(),
+                worktree_path: wt_b.to_string_lossy().into_owned(),
+                ..ExistingWorktreeRequest::default()
+            },
+        ),
+        Err("invalid_request")
+    );
+    let sub_project = repo_a.join("packages/web");
+    fs::create_dir_all(&sub_project).unwrap();
+    assert_eq!(
+        svc.select_existing_worktree(
+            &fx.profile,
+            &ExistingWorktreeRequest {
+                project_path: sub_project.to_string_lossy().into_owned(),
+                worktree_path: wt_a.to_string_lossy().into_owned(),
+                ..ExistingWorktreeRequest::default()
+            },
+        ),
+        Err("invalid_request")
+    );
+    let wt_subdir = wt_a.join("nested-sub");
+    fs::create_dir_all(&wt_subdir).unwrap();
+    assert_eq!(
+        svc.select_existing_worktree(
+            &fx.profile,
+            &ExistingWorktreeRequest {
+                project_path: repo_a.to_string_lossy().into_owned(),
+                worktree_path: wt_subdir.to_string_lossy().into_owned(),
+                ..ExistingWorktreeRequest::default()
+            },
+        ),
+        Err("invalid_request")
+    );
+
+    // 7. Deleted/prunable worktree, main repo itself, and plain directory return not_found.
+    let wt_deleted = fx.add_worktree(&repo_a, "ext/wt-deleted", "feat/deleted");
+    fs::remove_dir_all(&wt_deleted).unwrap();
+    let plain_dir = fx.root.join("ext/plain");
+    fs::create_dir_all(&plain_dir).unwrap();
+    for target in [&wt_deleted, &repo_a, &plain_dir] {
+        assert_eq!(
+            svc.select_existing_worktree(
+                &fx.profile,
+                &ExistingWorktreeRequest {
+                    project_path: repo_a.to_string_lossy().into_owned(),
+                    worktree_path: target.to_string_lossy().into_owned(),
+                    ..ExistingWorktreeRequest::default()
+                },
+            ),
+            Err("not_found"),
+            "target: {}",
+            target.display()
+        );
+    }
+
+    // 8. Leaf and ancestor symlinks/junctions are rejected with invalid_request.
+    #[cfg(unix)]
+    {
+        let leaf_link = fx.root.join("ext/link-to-wt-a");
+        std::os::unix::fs::symlink(&wt_a, &leaf_link).unwrap();
+        assert_eq!(
+            svc.select_existing_worktree(
+                &fx.profile,
+                &ExistingWorktreeRequest {
+                    project_path: repo_a.to_string_lossy().into_owned(),
+                    worktree_path: leaf_link.to_string_lossy().into_owned(),
+                    ..ExistingWorktreeRequest::default()
+                },
+            ),
+            Err("invalid_request")
+        );
+
+        let parent_link = fx.root.join("parent-link");
+        std::os::unix::fs::symlink(fx.root.join("ext"), &parent_link).unwrap();
+        assert_eq!(
+            svc.select_existing_worktree(
+                &fx.profile,
+                &ExistingWorktreeRequest {
+                    project_path: repo_a.to_string_lossy().into_owned(),
+                    worktree_path: parent_link.join("wt-a").to_string_lossy().into_owned(),
+                    ..ExistingWorktreeRequest::default()
+                },
+            ),
+            Err("invalid_request")
+        );
+    }
+    #[cfg(windows)]
+    {
+        let leaf_junction = fx.root.join("ext/junction-to-wt-a");
+        crate::worktree_fs::create_directory_junction(
+            &wt_a.to_string_lossy(),
+            &leaf_junction.to_string_lossy(),
+        )
+        .unwrap();
+        assert_eq!(
+            svc.select_existing_worktree(
+                &fx.profile,
+                &ExistingWorktreeRequest {
+                    project_path: repo_a.to_string_lossy().into_owned(),
+                    worktree_path: leaf_junction.to_string_lossy().into_owned(),
+                    ..ExistingWorktreeRequest::default()
+                },
+            ),
+            Err("invalid_request")
+        );
+    }
+}
+
+#[test]
+fn select_existing_worktree_enforces_caller_scope_and_permissions() {
+    let fx = Fixture::new();
+    let (repo_reg, oid_reg) = fx.init_repo("repo-reg");
+    let (repo_unreg, _) = fx.init_repo("repo-unreg");
+
+    let wt_managed = fx.add_worktree(&repo_reg, "repo-reg-worktrees/managed", "kettu/managed");
+    let wt_ext_reg = fx.add_worktree(&repo_reg, "ext/wt-reg", "feat/ext-reg");
+    let wt_ext_unreg = fx.add_worktree(&repo_unreg, "ext/wt-unreg", "feat/ext-unreg");
+
+    fx.write_profile_json(
+        "state/projects.json",
+        &json!({
+            "version": 1,
+            "projects": [make_project(&repo_reg, "Registered")]
+        }),
+    );
+    fx.write_profile_json(
+        "state/sessions.json",
+        &json!({
+            "version": 1,
+            "sessions": [make_session("s-managed", &repo_reg, Some("Managed"), Some(json!({
+                "path": wt_managed.to_string_lossy(),
+                "branch": "kettu/managed",
+                "base": "main",
+                "baseOid": oid_reg,
+            })))]
+        }),
+    );
+
+    let svc = Worktrees::default();
+    let base_ext = |project: &Path, wt: &Path| ExistingWorktreeRequest {
+        project_path: project.to_string_lossy().into_owned(),
+        worktree_path: wt.to_string_lossy().into_owned(),
+        ..ExistingWorktreeRequest::default()
+    };
+
+    // Bot, sub-session, and scratch callers cannot attach via worktree.path.
+    assert_eq!(
+        svc.select_existing_worktree(
+            &fx.profile,
+            &ExistingWorktreeRequest {
+                is_bot: true,
+                ..base_ext(&repo_reg, &wt_managed)
+            },
+        ),
+        Err("invalid_request")
+    );
+    assert_eq!(
+        svc.select_existing_worktree(
+            &fx.profile,
+            &ExistingWorktreeRequest {
+                has_parent: true,
+                ..base_ext(&repo_reg, &wt_managed)
+            },
+        ),
+        Err("invalid_request")
+    );
+    assert_eq!(
+        svc.select_existing_worktree(
+            &fx.profile,
+            &ExistingWorktreeRequest {
+                is_scratch: true,
+                ..base_ext(&repo_reg, &wt_managed)
+            },
+        ),
+        Err("invalid_request")
+    );
+
+    // authorizedRoots and stepAllowedPaths block even Kettu-managed worktrees.
+    assert_eq!(
+        svc.select_existing_worktree(
+            &fx.profile,
+            &ExistingWorktreeRequest {
+                has_authorized_roots: true,
+                ..base_ext(&repo_reg, &wt_managed)
+            },
+        ),
+        Err("operation_restricted")
+    );
+    assert_eq!(
+        svc.select_existing_worktree(
+            &fx.profile,
+            &ExistingWorktreeRequest {
+                has_step_allowed_paths: true,
+                ..base_ext(&repo_reg, &wt_managed)
+            },
+        ),
+        Err("operation_restricted")
+    );
+
+    // Scoped, read-only, delegated, unregistered-folder, and paired-unregistered callers
+    // cannot attach to external worktrees, while Kettu-managed worktrees remain allowed.
+    let external_denied_cases = vec![
+        ExistingWorktreeRequest {
+            has_scope: true,
+            ..base_ext(&repo_reg, &wt_ext_reg)
+        },
+        ExistingWorktreeRequest {
+            mode: Some("read-only".to_owned()),
+            ..base_ext(&repo_reg, &wt_ext_reg)
+        },
+        ExistingWorktreeRequest {
+            mode: Some("plan".to_owned()),
+            ..base_ext(&repo_reg, &wt_ext_reg)
+        },
+        ExistingWorktreeRequest {
+            collaboration_mode: Some("plan".to_owned()),
+            ..base_ext(&repo_reg, &wt_ext_reg)
+        },
+        ExistingWorktreeRequest {
+            is_delegated_or_remote: true,
+            ..base_ext(&repo_reg, &wt_ext_reg)
+        },
+        ExistingWorktreeRequest {
+            register_project: Some(false),
+            ..base_ext(&repo_reg, &wt_ext_reg)
+        },
+        ExistingWorktreeRequest {
+            is_paired_device: true,
+            ..base_ext(&repo_unreg, &wt_ext_unreg)
+        },
+    ];
+    for req in external_denied_cases {
+        assert_eq!(
+            svc.select_existing_worktree(&fx.profile, &req),
+            Err("operation_restricted"),
+            "external worktree should be denied for {req:?}"
+        );
+    }
+
+    // Read-only mode can still attach to an existing Kettu-managed worktree of the same project.
+    let managed_ro = svc
+        .select_existing_worktree(
+            &fx.profile,
+            &ExistingWorktreeRequest {
+                mode: Some("read-only".to_owned()),
+                ..base_ext(&repo_reg, &wt_managed)
+            },
+        )
+        .expect("read-only caller can attach to Kettu-managed worktree");
+    assert!(!managed_ro.external_worktree);
+
+    // Paired computer targeting a registered non-archived project may attach to external worktree.
+    let paired_reg = svc
+        .select_existing_worktree(
+            &fx.profile,
+            &ExistingWorktreeRequest {
+                is_paired_device: true,
+                ..base_ext(&repo_reg, &wt_ext_reg)
+            },
+        )
+        .expect("paired device allowed on registered project");
+    assert!(paired_reg.external_worktree);
+
+    // Remote kettu-host paths are restricted.
+    assert_eq!(
+        svc.select_existing_worktree(
+            &fx.profile,
+            &ExistingWorktreeRequest {
+                project_path: "kettu-host:0123456789abcdef0123456789abcdef:/repo".to_owned(),
+                worktree_path: "kettu-host:0123456789abcdef0123456789abcdef:/wt".to_owned(),
+                ..ExistingWorktreeRequest::default()
+            },
+        ),
+        Err("operation_restricted")
     );
 }

@@ -152,18 +152,18 @@ impl Repositories {
         let action = data
             .get("action")
             .and_then(Value::as_str)
-            .ok_or(super::HOST)?;
+            .ok_or(INVALID_REQUEST)?;
         match action {
             "repositories" | "rescanRepositories" => fields_fn(data, &[], &[])?,
             "deepScanRepositories" => fields_fn(data, &[], &["scanId"])?,
             "addRepository" => fields_fn(data, &["repositoryPath"], &[])?,
-            _ => return Err(super::HOST),
+            _ => return Err(INVALID_REQUEST),
         }
 
-        let root_str = path_to_clean_str(root, is_windows).ok_or(super::HOST)?;
-        let base_str = path_to_clean_str(base, is_windows).ok_or(super::HOST)?;
+        let root_str = path_to_clean_str(root, is_windows).ok_or(OPERATION_RESTRICTED)?;
+        let base_str = path_to_clean_str(base, is_windows).ok_or(OPERATION_RESTRICTED)?;
         if !has_clean_absolute_path(&root_str) || !has_clean_absolute_path(&base_str) {
-            return Err(super::HOST);
+            return Err(OPERATION_RESTRICTED);
         }
 
         let root_is_repo = status.get("kind").and_then(Value::as_str) == Some("repo");
@@ -178,7 +178,6 @@ impl Repositories {
                 root_is_repo,
                 root_repo_root.as_deref(),
                 is_windows,
-                true,
                 run_git,
                 is_oid,
                 safe_text,
@@ -192,7 +191,6 @@ impl Repositories {
                     root_is_repo,
                     root_repo_root.as_deref(),
                     is_windows,
-                    true,
                     run_git,
                     is_oid,
                     safe_text,
@@ -228,7 +226,7 @@ impl Repositories {
                 is_oid,
                 safe_text,
             ),
-            _ => Err(super::HOST),
+            _ => Err(INVALID_REQUEST),
         }
     }
 
@@ -244,8 +242,8 @@ impl Repositories {
             return Err(INVALID_REQUEST);
         }
         let entry = self.handles.get(handle).ok_or(INVALID_REQUEST)?;
-        let root_str = path_to_clean_str(root, is_windows).ok_or(super::HOST)?;
-        let base_str = path_to_clean_str(base, is_windows).ok_or(super::HOST)?;
+        let root_str = path_to_clean_str(root, is_windows).ok_or(OPERATION_RESTRICTED)?;
+        let base_str = path_to_clean_str(base, is_windows).ok_or(OPERATION_RESTRICTED)?;
         if !has_clean_absolute_path(&root_str) || !has_clean_absolute_path(&base_str) {
             return Err(OPERATION_RESTRICTED);
         }
@@ -325,7 +323,6 @@ impl Repositories {
         root_is_repo: bool,
         root_repo_root: Option<&str>,
         is_windows: bool,
-        allow_host_fallback: bool,
         run_git: &R,
         is_oid: &I,
         safe_text: &S,
@@ -349,7 +346,6 @@ impl Repositories {
                 root_is_repo,
                 root_repo_root,
                 is_windows,
-                allow_host_fallback,
                 run_git,
                 is_oid,
                 safe_text,
@@ -375,14 +371,7 @@ impl Repositories {
         };
 
         let summaries = summarize_targets(
-            &targets,
-            root_str,
-            status,
-            is_windows,
-            allow_host_fallback,
-            run_git,
-            is_oid,
-            safe_text,
+            &targets, root_str, status, is_windows, run_git, is_oid, safe_text,
         )?;
         self.project_for_pane(
             root_str,
@@ -404,7 +393,6 @@ impl Repositories {
         root_is_repo: bool,
         root_repo_root: Option<&str>,
         is_windows: bool,
-        allow_host_fallback: bool,
         run_git: &R,
         is_oid: &I,
         safe_text: &S,
@@ -417,14 +405,7 @@ impl Repositories {
         let targets =
             collect_registered_targets(record, root_str, root_is_repo, is_windows, run_git);
         let summaries = summarize_targets(
-            &targets,
-            root_str,
-            status,
-            is_windows,
-            allow_host_fallback,
-            run_git,
-            is_oid,
-            safe_text,
+            &targets, root_str, status, is_windows, run_git, is_oid, safe_text,
         )?;
         self.project_for_pane(
             root_str,
@@ -560,11 +541,10 @@ impl Repositories {
                 "truncated":false,"cancelled":true,"repositories":null}),
             );
         }
-        let mutated = !newly_remembered.is_empty();
-        if mutated {
+        if !newly_remembered.is_empty() {
             let mut hit_cap = false;
             update_project.update(|project| {
-                let obj = project.as_object_mut().ok_or(super::HOST)?;
+                let obj = project.as_object_mut().ok_or(REQUEST_FAILED)?;
                 if obj.get("archivedAt").is_some_and(|v| !v.is_null()) {
                     return Err(OPERATION_RESTRICTED);
                 }
@@ -594,7 +574,6 @@ impl Repositories {
             record.remembered_repositories = next_remembered;
         }
 
-        // Never delegate via HOST after projects.json has been mutated.
         let repositories = self.list_for_registered_project(
             &record,
             root_str,
@@ -602,7 +581,6 @@ impl Repositories {
             root_is_repo,
             root_repo_root,
             is_windows,
-            !mutated,
             run_git,
             is_oid,
             safe_text,
@@ -671,7 +649,6 @@ impl Repositories {
                 root_is_repo,
                 root_repo_root,
                 is_windows,
-                true,
                 run_git,
                 is_oid,
                 safe_text,
@@ -724,10 +701,9 @@ impl Repositories {
                 return Err(INVALID_REQUEST);
             }
 
-            let mutated = was_ignored || need_remember;
-            if mutated {
+            if was_ignored || need_remember {
                 update_project.update(|project| {
-                    let obj = project.as_object_mut().ok_or(super::HOST)?;
+                    let obj = project.as_object_mut().ok_or(REQUEST_FAILED)?;
                     if obj.get("archivedAt").is_some_and(|v| !v.is_null()) {
                         return Err(OPERATION_RESTRICTED);
                     }
@@ -784,7 +760,6 @@ impl Repositories {
                 root_is_repo,
                 root_repo_root,
                 is_windows,
-                !mutated,
                 run_git,
                 is_oid,
                 safe_text,
@@ -814,7 +789,6 @@ impl Repositories {
                     root_is_repo,
                     root_repo_root,
                     is_windows,
-                    true,
                     run_git,
                     is_oid,
                     safe_text,
@@ -856,13 +830,12 @@ impl Repositories {
                     && path_key(entry, is_windows) == target_key
             });
 
-            let mutated = !already_remembered;
-            if mutated {
+            if !already_remembered {
                 if record.remembered_repositories.len() >= MAX_REMEMBERED_REPOSITORIES {
                     return Err(INVALID_REQUEST);
                 }
                 update_project.update(|project| {
-                    let obj = project.as_object_mut().ok_or(super::HOST)?;
+                    let obj = project.as_object_mut().ok_or(REQUEST_FAILED)?;
                     if obj.get("archivedAt").is_some_and(|v| !v.is_null()) {
                         return Err(OPERATION_RESTRICTED);
                     }
@@ -900,7 +873,6 @@ impl Repositories {
                 root_is_repo,
                 root_repo_root,
                 is_windows,
-                !mutated,
                 run_git,
                 is_oid,
                 safe_text,
@@ -1273,10 +1245,10 @@ where
     R: Fn(&Path, &[&str]) -> Result<String, &'static str>,
 {
     let Some(root_str) = path_to_clean_str(root, is_windows) else {
-        return Err(super::HOST);
+        return Err(OPERATION_RESTRICTED);
     };
     if !has_clean_absolute_path(&root_str) {
-        return Err(super::HOST);
+        return Err(OPERATION_RESTRICTED);
     }
     let projects = load_projects(profile, is_windows)?;
     let Some(record) = find_project(&projects, &root_str, is_windows) else {
@@ -1301,7 +1273,7 @@ where
 }
 
 /// Reads a light Git summary for a single candidate repository in a multi-repo workspace.
-/// Failures are reported as `failed: true` rather than delegating via `needs_host`.
+/// Failures are reported as `failed: true`.
 pub(super) fn summarize_workspace_repo<R>(
     repo_path: &str,
     name: &str,
@@ -1325,7 +1297,6 @@ where
     match read_summary(
         &target,
         is_windows,
-        false,
         run_git,
         &super::is_oid,
         &super::safe_text,
@@ -1366,7 +1337,7 @@ where
     if !has_clean_absolute_path(target_repo) || target_repo.chars().any(char::is_control) {
         return Err(INVALID_REQUEST);
     }
-    let root_str = path_to_clean_str(root, is_windows).ok_or(super::HOST)?;
+    let root_str = path_to_clean_str(root, is_windows).ok_or(OPERATION_RESTRICTED)?;
     if !has_clean_absolute_path(&root_str) {
         return Err(OPERATION_RESTRICTED);
     }
@@ -1603,7 +1574,6 @@ fn summarize_targets<R, I, S>(
     root_str: &str,
     status: &Value,
     is_windows: bool,
-    allow_host_fallback: bool,
     run_git: &R,
     is_oid: &I,
     safe_text: &S,
@@ -1622,14 +1592,7 @@ where
             out.push(from_status);
             continue;
         }
-        let summary = read_summary(
-            target,
-            is_windows,
-            allow_host_fallback,
-            run_git,
-            is_oid,
-            safe_text,
-        )?;
+        let summary = read_summary(target, is_windows, run_git, is_oid, safe_text)?;
         out.push(summary);
     }
     Ok(out)
@@ -1687,7 +1650,7 @@ fn read_project_string_list(
             }
             Ok(out)
         }
-        Some(_) => Err(super::HOST),
+        Some(_) => Err(REQUEST_FAILED),
     }
 }
 
@@ -1789,11 +1752,11 @@ mod tests {
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("LC_ALL", "C")
             .output()
-            .map_err(|_| super::super::HOST)?;
+            .map_err(|_| REQUEST_FAILED)?;
         if !out.status.success() {
-            return Err(super::super::HOST);
+            return Err(REQUEST_FAILED);
         }
-        String::from_utf8(out.stdout).map_err(|_| super::super::HOST)
+        String::from_utf8(out.stdout).map_err(|_| REQUEST_FAILED)
     }
 
     fn init_git_repo(dir: &Path, remote_url: Option<&str>, commit: bool) {
@@ -1852,15 +1815,15 @@ mod tests {
             edit: impl FnOnce(&mut Value) -> Result<(), &'static str>,
         ) -> Result<(), &'static str> {
             let file = self.profile.join("state").join("projects.json");
-            let raw = fs::read_to_string(&file).map_err(|_| super::super::HOST)?;
-            let mut doc: Value = serde_json::from_str(&raw).map_err(|_| super::super::HOST)?;
+            let raw = fs::read_to_string(&file).map_err(|_| REQUEST_FAILED)?;
+            let mut doc: Value = serde_json::from_str(&raw).map_err(|_| REQUEST_FAILED)?;
             let base_str =
-                path_to_clean_str(self.base, HOST_IS_WINDOWS).ok_or(super::super::HOST)?;
+                path_to_clean_str(self.base, HOST_IS_WINDOWS).ok_or(OPERATION_RESTRICTED)?;
             let base_key = path_key(&base_str, HOST_IS_WINDOWS);
             let projects = doc
                 .get_mut("projects")
                 .and_then(Value::as_array_mut)
-                .ok_or(super::super::HOST)?;
+                .ok_or(REQUEST_FAILED)?;
             let target = projects
                 .iter_mut()
                 .find(|item| {
@@ -2664,7 +2627,7 @@ mod tests {
             Err(INVALID_REQUEST)
         );
 
-        // Pending project-move marker delegates via HOST before any side effect.
+        // Pending project-move marker refuses before any side effect.
         fs::write(
             profile.join("state").join("project-move-request.json"),
             "{}",
@@ -2690,7 +2653,7 @@ mod tests {
                 &test_safe_text,
                 &|_| {},
             ),
-            Err(super::super::HOST)
+            Err(OPERATION_RESTRICTED)
         );
     }
 }

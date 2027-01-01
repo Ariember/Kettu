@@ -17,7 +17,7 @@ use super::parse::{
     GraphLogEntry, GraphRef, GraphRefKind, parse_branch_graph_refs, parse_config_remotes,
     parse_graph_log, parse_oid_lines, trim_js, utf16_len,
 };
-use super::{HOST, History, LIST_BUDGET, MAX_GRAPH_OIDS};
+use super::{History, LIST_BUDGET, MAX_GRAPH_OIDS, REQUEST_FAILED};
 
 const HEADS_PREFIX: &str = "refs/heads/";
 const LOCAL_ONLY_MAX_COUNT: usize = GIT_GRAPH_MAX_SKIP + GIT_GRAPH_MAX_LIMIT + 1;
@@ -207,7 +207,7 @@ where
             let raw_head = run_git(root, &["rev-parse", "--verify", "--quiet", "HEAD"])?;
             let head = trim_js(&raw_head);
             if !is_oid(head) {
-                return Err(HOST);
+                return Err(REQUEST_FAILED);
             }
             let raw_sym = run_git(root, &["rev-parse", "--symbolic-full-name", "HEAD"])?;
             let sym = trim_js(&raw_sym);

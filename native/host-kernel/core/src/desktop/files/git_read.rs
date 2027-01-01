@@ -5,7 +5,7 @@
 //! `.git/index.lock`, and never disturb filesystem watchers.
 //! Reuses `crate::git::{parse_status_snapshot, parse_changes_snapshot}` for porcelain parsing.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -23,13 +23,15 @@ use super::{
     roots, validate_root, within_key_for,
 };
 
-const NEEDS_HOST: &str = "needs_host";
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_STDOUT_BYTES: usize = 32 * 1024 * 1024;
 const READ_CHUNK_BYTES: usize = 16 * 1024;
 const MAX_ANCESTOR_STEPS: usize = super::MAX_GIT_ANCESTOR_STEPS;
 const MAX_GITDIR_FILE_BYTES: u64 = 4_096;
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+const MAX_CONFIG_FILES: usize = 64;
+const MAX_INCLUDE_DEPTH: usize = 10;
+const MAX_MODULE_WALK_DEPTH: usize = 6;
 
 const GIT_CHANGES_LIMIT: usize = 500;
 const MAX_CHANGES_ENTRIES: usize = 5_000;
@@ -91,6 +93,7 @@ const BASE_CONFIG_OVERRIDES: &[&str] = &[
     "core.alternateRefsCommand=",
     "core.sshCommand=",
     "core.askPass=",
+    "diff.external=",
     "gc.auto=0",
     "maintenance.auto=false",
     "log.showSignature=false",
@@ -120,15 +123,29 @@ fn is_windows_drive_abs(s: &str) -> bool {
     b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')
 }
 
+enum GitCmdErr {
+    Unavailable,
+    Failed(&'static str),
+}
+
+impl GitCmdErr {
+    fn into_safe_code(self) -> &'static str {
+        match self {
+            Self::Unavailable => "request_failed",
+            Self::Failed(code) => code,
+        }
+    }
+}
+
 fn validate_and_normalize_root(root: &Path, is_windows: bool) -> Result<PathBuf, &'static str> {
-    let raw = root.to_str().ok_or(NEEDS_HOST)?;
+    let raw = root.to_str().ok_or("invalid_path")?;
     if raw.is_empty() || raw.chars().any(char::is_control) {
-        return Err(NEEDS_HOST);
+        return Err("invalid_path");
     }
     let normalized = if is_windows {
         let stripped = match raw.strip_prefix(r"\\?\") {
             Some(rest) if is_windows_drive_abs(rest) && rest.len() < 248 => rest,
-            Some(_) => return Err(NEEDS_HOST),
+            Some(_) => return Err("invalid_path"),
             None => raw,
         };
         if stripped.contains('"')
@@ -137,16 +154,16 @@ fn validate_and_normalize_root(root: &Path, is_windows: bool) -> Result<PathBuf,
             || stripped.starts_with(r"\??\")
             || !is_windows_drive_abs(stripped)
         {
-            return Err(NEEDS_HOST);
+            return Err("invalid_path");
         }
         stripped
     } else if raw.starts_with('/') {
         raw
     } else {
-        return Err(NEEDS_HOST);
+        return Err("invalid_path");
     };
     if normalized.split(['/', '\\']).any(|seg| seg == "..") {
-        return Err(NEEDS_HOST);
+        return Err("invalid_path");
     }
     Ok(PathBuf::from(normalized))
 }
@@ -157,39 +174,47 @@ fn read_bounded_utf8(path: &Path, max_bytes: u64) -> Result<Option<String>, &'st
         Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
             return Ok(None);
         }
-        Err(_) => return Err(NEEDS_HOST),
+        Err(_) => return Err("request_failed"),
     };
-    if is_symlink_or_reparse(&lmeta) || !lmeta.is_file() || lmeta.len() > max_bytes {
-        return Err(NEEDS_HOST);
+    if is_symlink_or_reparse(&lmeta) || !lmeta.is_file() {
+        return Err("operation_restricted");
+    }
+    if lmeta.len() > max_bytes {
+        return Err("request_failed");
     }
     let file = match File::open(path) {
         Ok(f) => f,
         Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
             return Ok(None);
         }
-        Err(_) => return Err(NEEDS_HOST),
+        Err(_) => return Err("request_failed"),
     };
-    let fmeta = file.metadata().map_err(|_| NEEDS_HOST)?;
-    if is_symlink_or_reparse(&fmeta) || !fmeta.is_file() || fmeta.len() > max_bytes {
-        return Err(NEEDS_HOST);
+    let fmeta = file.metadata().map_err(|_| "request_failed")?;
+    if is_symlink_or_reparse(&fmeta) || !fmeta.is_file() {
+        return Err("operation_restricted");
+    }
+    if fmeta.len() > max_bytes {
+        return Err("request_failed");
     }
     let mut bytes = Vec::with_capacity((fmeta.len() as usize).min(16 * 1024));
     file.take(max_bytes + 1)
         .read_to_end(&mut bytes)
-        .map_err(|_| NEEDS_HOST)?;
+        .map_err(|_| "request_failed")?;
     if bytes.len() as u64 > max_bytes {
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     }
-    String::from_utf8(bytes).map(Some).map_err(|_| NEEDS_HOST)
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|_| "request_failed")
 }
 
 fn resolve_dir_target(base: &Path, target: &str) -> Result<PathBuf, &'static str> {
     let resolved = base.join(target);
-    let meta = fs::symlink_metadata(&resolved).map_err(|_| NEEDS_HOST)?;
+    let meta = fs::symlink_metadata(&resolved).map_err(|_| "request_failed")?;
     if is_symlink_or_reparse(&meta) || !meta.is_dir() {
-        return Err(NEEDS_HOST);
+        return Err("operation_restricted");
     }
-    fs::canonicalize(&resolved).map_err(|_| NEEDS_HOST)
+    fs::canonicalize(&resolved).map_err(|_| "request_failed")
 }
 
 fn resolve_commondir(git_dir: &Path) -> Result<PathBuf, &'static str> {
@@ -198,7 +223,7 @@ fn resolve_commondir(git_dir: &Path) -> Result<PathBuf, &'static str> {
     };
     let rel = raw.trim();
     if rel.is_empty() || rel.chars().any(char::is_control) {
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     }
     resolve_dir_target(git_dir, rel)
 }
@@ -209,26 +234,26 @@ fn resolve_git_marker(
     meta: &Metadata,
 ) -> Result<(PathBuf, PathBuf), &'static str> {
     if is_symlink_or_reparse(meta) {
-        return Err(NEEDS_HOST);
+        return Err("operation_restricted");
     }
     let git_dir = if meta.is_dir() {
         marker.to_path_buf()
     } else if meta.is_file() {
-        let raw = read_bounded_utf8(marker, MAX_GITDIR_FILE_BYTES)?.ok_or(NEEDS_HOST)?;
+        let raw = read_bounded_utf8(marker, MAX_GITDIR_FILE_BYTES)?.ok_or("request_failed")?;
         let trimmed = raw.trim_end_matches(['\r', '\n']);
         if trimmed.contains(['\0', '\r', '\n']) {
-            return Err(NEEDS_HOST);
+            return Err("request_failed");
         }
         let target = trimmed
             .strip_prefix("gitdir:")
-            .ok_or(NEEDS_HOST)?
+            .ok_or("request_failed")?
             .trim_start_matches([' ', '\t']);
         if target.is_empty() || target.chars().any(char::is_control) {
-            return Err(NEEDS_HOST);
+            return Err("request_failed");
         }
         resolve_dir_target(parent_dir, target)?
     } else {
-        return Err(NEEDS_HOST);
+        return Err("operation_restricted");
     };
     let common_dir = resolve_commondir(&git_dir)?;
     Ok((git_dir, common_dir))
@@ -249,13 +274,12 @@ pub(super) fn resolve_repo_dirs(root: &Path) -> Result<Option<RepoDirs>, &'stati
                 }));
             }
             Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
-            Err(_) => return Err(NEEDS_HOST),
+            Err(_) => return Err("request_failed"),
         }
         current = dir.parent().filter(|p| *p != dir);
     }
     if current.is_some() {
-        // Exceeded ancestor depth bound without reaching filesystem root; fail closed.
-        return Err(NEEDS_HOST);
+        return Err("operation_restricted");
     }
 
     if let (Ok(head), Ok(cfg)) = (
@@ -275,95 +299,225 @@ pub(super) fn resolve_repo_dirs(root: &Path) -> Result<Option<RepoDirs>, &'stati
     Ok(None)
 }
 
-fn config_has_filter_or_include(content: &str) -> bool {
-    let bytes = content.as_bytes();
-    let len = bytes.len();
-    let (mut i, mut in_quotes, mut at_stmt_start) = (0usize, false, true);
-
-    while i < len {
-        let b = bytes[i];
-        if b == b'\n' || b == b'\r' {
-            in_quotes = false;
-            at_stmt_start = true;
-            i += 1;
-        } else if !in_quotes && (b == b'#' || b == b';') {
-            while i < len && bytes[i] != b'\n' {
-                i += 1;
-            }
-        } else if b == b'\\' && i + 1 < len {
-            if bytes[i + 1] == b'\r' && i + 2 < len && bytes[i + 2] == b'\n' {
-                i += 3;
-            } else {
-                i += if bytes[i + 1].is_ascii() { 2 } else { 1 };
-            }
-        } else if b == b'"' {
-            in_quotes = !in_quotes;
-            at_stmt_start = false;
-            i += 1;
-        } else if !in_quotes && at_stmt_start && matches!(b, b' ' | b'\t') {
-            i += 1;
-        } else if !in_quotes && at_stmt_start && b == b'[' {
-            i += 1;
-            while i < len && matches!(bytes[i], b' ' | b'\t') {
-                i += 1;
-            }
-            let start = i;
-            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-') {
-                i += 1;
-            }
-            let sec = &content[start..i];
-            if sec.eq_ignore_ascii_case("filter")
-                || sec.eq_ignore_ascii_case("include")
-                || sec.eq_ignore_ascii_case("includeif")
-            {
-                return true;
-            }
-            let mut sub_quotes = false;
-            while i < len && bytes[i] != b'\n' {
-                if bytes[i] == b'\\' && i + 1 < len && bytes[i + 1] != b'\n' {
-                    i += if bytes[i + 1].is_ascii() { 2 } else { 1 };
-                    continue;
-                }
-                if bytes[i] == b'"' {
-                    sub_quotes = !sub_quotes;
-                } else if !sub_quotes && bytes[i] == b']' {
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            at_stmt_start = true;
-        } else {
-            at_stmt_start = false;
-            i += 1;
-        }
+fn parse_git_config_section_header(line: &str) -> Option<(String, Option<String>)> {
+    let rest = line.strip_prefix('[')?.trim_start_matches([' ', '\t']);
+    let sec_len = rest
+        .bytes()
+        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        .count();
+    if sec_len == 0 {
+        return None;
     }
-    false
+    let sec = rest[..sec_len].to_ascii_lowercase();
+    let after_sec = &rest[sec_len..];
+    if let Some(dot_rest) = after_sec.strip_prefix('.') {
+        let close = dot_rest.find(']')?;
+        let sub = dot_rest[..close].trim().to_ascii_lowercase();
+        return Some((sec, (!sub.is_empty()).then_some(sub)));
+    }
+    let after_ws = after_sec.trim_start_matches([' ', '\t']);
+    if let Some(quoted) = after_ws.strip_prefix('"') {
+        let mut sub = String::new();
+        let mut chars = quoted.chars();
+        let mut closed = false;
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                let escaped = chars.next()?;
+                sub.push(escaped);
+            } else if ch == '"' {
+                closed = true;
+                break;
+            } else {
+                sub.push(ch);
+            }
+        }
+        if !closed
+            || !chars
+                .as_str()
+                .trim_start_matches([' ', '\t'])
+                .starts_with(']')
+        {
+            return None;
+        }
+        return Some((sec, (!sub.is_empty()).then_some(sub)));
+    }
+    after_ws.starts_with(']').then_some((sec, None))
 }
 
-/// Delegates repositories that define repo-local filters, config includes, or
-/// submodules to the normal host service.
-pub(super) fn ensure_safe_repo_config(dirs: &RepoDirs) -> Result<(), &'static str> {
-    for cfg in [
-        dirs.common_dir.join("config"),
-        dirs.git_dir.join("config.worktree"),
-    ] {
-        if let Some(text) = read_bounded_utf8(&cfg, MAX_CONFIG_BYTES)?
-            && config_has_filter_or_include(&text)
-        {
-            return Err(NEEDS_HOST);
+fn unescape_git_config_value(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut in_quotes = false;
+    let mut keep_len = 0usize;
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        if !in_quotes && matches!(ch, '#' | ';') {
+            break;
+        }
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            keep_len = out.len();
+            continue;
+        }
+        let pushed = if ch == '\\' {
+            match chars.next() {
+                Some('n') => '\n',
+                Some('t') => '\t',
+                Some('b') => '\u{0008}',
+                Some(other) => other,
+                None => '\\',
+            }
+        } else {
+            ch
+        };
+        out.push(pushed);
+        if in_quotes || !matches!(pushed, ' ' | '\t') {
+            keep_len = out.len();
         }
     }
-    let check_absent = |path: PathBuf| match fs::symlink_metadata(path) {
-        Ok(_) => Err(NEEDS_HOST),
-        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(()),
-        Err(_) => Err(NEEDS_HOST),
-    };
-    check_absent(dirs.common_dir.join("modules"))?;
-    if let Some(wt) = dirs.work_tree.as_deref() {
-        check_absent(wt.join(".gitmodules"))?;
+    out.truncate(keep_len);
+    out
+}
+
+fn parse_git_config_filters_and_includes(content: &str) -> (Vec<String>, Vec<String>) {
+    let mut filter_names = Vec::new();
+    let mut include_paths = Vec::new();
+    let mut in_include_section = false;
+
+    for raw_line in content.split('\n') {
+        let line = raw_line.trim_end_matches('\r').trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') {
+            in_include_section = false;
+            if let Some((sec, sub)) = parse_git_config_section_header(line) {
+                if sec == "filter"
+                    && let Some(name) = sub
+                    && !name.contains(['\0', '\r', '\n', '='])
+                {
+                    filter_names.push(name);
+                } else if sec == "include" || sec == "includeif" {
+                    in_include_section = true;
+                }
+            }
+            continue;
+        }
+        if in_include_section
+            && let Some((k, v)) = line.split_once('=')
+            && k.trim().eq_ignore_ascii_case("path")
+        {
+            let val = unescape_git_config_value(v.trim_start());
+            if !val.is_empty() && !val.contains('\0') {
+                include_paths.push(val);
+            }
+        }
     }
-    Ok(())
+    (filter_names, include_paths)
+}
+
+fn collect_module_configs(modules_dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth > MAX_MODULE_WALK_DEPTH || out.len() >= MAX_CONFIG_FILES {
+        return;
+    }
+    let Ok(meta) = fs::symlink_metadata(modules_dir) else {
+        return;
+    };
+    if is_symlink_or_reparse(&meta) || !meta.is_dir() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(modules_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if out.len() >= MAX_CONFIG_FILES {
+            break;
+        }
+        let path = entry.path();
+        let Ok(emeta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if is_symlink_or_reparse(&emeta) {
+            continue;
+        }
+        let name = entry.file_name();
+        if emeta.is_file() && (name == "config" || name == "config.worktree") {
+            out.push(path);
+        } else if emeta.is_dir()
+            && !matches!(
+                name.to_str(),
+                Some("objects" | "refs" | "logs" | "hooks" | "info")
+            )
+        {
+            collect_module_configs(&path, depth + 1, out);
+        }
+    }
+}
+
+/// Discovers repo-local, worktree, included, and submodule `[filter "<name>"]` drivers and
+/// returns `-c` overrides that neutralize clean/smudge/process execution for read-only git calls,
+/// mirroring `discoverRepoLocalFilterNames` in `src/agent-host/git/safe-config.ts`.
+pub(super) fn collect_repo_filter_overrides(dirs: &RepoDirs) -> Vec<String> {
+    let mut filter_names: HashSet<String> = HashSet::new();
+    filter_names.insert("lfs".to_owned());
+
+    let mut visited: HashSet<PathBuf> = HashSet::new();
+    let mut queue: VecDeque<(PathBuf, usize)> = VecDeque::new();
+    queue.push_back((dirs.common_dir.join("config"), 0));
+    queue.push_back((dirs.git_dir.join("config.worktree"), 0));
+
+    let mut mod_configs = Vec::new();
+    collect_module_configs(&dirs.common_dir.join("modules"), 0, &mut mod_configs);
+    for cfg in mod_configs {
+        queue.push_back((cfg, 0));
+    }
+
+    let mut files_read = 0usize;
+    while let Some((file, depth)) = queue.pop_front() {
+        if depth > MAX_INCLUDE_DEPTH || files_read >= MAX_CONFIG_FILES {
+            break;
+        }
+        let Ok(canon) = fs::canonicalize(&file) else {
+            continue;
+        };
+        if !visited.insert(canon) {
+            continue;
+        }
+        let Ok(Some(text)) = read_bounded_utf8(&file, MAX_CONFIG_BYTES) else {
+            continue;
+        };
+        files_read += 1;
+        let (names, includes) = parse_git_config_filters_and_includes(&text);
+        for name in names {
+            filter_names.insert(name);
+        }
+        let parent = file.parent().unwrap_or(dirs.common_dir.as_path());
+        for inc in includes {
+            if let Some(rest) = inc.strip_prefix("~/") {
+                if let Some(home) = super::outside::os_home_dir() {
+                    queue.push_back((Path::new(&home).join(rest), depth + 1));
+                }
+            } else {
+                let p = Path::new(&inc);
+                let target = if p.is_absolute() {
+                    p.to_path_buf()
+                } else {
+                    parent.join(p)
+                };
+                queue.push_back((target, depth + 1));
+            }
+        }
+    }
+
+    let mut sorted: Vec<String> = filter_names.into_iter().collect();
+    sorted.sort();
+    let mut overrides = Vec::with_capacity(sorted.len() * 4);
+    for name in sorted {
+        overrides.push(format!("filter.{name}.clean="));
+        overrides.push(format!("filter.{name}.smudge="));
+        overrides.push(format!("filter.{name}.process="));
+        overrides.push(format!("filter.{name}.required=false"));
+    }
+    overrides
 }
 
 // ---------------------------------------------------------------------------
@@ -575,46 +729,44 @@ fn build_read_only_git_command(
     extra_config: &[&str],
     extra_env: &[(&str, &str)],
     has_stdin: bool,
-) -> Result<Command, &'static str> {
-    if BLOCKED_GIT_ENV
-        .iter()
-        .any(|k| std::env::var_os(k).is_some())
-    {
-        return Err(NEEDS_HOST);
-    }
+) -> Result<Command, GitCmdErr> {
     if args.is_empty()
         || args.iter().any(|a| a.contains('\0'))
         || extra_config.iter().any(|c| c.contains('\0'))
     {
-        return Err(NEEDS_HOST);
+        return Err(GitCmdErr::Failed("invalid_request"));
     }
     let is_windows = cfg!(windows);
-    let effective_root = validate_and_normalize_root(root, is_windows)?;
+    let effective_root =
+        validate_and_normalize_root(root, is_windows).map_err(GitCmdErr::Failed)?;
     if !fs::metadata(&effective_root).is_ok_and(|m| m.is_dir()) {
-        return Err(NEEDS_HOST);
+        return Err(GitCmdErr::Failed("project_unavailable"));
     }
 
-    let repo_dirs = resolve_repo_dirs(&effective_root)?;
-    if args.first() != Some(&"check-ignore")
-        && let Some(dirs) = repo_dirs.as_ref()
-    {
-        ensure_safe_repo_config(dirs)?;
-    }
+    let repo_dirs = resolve_repo_dirs(&effective_root).map_err(GitCmdErr::Failed)?;
+    let filter_overrides = if args.first() != Some(&"check-ignore") {
+        repo_dirs
+            .as_ref()
+            .map(collect_repo_filter_overrides)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
 
     let excluded = collect_excluded_keys(&effective_root, repo_dirs.as_ref(), is_windows);
-    let path_env = std::env::var("PATH").map_err(|_| NEEDS_HOST)?;
+    let path_env = std::env::var("PATH").map_err(|_| GitCmdErr::Unavailable)?;
     let pathext_env = match std::env::var("PATHEXT") {
         Ok(val) => Some(val),
         Err(std::env::VarError::NotPresent) => None,
-        Err(std::env::VarError::NotUnicode(_)) => return Err(NEEDS_HOST),
+        Err(std::env::VarError::NotUnicode(_)) => return Err(GitCmdErr::Unavailable),
     };
 
     let git_exe = resolve_git_executable(&path_env, pathext_env.as_deref(), &excluded, is_windows)
-        .ok_or(NEEDS_HOST)?;
+        .ok_or(GitCmdErr::Unavailable)?;
     let safe_cwd = git_exe
         .parent()
         .filter(|dir| fs::metadata(dir).is_ok_and(|m| m.is_dir()))
-        .ok_or(NEEDS_HOST)?;
+        .ok_or(GitCmdErr::Unavailable)?;
     let safe_path = sanitize_path_env(&path_env, &excluded, is_windows);
 
     let mut cmd = Command::new(&git_exe);
@@ -628,6 +780,9 @@ fn build_read_only_git_command(
     for pair in BASE_CONFIG_OVERRIDES.iter().chain(extra_config.iter()) {
         cmd.arg("-c").arg(pair);
     }
+    for pair in &filter_overrides {
+        cmd.arg("-c").arg(pair);
+    }
     cmd.args(args)
         .stdin(if has_stdin {
             Stdio::piped()
@@ -636,7 +791,7 @@ fn build_read_only_git_command(
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    for key in REMOVED_CHILD_ENV {
+    for key in BLOCKED_GIT_ENV.iter().chain(REMOVED_CHILD_ENV.iter()) {
         cmd.env_remove(key);
     }
     for (key, value) in FIXED_CHILD_ENV.iter().chain(extra_env.iter()) {
@@ -698,7 +853,7 @@ struct ChildGuard {
 impl ChildGuard {
     fn spawn(cmd: &mut Command) -> Result<Self, &'static str> {
         #[allow(unused_mut)]
-        let mut child = cmd.spawn().map_err(|_| NEEDS_HOST)?;
+        let mut child = cmd.spawn().map_err(|_| "request_failed")?;
         #[allow(unused_mut)]
         let (mut cached_status, mut reaped) = (None, false);
 
@@ -710,7 +865,7 @@ impl ChildGuard {
                 Err(_) => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err(NEEDS_HOST);
+                    return Err("request_failed");
                 }
             };
             match job.assign_process(child.as_raw_handle()) {
@@ -724,7 +879,7 @@ impl ChildGuard {
                     _ => {
                         let _ = child.kill();
                         let _ = child.wait();
-                        return Err(NEEDS_HOST);
+                        return Err("request_failed");
                     }
                 },
             }
@@ -829,7 +984,7 @@ fn capture_git_bytes(
     keep_partial_on_overflow: bool,
 ) -> Result<GitBytesOutput, &'static str> {
     let mut guard = ChildGuard::spawn(cmd)?;
-    let stdout_pipe = guard.child.stdout.take().ok_or(NEEDS_HOST)?;
+    let stdout_pipe = guard.child.stdout.take().ok_or("request_failed")?;
     let stdin_pipe = guard.child.stdin.take();
 
     let writer = match (stdin_pipe, stdin_bytes) {
@@ -859,7 +1014,7 @@ fn capture_git_bytes(
                 if let Some(w) = writer {
                     let _ = w.join();
                 }
-                return Err(NEEDS_HOST);
+                return Err("request_failed");
             };
             let _ = reader.join();
             if let Some(w) = writer {
@@ -889,7 +1044,7 @@ fn capture_git_bytes(
             if let Some(w) = writer {
                 let _ = w.join();
             }
-            Err(NEEDS_HOST)
+            Err("request_failed")
         }
     }
 }
@@ -903,7 +1058,7 @@ fn capture_git(
     let stdout = if raw.truncated {
         String::from_utf8_lossy(&raw.stdout).into_owned()
     } else {
-        String::from_utf8(raw.stdout).map_err(|_| NEEDS_HOST)?
+        String::from_utf8(raw.stdout).map_err(|_| "request_failed")?
     };
     Ok(GitExecOutput {
         code: raw.code,
@@ -913,12 +1068,31 @@ fn capture_git(
 }
 
 pub(super) fn run_git_ro(root: &Path, args: &[&str]) -> Result<String, &'static str> {
-    let mut cmd = build_read_only_git_command(root, args, &[], &[], false)?;
+    let mut cmd = build_read_only_git_command(root, args, &[], &[], false)
+        .map_err(GitCmdErr::into_safe_code)?;
     let out = capture_git(&mut cmd, None, false)?;
     if out.code == Some(0) && !out.truncated {
         Ok(out.stdout)
     } else {
-        Err(NEEDS_HOST)
+        Err("request_failed")
+    }
+}
+
+/// Runs a read-only git command, returning `Ok(None)` when `git` is unavailable or the
+/// folder is not a valid git repository (exit code != 0), matching `gitOutput` in `files.ts`.
+pub(super) fn try_run_git_ro(root: &Path, args: &[&str]) -> Result<Option<String>, &'static str> {
+    let mut cmd = match build_read_only_git_command(root, args, &[], &[], false) {
+        Ok(cmd) => cmd,
+        Err(GitCmdErr::Unavailable) => return Ok(None),
+        Err(GitCmdErr::Failed(code)) => return Err(code),
+    };
+    let out = capture_git(&mut cmd, None, false)?;
+    if out.code == Some(0) && !out.truncated {
+        Ok(Some(out.stdout))
+    } else if !out.truncated {
+        Ok(None)
+    } else {
+        Err("request_failed")
     }
 }
 
@@ -927,8 +1101,22 @@ pub(super) fn run_git_ro_status(
     args: &[&str],
     keep_partial_on_overflow: bool,
 ) -> Result<GitExecOutput, &'static str> {
-    let mut cmd = build_read_only_git_command(root, args, &[], &[], false)?;
+    let mut cmd = build_read_only_git_command(root, args, &[], &[], false)
+        .map_err(GitCmdErr::into_safe_code)?;
     capture_git(&mut cmd, None, keep_partial_on_overflow)
+}
+
+pub(super) fn try_run_git_ro_status(
+    root: &Path,
+    args: &[&str],
+    keep_partial_on_overflow: bool,
+) -> Result<Option<GitExecOutput>, &'static str> {
+    let mut cmd = match build_read_only_git_command(root, args, &[], &[], false) {
+        Ok(cmd) => cmd,
+        Err(GitCmdErr::Unavailable) => return Ok(None),
+        Err(GitCmdErr::Failed(code)) => return Err(code),
+    };
+    capture_git(&mut cmd, None, keep_partial_on_overflow).map(Some)
 }
 
 pub(super) fn run_git_ro_bytes_bounded(
@@ -939,7 +1127,8 @@ pub(super) fn run_git_ro_bytes_bounded(
     max_bytes: usize,
     keep_partial_on_overflow: bool,
 ) -> Result<GitBytesOutput, &'static str> {
-    let mut cmd = build_read_only_git_command(root, args, extra_config, extra_env, false)?;
+    let mut cmd = build_read_only_git_command(root, args, extra_config, extra_env, false)
+        .map_err(GitCmdErr::into_safe_code)?;
     capture_git_bytes(&mut cmd, None, max_bytes, keep_partial_on_overflow)
 }
 
@@ -954,10 +1143,15 @@ pub(super) fn run_git_check_ignore(
         .iter()
         .any(|p| p.is_empty() || p.starts_with(':') || p.contains('\0'))
     {
-        return Err(NEEDS_HOST);
+        return Err("invalid_path");
     }
     let mut cmd =
-        build_read_only_git_command(root, &["check-ignore", "-z", "--stdin"], &[], &[], true)?;
+        match build_read_only_git_command(root, &["check-ignore", "-z", "--stdin"], &[], &[], true)
+        {
+            Ok(cmd) => cmd,
+            Err(GitCmdErr::Unavailable) => return Ok(None),
+            Err(GitCmdErr::Failed(code)) => return Err(code),
+        };
     let input: Vec<u8> = paths.iter().flat_map(|s| s.bytes().chain([0])).collect();
     let out = capture_git(&mut cmd, Some(input), false)?;
     match out.code {
@@ -1011,27 +1205,11 @@ fn strip_fs_prefix<'a>(path: &'a str, base: &str, ignore_case: bool) -> Option<&
 pub(super) fn resolve_git_toplevel(
     canonical_root: &CanonicalRoot,
 ) -> Result<Option<ResolvedGitRepo>, &'static str> {
-    // A plain directory has no changes to inspect. Configuration injected
-    // by an editor or launcher only matters if we will actually consult Git.
-    // Explicit repository paths can supply a worktree without a .git marker.
-    let Some(dirs) = resolve_repo_dirs(&canonical_root.path)? else {
-        if ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"]
-            .iter()
-            .any(|key| std::env::var_os(key).is_some())
-        {
-            return Err(NEEDS_HOST);
-        }
+    let Some(_dirs) = resolve_repo_dirs(&canonical_root.path)? else {
         return Ok(None);
     };
-    if BLOCKED_GIT_ENV
-        .iter()
-        .any(|k| std::env::var_os(k).is_some())
-    {
-        return Err(NEEDS_HOST);
-    }
-    ensure_safe_repo_config(&dirs)?;
 
-    let rev_out = run_git_ro(
+    let Some(rev_out) = try_run_git_ro(
         &canonical_root.path,
         &[
             "rev-parse",
@@ -1039,7 +1217,10 @@ pub(super) fn resolve_git_toplevel(
             "--absolute-git-dir",
             "--git-common-dir",
         ],
-    )?;
+    )?
+    else {
+        return Ok(None);
+    };
     let trimmed = rev_out.trim_end_matches(['\r', '\n']);
     let mut lines = trimmed
         .split('\n')
@@ -1047,10 +1228,10 @@ pub(super) fn resolve_git_toplevel(
     let (Some(repo_raw), Some(git_raw), Some(common_raw), None) =
         (lines.next(), lines.next(), lines.next(), lines.next())
     else {
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     };
     if repo_raw.is_empty() || git_raw.is_empty() || common_raw.is_empty() {
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     }
     let repo_path = PathBuf::from(repo_raw);
     let git_dir = PathBuf::from(git_raw);
@@ -1064,9 +1245,9 @@ pub(super) fn resolve_git_toplevel(
         || !fs::metadata(&git_dir).is_ok_and(|m| m.is_dir())
         || !fs::metadata(&common_dir).is_ok_and(|m| m.is_dir())
     {
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     }
-    let canon_repo = fs::canonicalize(&repo_path).map_err(|_| NEEDS_HOST)?;
+    let canon_repo = fs::canonicalize(&repo_path).map_err(|_| "request_failed")?;
     let root_display = super::outside::canonical_display(&canonical_root.path);
     let norm_repo = normalize_fs_path(repo_raw);
     let norm_root = normalize_fs_path(&root_display);
@@ -1078,7 +1259,7 @@ pub(super) fn resolve_git_toplevel(
     };
     let workspace_prefix = if same {
         if canonical_root.path != canon_repo {
-            return Err(NEEDS_HOST);
+            return Err("operation_restricted");
         }
         None
     } else {
@@ -1087,12 +1268,12 @@ pub(super) fn resolve_git_toplevel(
         } else {
             format!("{norm_repo}/")
         };
-        let rel = strip_fs_prefix(&norm_root, &base, ignore_case).ok_or(NEEDS_HOST)?;
+        let rel = strip_fs_prefix(&norm_root, &base, ignore_case).ok_or("operation_restricted")?;
         if rel.is_empty()
             || canonical_root.path == canon_repo
             || !canonical_root.path.starts_with(&canon_repo)
         {
-            return Err(NEEDS_HOST);
+            return Err("operation_restricted");
         }
         Some(rel.to_owned())
     };
@@ -1490,4 +1671,26 @@ pub(super) fn handle_launcher(
         "changes": changes,
         "roots": roots,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_git_config_filters_and_includes;
+
+    #[test]
+    fn parses_legacy_quoted_filters_and_windows_escaped_includes() {
+        let cfg = concat!(
+            "[filter \"My.Filter\"] # [comment]\n",
+            "\tclean = echo nope\n",
+            "[filter.LegacyFilter]\n",
+            "\tsmudge = echo nope\n",
+            "[include]\n",
+            "\tpath = \"C:\\\\Users\\\\dev\\\\extra.inc\" # trailing\n",
+            "[includeIf \"gitdir:C:/work/\"]\n",
+            "\tpath = ./more.inc ; comment\n",
+        );
+        let (filters, includes) = parse_git_config_filters_and_includes(cfg);
+        assert_eq!(filters, vec!["My.Filter", "legacyfilter"]);
+        assert_eq!(includes, vec![r"C:\Users\dev\extra.inc", "./more.inc"]);
+    }
 }

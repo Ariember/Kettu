@@ -1,29 +1,33 @@
-//! Read-only, process-free shell launch environment resolver for manual desktop
-//! terminal tabs.
+//! Native shell launch environment resolver for desktop terminal tabs.
 //!
-//! Mirrors the shell detection, executable validation, environment filtering,
-//! and workspace/folder confinement rules of `src/terminal-host/shell.ts`,
+//! Mirrors the shell detection, executable validation, Windows App Execution
+//! Alias probing, batch-script invocation, environment filtering, and
+//! workspace/folder confinement rules of `src/terminal-host/shell.ts`,
 //! `src/terminal-host/projects.ts`, `src/terminal-host/validate.ts`,
 //! `src/shared/windows-shell.ts`, and `native/desktop/preview/live-terminal*.ts`.
-//! Runs synchronously on a dedicated non-UI worker thread without spawning child
-//! processes. Unsupported, ambiguous, or unprobed cases return `Err("needs_host")`
-//! so the caller delegates to the full host service; invalid or escaping folders
-//! return `Err("operation_restricted")`.
+//! Runs synchronously on a dedicated non-UI worker thread.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, Metadata};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-const NEEDS_HOST: &str = "needs_host";
+const INVALID_REQUEST: &str = "invalid_request";
 const OPERATION_RESTRICTED: &str = "operation_restricted";
+const TERMINAL_UNAVAILABLE: &str = "terminal_unavailable";
 
 const MAX_FOLDER_CHARS: usize = 512;
 const MAX_SHELL_PATH_CHARS: usize = 4_096;
 const MAX_WT_SETTINGS_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_GIT_CONFIG_COUNT: u32 = 1_000_000;
+const ALIAS_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+const ALIAS_PROBE_POLL: Duration = Duration::from_millis(15);
+const ALIAS_PROBE_MAX_BYTES: u64 = 4_096;
 
 const APP_VERSION: &str = match option_env!("KETTU_APP_VERSION") {
     Some(version) => version,
@@ -71,20 +75,13 @@ struct ShellSpec {
     default_env: &'static [(&'static str, &'static str)],
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WinExecStatus {
-    Runnable,
-    NotRunnable,
-    NeedsHost,
-}
-
 const GIT_BASH_ENV: &[(&str, &str)] = &[("CHERE_INVOKING", "1"), ("MSYS2_PATH_TYPE", "inherit")];
 
 /// Resolves a validated manual terminal launch specification for `workspace`
 /// (and optional relative `folder`) using projected `settings.get` data.
 ///
-/// Never spawns external processes, never reads untrusted `cwd` during `PATH`
-/// lookup, and never leaks credentials or real filesystem paths in errors.
+/// Never reads untrusted `cwd` during `PATH` lookup and never leaks credentials
+/// or real filesystem paths in errors.
 pub fn resolve(
     workspace: &Path,
     settings: &Value,
@@ -93,15 +90,23 @@ pub fn resolve(
     let raw_env: Vec<(String, String)> = std::env::vars_os()
         .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
         .collect();
-    resolve_for_platform(workspace, settings, folder, Platform::current(), &raw_env)
+    resolve_for_platform_with_probe(
+        workspace,
+        settings,
+        folder,
+        Platform::current(),
+        &raw_env,
+        &probe_windows_app_execution_alias,
+    )
 }
 
-fn resolve_for_platform(
+fn resolve_for_platform_with_probe(
     workspace: &Path,
     settings: &Value,
     folder: Option<&str>,
     platform: Platform,
     raw_env: &[(String, String)],
+    probe_alias: &dyn Fn(&Path, &str) -> bool,
 ) -> Result<Launch, &'static str> {
     let cwd = resolve_workspace_cwd(workspace, folder, platform)?;
     let shell_override = extract_shell_override(settings)?;
@@ -115,13 +120,14 @@ fn resolve_for_platform(
         &filtered_env,
         shell_override,
         current_exe.as_deref(),
+        probe_alias,
     )?;
     if spec.file.is_empty()
         || spec.file.contains('\0')
         || spec.name.is_empty()
         || (platform.is_windows() && (spec.file.contains('"') || spec.file.ends_with('\\')))
     {
-        return Err(NEEDS_HOST);
+        return Err(TERMINAL_UNAVAILABLE);
     }
 
     let env = build_terminal_env(filtered_env, platform, spec.default_env);
@@ -292,17 +298,19 @@ fn is_symlink_or_reparse(meta: &Metadata) -> bool {
 // ---------------------------------------------------------------------------
 
 fn extract_shell_override(settings: &Value) -> Result<Option<&str>, &'static str> {
-    let root = settings.as_object().ok_or(NEEDS_HOST)?;
+    let root = settings.as_object().ok_or(INVALID_REQUEST)?;
     if let Some(dev_val) = root.get("developerPaths")
         && !dev_val.is_null()
     {
-        let dev = dev_val.as_object().ok_or(NEEDS_HOST)?;
+        let dev = dev_val.as_object().ok_or(INVALID_REQUEST)?;
         if let Some(raw_shell) = dev.get("shellPath") {
             return parse_optional_shell_setting(raw_shell);
         }
     }
-    if let Some(term_val) = root.get("terminal") {
-        let term = term_val.as_object().ok_or(NEEDS_HOST)?;
+    if let Some(term_val) = root.get("terminal")
+        && !term_val.is_null()
+    {
+        let term = term_val.as_object().ok_or(INVALID_REQUEST)?;
         if let Some(raw_shell) = term.get("shellPath") {
             return parse_optional_shell_setting(raw_shell);
         }
@@ -323,7 +331,7 @@ fn parse_optional_shell_setting(val: &Value) -> Result<Option<&str>, &'static st
         {
             Ok(Some(s.as_str()))
         }
-        _ => Err(NEEDS_HOST),
+        _ => Err(INVALID_REQUEST),
     }
 }
 
@@ -336,17 +344,19 @@ fn resolve_shell(
     env: &BTreeMap<String, String>,
     override_path: Option<&str>,
     current_exe: Option<&Path>,
+    probe_alias: &dyn Fn(&Path, &str) -> bool,
 ) -> Result<ShellSpec, &'static str> {
     if platform.is_windows() {
-        return resolve_windows_shell(env, override_path, current_exe);
+        return resolve_windows_shell(env, override_path, current_exe, probe_alias);
     }
 
     let file = if let Some(raw) = override_path {
         let cleaned = strip_outer_quotes(raw);
-        if !is_safe_posix_shell_path(cleaned)
-            || !is_runnable_posix_file(Path::new(cleaned), current_exe)
-        {
-            return Err(NEEDS_HOST);
+        if !is_safe_posix_shell_path(cleaned) {
+            return Err(OPERATION_RESTRICTED);
+        }
+        if !is_runnable_posix_file(Path::new(cleaned), current_exe) {
+            return Err(TERMINAL_UNAVAILABLE);
         }
         cleaned
     } else {
@@ -355,15 +365,18 @@ fn resolve_shell(
         } else {
             "/bin/bash"
         };
-        let candidate = read_env(env, "SHELL", platform)
-            .filter(|s| {
-                is_safe_posix_shell_path(s) && is_runnable_posix_file(Path::new(s), current_exe)
-            })
-            .unwrap_or(fallback);
-        if !is_runnable_posix_file(Path::new(candidate), current_exe) {
-            return Err(NEEDS_HOST);
+        let env_shell = read_env(env, "SHELL", platform).filter(|s| {
+            is_safe_posix_shell_path(s) && is_runnable_posix_file(Path::new(s), current_exe)
+        });
+        if let Some(shell) = env_shell {
+            shell
+        } else if is_runnable_posix_file(Path::new(fallback), current_exe) {
+            fallback
+        } else if is_runnable_posix_file(Path::new("/bin/sh"), current_exe) {
+            "/bin/sh"
+        } else {
+            return Err(TERMINAL_UNAVAILABLE);
         }
-        candidate
     };
 
     Ok(ShellSpec {
@@ -378,27 +391,19 @@ fn resolve_windows_shell(
     env: &BTreeMap<String, String>,
     override_path: Option<&str>,
     current_exe: Option<&Path>,
+    probe_alias: &dyn Fn(&Path, &str) -> bool,
 ) -> Result<ShellSpec, &'static str> {
     if let Some(raw) = override_path {
-        return resolve_windows_override(raw, env, current_exe);
+        return resolve_windows_override(raw, env, current_exe, probe_alias);
     }
-    if let Some(git_bash) = resolve_windows_terminal_git_bash(env, current_exe) {
+    if let Some(git_bash) = resolve_windows_terminal_git_bash(env, current_exe, probe_alias) {
         return Ok(git_bash);
     }
-    if let Some(pwsh) = find_windows_pwsh_on_path(env, current_exe)? {
+    if let Some(pwsh) = find_windows_pwsh_on_path(env, current_exe, probe_alias) {
         return Ok(windows_plain_spec(pwsh));
     }
 
-    let system_root = match read_env(env, "SystemRoot", Platform::Windows) {
-        Some(raw) if !raw.trim().is_empty() => {
-            let norm = normalize_windows_shell_path(raw);
-            if !is_safe_windows_abs_path(&norm) {
-                return Err(NEEDS_HOST);
-            }
-            norm
-        }
-        _ => "C:\\Windows".to_owned(),
-    };
+    let system_root = windows_system_root(env);
     let ps51 = windows_join(&[
         &system_root,
         "System32",
@@ -406,16 +411,50 @@ fn resolve_windows_shell(
         "v1.0",
         "powershell.exe",
     ]);
-    match check_windows_executable(&ps51, current_exe) {
-        WinExecStatus::Runnable => Ok(windows_plain_spec(ps51)),
-        WinExecStatus::NotRunnable | WinExecStatus::NeedsHost => Err(NEEDS_HOST),
+    if is_runnable_windows_executable(&ps51, current_exe, probe_alias) {
+        Ok(windows_plain_spec(ps51))
+    } else {
+        Err(TERMINAL_UNAVAILABLE)
     }
+}
+
+fn windows_system_root(env: &BTreeMap<String, String>) -> String {
+    match read_env(env, "SystemRoot", Platform::Windows) {
+        Some(raw) if !raw.trim().is_empty() => {
+            let norm = normalize_windows_shell_path(raw);
+            if is_safe_windows_abs_path(&norm) {
+                norm
+            } else {
+                "C:\\Windows".to_owned()
+            }
+        }
+        _ => "C:\\Windows".to_owned(),
+    }
+}
+
+fn resolve_windows_cmd_exe(
+    env: &BTreeMap<String, String>,
+    current_exe: Option<&Path>,
+    probe_alias: &dyn Fn(&Path, &str) -> bool,
+) -> Option<String> {
+    if let Some(comspec) = read_env(env, "ComSpec", Platform::Windows) {
+        let norm = normalize_windows_shell_path(comspec);
+        if is_safe_windows_abs_path(&norm)
+            && windows_ext_lower(&norm) == ".exe"
+            && is_runnable_windows_executable(&norm, current_exe, probe_alias)
+        {
+            return Some(norm);
+        }
+    }
+    let fallback = windows_join(&[&windows_system_root(env), "System32", "cmd.exe"]);
+    is_runnable_windows_executable(&fallback, current_exe, probe_alias).then_some(fallback)
 }
 
 fn resolve_windows_override(
     raw: &str,
     env: &BTreeMap<String, String>,
     current_exe: Option<&Path>,
+    probe_alias: &dyn Fn(&Path, &str) -> bool,
 ) -> Result<ShellSpec, &'static str> {
     let normalized = normalize_windows_shell_path(raw);
     if normalized.is_empty()
@@ -423,41 +462,86 @@ fn resolve_windows_override(
         || normalized.ends_with('\\')
         || has_parent_segment(&normalized)
     {
-        return Err(NEEDS_HOST);
+        return Err(OPERATION_RESTRICTED);
     }
 
     if is_wsl_bash_path(&normalized) {
-        return match check_windows_executable(&normalized, current_exe) {
-            WinExecStatus::Runnable => Ok(windows_plain_spec(normalized)),
-            WinExecStatus::NotRunnable | WinExecStatus::NeedsHost => Err(NEEDS_HOST),
+        if !is_safe_windows_abs_path(&normalized) {
+            return Err(OPERATION_RESTRICTED);
+        }
+        return if is_runnable_windows_executable(&normalized, current_exe, probe_alias) {
+            Ok(windows_plain_spec(normalized))
+        } else {
+            Err(TERMINAL_UNAVAILABLE)
         };
     }
 
     if is_windows_git_bash_gui_launcher(&normalized) {
         if !is_safe_windows_abs_path(&normalized) {
-            return Err(NEEDS_HOST);
+            return Err(OPERATION_RESTRICTED);
         }
         let candidates = git_bash_candidates_from_path(&normalized, true);
-        let resolved = first_runnable_windows_file(&candidates, current_exe)?.ok_or(NEEDS_HOST)?;
+        let resolved = first_runnable_windows_file(&candidates, current_exe, probe_alias)
+            .ok_or(TERMINAL_UNAVAILABLE)?;
         return Ok(windows_bash_spec(resolved));
     }
 
     if is_windows_bash_path(&normalized) {
         if is_posix_style_shell_path(&normalized) {
             let candidates = windows_git_bash_fallback_candidates(env);
-            let resolved =
-                first_runnable_windows_file(&candidates, current_exe)?.ok_or(NEEDS_HOST)?;
+            let resolved = first_runnable_windows_file(&candidates, current_exe, probe_alias)
+                .ok_or(TERMINAL_UNAVAILABLE)?;
             return Ok(windows_bash_spec(resolved));
         }
-        return match check_windows_executable(&normalized, current_exe) {
-            WinExecStatus::Runnable => Ok(windows_bash_spec(normalized)),
-            WinExecStatus::NotRunnable | WinExecStatus::NeedsHost => Err(NEEDS_HOST),
+        if !is_safe_windows_abs_path(&normalized) {
+            return Err(OPERATION_RESTRICTED);
+        }
+        return if is_runnable_windows_executable(&normalized, current_exe, probe_alias) {
+            Ok(windows_bash_spec(normalized))
+        } else {
+            Err(TERMINAL_UNAVAILABLE)
         };
     }
 
-    match check_windows_executable(&normalized, current_exe) {
-        WinExecStatus::Runnable => Ok(windows_plain_spec(normalized)),
-        WinExecStatus::NotRunnable | WinExecStatus::NeedsHost => Err(NEEDS_HOST),
+    if !is_safe_windows_abs_path(&normalized) {
+        return Err(OPERATION_RESTRICTED);
+    }
+
+    let ext = windows_ext_lower(&normalized);
+    if ext == ".cmd" || ext == ".bat" {
+        if normalized
+            .chars()
+            .any(|c| matches!(c, '&' | '|' | '<' | '>' | '^' | '%' | '!'))
+        {
+            return Err(OPERATION_RESTRICTED);
+        }
+        let path = Path::new(&normalized);
+        let Ok(meta) = fs::metadata(path) else {
+            return Err(TERMINAL_UNAVAILABLE);
+        };
+        if !meta.is_file() {
+            return Err(TERMINAL_UNAVAILABLE);
+        }
+        if let Ok(canon) = fs::canonicalize(path)
+            && is_same_canonical_exe(&canon, current_exe, true)
+        {
+            return Err(OPERATION_RESTRICTED);
+        }
+        let cmd_exe =
+            resolve_windows_cmd_exe(env, current_exe, probe_alias).ok_or(TERMINAL_UNAVAILABLE)?;
+        let name = program_name(&normalized, Platform::Windows);
+        return Ok(ShellSpec {
+            file: cmd_exe,
+            args: vec!["/d".to_owned(), "/c".to_owned(), normalized],
+            name,
+            default_env: &[],
+        });
+    }
+
+    if is_runnable_windows_executable(&normalized, current_exe, probe_alias) {
+        Ok(windows_plain_spec(normalized))
+    } else {
+        Err(TERMINAL_UNAVAILABLE)
     }
 }
 
@@ -484,6 +568,7 @@ fn windows_bash_spec(file: String) -> ShellSpec {
 fn resolve_windows_terminal_git_bash(
     env: &BTreeMap<String, String>,
     current_exe: Option<&Path>,
+    probe_alias: &dyn Fn(&Path, &str) -> bool,
 ) -> Option<ShellSpec> {
     for settings_path in windows_terminal_settings_paths(env) {
         let Some(raw) =
@@ -503,7 +588,7 @@ fn resolve_windows_terminal_git_bash(
         }
         candidates.extend(windows_git_bash_fallback_candidates(env));
         let candidates = dedupe_windows_paths(candidates);
-        if let Ok(Some(resolved)) = first_runnable_windows_file(&candidates, current_exe) {
+        if let Some(resolved) = first_runnable_windows_file(&candidates, current_exe, probe_alias) {
             return Some(windows_bash_spec(resolved));
         }
         return None;
@@ -514,7 +599,8 @@ fn resolve_windows_terminal_git_bash(
 fn find_windows_pwsh_on_path(
     env: &BTreeMap<String, String>,
     current_exe: Option<&Path>,
-) -> Result<Option<String>, &'static str> {
+    probe_alias: &dyn Fn(&Path, &str) -> bool,
+) -> Option<String> {
     let path_val = read_env(env, "PATH", Platform::Windows).unwrap_or("");
     for raw_entry in path_val.split(';') {
         let entry = normalize_windows_shell_path(raw_entry);
@@ -524,96 +610,145 @@ fn find_windows_pwsh_on_path(
             continue;
         }
         let candidate = windows_join(&[&entry, "pwsh.exe"]);
-        match check_windows_executable(&candidate, current_exe) {
-            WinExecStatus::Runnable => return Ok(Some(candidate)),
-            WinExecStatus::NotRunnable => continue,
-            WinExecStatus::NeedsHost => return Err(NEEDS_HOST),
+        if is_runnable_windows_executable(&candidate, current_exe, probe_alias) {
+            return Some(candidate);
         }
     }
-    Ok(None)
+    None
 }
 
-fn check_windows_executable(candidate: &str, current_exe: Option<&Path>) -> WinExecStatus {
+fn is_runnable_windows_executable(
+    candidate: &str,
+    current_exe: Option<&Path>,
+    probe_alias: &dyn Fn(&Path, &str) -> bool,
+) -> bool {
     if !is_safe_windows_abs_path(candidate) {
-        return WinExecStatus::NotRunnable;
+        return false;
     }
     let ext = windows_ext_lower(candidate);
-    // Batch scripts (.cmd/.bat) cannot be started directly via CreateProcessW
-    // without cmd.exe quoting semantics; delegate those to the full host.
-    if ext == ".cmd" || ext == ".bat" {
-        return WinExecStatus::NeedsHost;
-    }
     if ext != ".exe" && ext != ".com" {
-        return WinExecStatus::NotRunnable;
+        return false;
     }
 
     let path = Path::new(candidate);
     match fs::metadata(path) {
         Ok(meta) => {
             if !meta.is_file() {
-                return WinExecStatus::NotRunnable;
+                return false;
             }
             if meta.len() == 0 && is_windows_app_execution_alias_path(candidate) {
-                return classify_windows_alias_without_spawn(path);
+                return probe_alias(path, shell_basename(candidate));
             }
             match fs::canonicalize(path) {
                 Ok(canon) => {
                     if let Some(canon_str) = canon.to_str() {
                         let canon_ext = windows_ext_lower(canon_str);
                         if canon_ext != ".exe" && canon_ext != ".com" {
-                            return WinExecStatus::NotRunnable;
+                            return false;
                         }
                     }
                     if is_same_canonical_exe(&canon, current_exe, true) {
-                        return WinExecStatus::NotRunnable;
+                        return false;
                     }
                 }
                 Err(_) => {
+                    if is_windows_app_execution_alias_path(candidate) {
+                        return probe_alias(path, shell_basename(candidate));
+                    }
                     if fs::symlink_metadata(path).is_ok_and(|lm| is_symlink_or_reparse(&lm)) {
-                        return WinExecStatus::NeedsHost;
+                        return false;
                     }
                 }
             }
-            WinExecStatus::Runnable
+            true
         }
         Err(err) => {
             if is_windows_app_execution_alias_path(candidate) && is_windows_alias_stat_error(&err) {
                 let Ok(lmeta) = fs::symlink_metadata(path) else {
-                    return WinExecStatus::NotRunnable;
+                    return false;
                 };
                 if lmeta.is_dir() || !is_symlink_or_reparse(&lmeta) {
-                    return WinExecStatus::NotRunnable;
+                    return false;
                 }
-                return classify_windows_alias_without_spawn(path);
+                return probe_alias(path, shell_basename(candidate));
             }
-            WinExecStatus::NotRunnable
+            false
         }
     }
 }
 
-fn classify_windows_alias_without_spawn(path: &Path) -> WinExecStatus {
-    // Reject known Microsoft Store install redirector stubs without spawning;
-    // delegate any other App Execution Alias because probing requires spawning.
-    if let Ok(target) = fs::read_link(path)
+/// Verifies a Windows App Execution Alias is runnable without opening a
+/// Microsoft Store install prompt, mirroring `probeWindowsAppExecutionAlias`
+/// in `src/terminal-host/shell.ts`.
+fn probe_windows_app_execution_alias(candidate: &Path, program: &str) -> bool {
+    if let Ok(target) = fs::read_link(candidate)
         && is_windows_store_redirector(&target)
     {
-        return WinExecStatus::NotRunnable;
+        return false;
     }
-    WinExecStatus::NeedsHost
+
+    let mut cmd = Command::new(candidate);
+    cmd.arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let Ok(mut child) = cmd.spawn() else {
+        return false;
+    };
+
+    let deadline = Instant::now() + ALIAS_PROBE_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                thread::sleep(ALIAS_PROBE_POLL);
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    };
+
+    if !status.success() {
+        return false;
+    }
+
+    let prog = program_name(program, Platform::Windows).to_ascii_lowercase();
+    if prog == "pwsh" || prog == "pwsh-preview" {
+        let mut buf = Vec::new();
+        if let Some(stdout) = child.stdout.take() {
+            let _ = stdout.take(ALIAS_PROBE_MAX_BYTES).read_to_end(&mut buf);
+        }
+        let text = String::from_utf8_lossy(&buf);
+        return text.to_ascii_lowercase().contains("powershell");
+    }
+
+    true
 }
 
 fn first_runnable_windows_file(
     candidates: &[String],
     current_exe: Option<&Path>,
-) -> Result<Option<String>, &'static str> {
-    for candidate in candidates {
-        match check_windows_executable(candidate, current_exe) {
-            WinExecStatus::Runnable => return Ok(Some(candidate.clone())),
-            WinExecStatus::NotRunnable => continue,
-            WinExecStatus::NeedsHost => return Err(NEEDS_HOST),
-        }
-    }
-    Ok(None)
+    probe_alias: &dyn Fn(&Path, &str) -> bool,
+) -> Option<String> {
+    candidates
+        .iter()
+        .find(|candidate| is_runnable_windows_executable(candidate, current_exe, probe_alias))
+        .cloned()
 }
 
 fn is_runnable_posix_file(path: &Path, current_exe: Option<&Path>) -> bool {
@@ -1770,6 +1905,18 @@ mod tests {
             .expect("valid settings_defaults.json")
     }
 
+    fn resolve_for_platform(
+        workspace: &Path,
+        settings: &Value,
+        folder: Option<&str>,
+        platform: Platform,
+        raw_env: &[(String, String)],
+    ) -> Result<Launch, &'static str> {
+        resolve_for_platform_with_probe(workspace, settings, folder, platform, raw_env, &|_, _| {
+            false
+        })
+    }
+
     #[test]
     fn filters_private_host_and_secret_environment_variables() {
         let raw = vec![
@@ -2021,7 +2168,7 @@ mod tests {
         );
         assert_eq!(
             resolve_for_platform(&ws, &json!("bad"), None, Platform::current(), &[]),
-            Err(NEEDS_HOST)
+            Err(INVALID_REQUEST)
         );
 
         let resolved_sub = resolve_workspace_cwd(&ws, Some("packages/api"), Platform::current())
@@ -2054,7 +2201,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn windows_detection_honors_override_pwsh_powershell_wt_and_ignores_cwd_path() {
+    fn windows_detection_honors_override_pwsh_powershell_wt_batch_and_alias_probes() {
         let tmp = TempDir::new("win");
         let ws = tmp.mkdir("ws");
         let sub = tmp.mkdir("ws/sub");
@@ -2063,6 +2210,7 @@ mod tests {
         let pwsh_dir = tmp.mkdir("pwsh7");
         let pwsh = tmp.write_exec("pwsh7/pwsh.exe", b"MZ");
         let sysroot = tmp.mkdir("Windows");
+        let cmd_exe = tmp.write_exec("Windows/System32/cmd.exe", b"MZ");
         let ps51 = tmp.write_exec(
             "Windows/System32/WindowsPowerShell/v1.0/powershell.exe",
             b"MZ",
@@ -2208,14 +2356,29 @@ mod tests {
         );
         assert_eq!(wt_launch.args, vec!["--login", "-i"]);
 
-        // 7. Batch script override and 0-byte WindowsApps alias delegate to host.
+        // 7. Batch script override launches cleanly via cmd.exe /d /c.
         let cmd_settings = json!({ "terminal": { "shellPath": custom_cmd.to_string_lossy() } });
+        let batch_launch =
+            resolve_for_platform(&ws, &cmd_settings, None, Platform::Windows, &env_pwsh)
+                .expect("batch script via cmd.exe");
         assert_eq!(
-            resolve_for_platform(&ws, &cmd_settings, None, Platform::Windows, &env_pwsh),
-            Err(NEEDS_HOST)
+            batch_launch.file,
+            normalize_windows_shell_path(&cmd_exe.to_string_lossy())
         );
+        assert_eq!(
+            batch_launch.args,
+            vec![
+                "/d".to_owned(),
+                "/c".to_owned(),
+                normalize_windows_shell_path(&custom_cmd.to_string_lossy())
+            ]
+        );
+        assert_eq!(batch_launch.name, "shell");
+
+        // 8. 0-byte WindowsApps alias skips unusable stub (falling back to PowerShell 5.1)
+        //    and selects the alias when the probe confirms it is runnable.
         let apps_dir = tmp.mkdir("Local/Microsoft/WindowsApps");
-        let _alias = tmp.write_exec("Local/Microsoft/WindowsApps/pwsh.exe", b"");
+        let alias = tmp.write_exec("Local/Microsoft/WindowsApps/pwsh.exe", b"");
         let env_alias = vec![
             ("PATH".to_owned(), apps_dir.to_string_lossy().into_owned()),
             (
@@ -2223,15 +2386,47 @@ mod tests {
                 sysroot.to_string_lossy().into_owned(),
             ),
         ];
+        let skipped_alias = resolve_for_platform_with_probe(
+            &ws,
+            &default_projected_settings(),
+            None,
+            Platform::Windows,
+            &env_alias,
+            &|_, _| false,
+        )
+        .expect("fallback to ps51 when alias fails probe");
         assert_eq!(
-            resolve_for_platform(
-                &ws,
-                &default_projected_settings(),
-                None,
-                Platform::Windows,
-                &env_alias
-            ),
-            Err(NEEDS_HOST)
+            skipped_alias.file,
+            normalize_windows_shell_path(&ps51.to_string_lossy())
+        );
+
+        let accepted_alias = resolve_for_platform_with_probe(
+            &ws,
+            &default_projected_settings(),
+            None,
+            Platform::Windows,
+            &env_alias,
+            &|_, _| true,
+        )
+        .expect("accept verified WindowsApps alias");
+        assert_eq!(
+            accepted_alias.file,
+            normalize_windows_shell_path(&alias.to_string_lossy())
+        );
+        assert_eq!(accepted_alias.name, "pwsh");
+
+        // 9. Missing override returns terminal_unavailable; unsafe override returns operation_restricted.
+        let missing_settings = json!({
+            "terminal": { "shellPath": tmp.path.join("tools/missing.exe").to_string_lossy() }
+        });
+        assert_eq!(
+            resolve_for_platform(&ws, &missing_settings, None, Platform::Windows, &env_pwsh),
+            Err(TERMINAL_UNAVAILABLE)
+        );
+        let unsafe_settings = json!({ "terminal": { "shellPath": r"C:\tools\..\pwsh.exe" } });
+        assert_eq!(
+            resolve_for_platform(&ws, &unsafe_settings, None, Platform::Windows, &env_pwsh),
+            Err(OPERATION_RESTRICTED)
         );
     }
 
@@ -2277,7 +2472,12 @@ mod tests {
         let bad_override = json!({ "terminal": { "shellPath": non_exec.to_string_lossy() } });
         assert_eq!(
             resolve_for_platform(&ws, &bad_override, None, Platform::Linux, &raw_env),
-            Err(NEEDS_HOST)
+            Err(TERMINAL_UNAVAILABLE)
+        );
+        let escape_override = json!({ "terminal": { "shellPath": "/bin/../sh" } });
+        assert_eq!(
+            resolve_for_platform(&ws, &escape_override, None, Platform::Linux, &raw_env),
+            Err(OPERATION_RESTRICTED)
         );
     }
 }

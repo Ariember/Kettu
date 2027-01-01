@@ -113,50 +113,53 @@ fn is_existing_dir(path: &str) -> bool {
 }
 
 /// Checks whether `<profile>/state/<filename>` exists without following symlinks/reparse points.
-/// Returns `Err("needs_host")` if `profile`, `state/`, or the target entry is a symlink/reparse
-/// point or cannot be inspected.
+/// Returns `Err("invalid_request")` on malformed inputs, `Err("operation_restricted")` if
+/// `profile`, `state/`, or the target entry is a symlink/reparse point or wrong type, and
+/// `Err("request_failed")` on I/O inspection failures.
 pub(super) fn state_entry_exists(profile: &Path, filename: &str) -> Result<bool, &'static str> {
     if profile.as_os_str().is_empty()
         || profile.to_str().is_some_and(|s| s.contains('\0'))
+        || filename.is_empty()
         || filename.contains(['/', '\\', '\0'])
     {
-        return Err("needs_host");
+        return Err("invalid_request");
     }
     let profile_meta = match fs::symlink_metadata(profile) {
         Ok(meta) => meta,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
-        Err(_) => return Err("needs_host"),
+        Err(_) => return Err("request_failed"),
     };
     if is_symlink_or_reparse(&profile_meta) || !profile_meta.is_dir() {
-        return Err("needs_host");
+        return Err("operation_restricted");
     }
 
     let state_dir = profile.join("state");
     let state_meta = match fs::symlink_metadata(&state_dir) {
         Ok(meta) => meta,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
-        Err(_) => return Err("needs_host"),
+        Err(_) => return Err("request_failed"),
     };
     if is_symlink_or_reparse(&state_meta) || !state_meta.is_dir() {
-        return Err("needs_host");
+        return Err("operation_restricted");
     }
 
     let file_path = state_dir.join(filename);
     match fs::symlink_metadata(&file_path) {
         Ok(meta) => {
             if is_symlink_or_reparse(&meta) {
-                return Err("needs_host");
+                return Err("operation_restricted");
             }
             Ok(true)
         }
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
-        Err(_) => Err("needs_host"),
+        Err(_) => Err("request_failed"),
     }
 }
 
 /// Reads a profile state JSON file without following symlinks/reparse points on any segment.
-/// Returns `Ok(None)` when the file or `state/` directory does not exist, and `Err("needs_host")`
-/// on symlinks, unreadable/corrupt files, or oversized payloads.
+/// Returns `Ok(None)` when the file or `state/` directory does not exist, `Err("operation_restricted")`
+/// on symlinks/reparse points/wrong entry types/TOCTOU mismatches, and `Err("request_failed")` on
+/// unreadable, corrupt, or oversized payloads.
 pub(super) fn read_safe_state_json_bounded(
     profile: &Path,
     filename: &str,
@@ -164,40 +167,41 @@ pub(super) fn read_safe_state_json_bounded(
 ) -> Result<Option<Value>, &'static str> {
     if profile.as_os_str().is_empty()
         || profile.to_str().is_some_and(|s| s.contains('\0'))
+        || filename.is_empty()
         || filename.contains(['/', '\\', '\0'])
     {
-        return Err("needs_host");
+        return Err("invalid_request");
     }
     let profile_meta = match fs::symlink_metadata(profile) {
         Ok(meta) => meta,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err("needs_host"),
+        Err(_) => return Err("request_failed"),
     };
     if is_symlink_or_reparse(&profile_meta) || !profile_meta.is_dir() {
-        return Err("needs_host");
+        return Err("operation_restricted");
     }
 
     let state_dir = profile.join("state");
     let state_meta = match fs::symlink_metadata(&state_dir) {
         Ok(meta) => meta,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err("needs_host"),
+        Err(_) => return Err("request_failed"),
     };
     if is_symlink_or_reparse(&state_meta) || !state_meta.is_dir() {
-        return Err("needs_host");
+        return Err("operation_restricted");
     }
 
     let file_path = state_dir.join(filename);
     let file_meta = match fs::symlink_metadata(&file_path) {
         Ok(meta) => meta,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err("needs_host"),
+        Err(_) => return Err("request_failed"),
     };
     if is_symlink_or_reparse(&file_meta) || !file_meta.is_file() {
-        return Err("needs_host");
+        return Err("operation_restricted");
     }
     if file_meta.len() > max_bytes as u64 {
-        return Err("needs_host");
+        return Err("request_failed");
     }
 
     let mut opts = OpenOptions::new();
@@ -212,29 +216,29 @@ pub(super) fn read_safe_state_json_bounded(
         use std::os::windows::fs::OpenOptionsExt;
         opts.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
     }
-    let file = opts.open(&file_path).map_err(|_| "needs_host")?;
-    let opened = file.metadata().map_err(|_| "needs_host")?;
+    let file = opts.open(&file_path).map_err(|_| "request_failed")?;
+    let opened = file.metadata().map_err(|_| "request_failed")?;
     if is_symlink_or_reparse(&opened) || !opened.is_file() {
-        return Err("needs_host");
+        return Err("operation_restricted");
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         if opened.dev() != file_meta.dev() || opened.ino() != file_meta.ino() {
-            return Err("needs_host");
+            return Err("operation_restricted");
         }
     }
 
     let mut buf = Vec::with_capacity((opened.len() as usize).min(max_bytes));
     file.take((max_bytes as u64) + 1)
         .read_to_end(&mut buf)
-        .map_err(|_| "needs_host")?;
+        .map_err(|_| "request_failed")?;
     if buf.len() > max_bytes {
-        return Err("needs_host");
+        return Err("request_failed");
     }
     serde_json::from_slice(&buf)
         .map(Some)
-        .map_err(|_| "needs_host")
+        .map_err(|_| "request_failed")
 }
 
 fn read_safe_state_json(profile: &Path, filename: &str) -> Result<Option<Value>, &'static str> {
@@ -250,35 +254,37 @@ fn load_stored_projects(profile: &Path) -> Result<Vec<StoredProject>, &'static s
     let Some(raw) = read_safe_state_json(profile, "projects.json")? else {
         return Ok(Vec::new());
     };
-    let obj = raw.as_object().ok_or("needs_host")?;
-    if obj.get("version").and_then(Value::as_u64) != Some(1) {
-        return Err("needs_host");
+    let obj = raw.as_object().ok_or("request_failed")?;
+    match obj.get("version").and_then(Value::as_u64) {
+        Some(1) => {}
+        Some(v) if v > 1 => return Err("unsupported_version"),
+        _ => return Err("request_failed"),
     }
     let list = obj
         .get("projects")
         .and_then(Value::as_array)
-        .ok_or("needs_host")?;
+        .ok_or("request_failed")?;
     if list.len() > MAX_PROJECTS {
-        return Err("needs_host");
+        return Err("request_failed");
     }
 
     let mut seen_projects = HashSet::with_capacity(list.len());
     let mut out = Vec::with_capacity(list.len());
     for item in list {
-        let rec = item.as_object().ok_or("needs_host")?;
+        let rec = item.as_object().ok_or("request_failed")?;
         let path_str = rec
             .get("path")
             .and_then(Value::as_str)
-            .ok_or("needs_host")?;
+            .ok_or("request_failed")?;
         if path_str.is_empty()
             || path_str.len() > super::MAX_PROJECT_LEN
             || path_str.chars().any(char::is_control)
         {
-            return Err("needs_host");
+            return Err("request_failed");
         }
         let key = path_key_for(path_str, cfg!(windows));
         if !seen_projects.insert(key.clone()) {
-            return Err("needs_host");
+            return Err("request_failed");
         }
 
         let mut seen_folders = HashSet::new();
@@ -424,7 +430,7 @@ pub(super) fn resolve_target_root(
         return Err("invalid_request");
     }
     if root_str.starts_with("kettu-host:") {
-        return Err("needs_host");
+        return Err("operation_restricted");
     }
     if root_str == project_str {
         return Ok(workspace_root.to_path_buf());
@@ -470,7 +476,7 @@ pub(super) fn handle_roots(
 ) -> Result<Value, &'static str> {
     super::check_optional_fields(body, &[], &[])?;
     let Some(profile) = profile else {
-        return Err("needs_host");
+        return Err("operation_restricted");
     };
     let roots = resolve_workspace_roots(profile, base, workspace_root, project_str)?;
     let wire: Vec<Value> = roots.iter().map(WorkspaceRootEntry::to_value).collect();
@@ -493,4 +499,305 @@ pub(super) fn primary_project_path_for(
             .any(|folder| same_workspace_root(folder, target_str))
     });
     Ok(owner.map(|proj| PathBuf::from(&proj.path)))
+}
+
+const BLOCKED_SECRET_SEGMENTS: &[&str] = &[
+    ".ssh",
+    ".gnupg",
+    ".gpg",
+    ".aws",
+    ".kube",
+    ".docker",
+    ".azure",
+    ".gcloud",
+    ".password-store",
+    ".1password",
+    ".op",
+    ".bitwarden",
+    ".pki",
+    ".git",
+];
+
+const BLOCKED_SECRET_CHAINS: &[&[&str]] = &[
+    &["library", "keychains"],
+    &["library", "security"],
+    &["library", "cookies"],
+    &[".config", "gcloud"],
+    &[".config", "gh"],
+    &[".config", "op"],
+    &[".config", "1password"],
+    &[".config", "sops"],
+    &[".config", "aws"],
+    &[".local", "share", "keyrings"],
+    &["appdata", "roaming", "microsoft", "protect"],
+    &["appdata", "roaming", "microsoft", "credentials"],
+    &["appdata", "roaming", "microsoft", "crypto"],
+    &["appdata", "local", "microsoft", "credentials"],
+    &["appdata", "local", "microsoft", "vault"],
+];
+
+const WINDOWS_BLOCKED_SYSTEM_ROOT_SEGMENTS: &[&str] = &[
+    "windows",
+    "system volume information",
+    "$recycle.bin",
+    "recovery",
+    "boot",
+    "efi",
+];
+
+const WINDOWS_BLOCKED_EXACT_ROOT_SEGMENTS: &[&str] = &[
+    "users",
+    "programdata",
+    "program files",
+    "program files (x86)",
+];
+
+const POSIX_BLOCKED_EXACT_ROOTS: &[&str] = &[
+    "/usr",
+    "/var",
+    "/opt",
+    "/home",
+    "/users",
+    "/applications",
+    "/library",
+    "/system",
+    "/private",
+    "/volumes",
+    "/tmp",
+    "/private/tmp",
+];
+
+const POSIX_BLOCKED_SYSTEM_PREFIXES: &[&str] = &[
+    "/etc",
+    "/private/etc",
+    "/bin",
+    "/sbin",
+    "/usr/bin",
+    "/usr/sbin",
+    "/usr/lib",
+    "/usr/libexec",
+    "/lib",
+    "/lib64",
+    "/boot",
+    "/dev",
+    "/proc",
+    "/sys",
+    "/root",
+    "/var/root",
+    "/private/var/root",
+    "/var/db",
+    "/private/var/db",
+    "/system",
+];
+
+fn is_blocked_env_segment(seg: &str) -> bool {
+    let Some(rest) = seg.strip_prefix(".env") else {
+        return false;
+    };
+    rest.is_empty() || rest.eq_ignore_ascii_case("rc") || rest.starts_with(['.', '_', '-'])
+}
+
+fn normalize_extra_segments<'a>(parts: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut stack: Vec<String> = Vec::new();
+    for seg in parts {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            stack.pop();
+        } else {
+            stack.push(seg.to_owned());
+        }
+    }
+    stack
+}
+
+fn path_overlaps_or_contains(a: &str, b: &str, is_windows: bool) -> bool {
+    same_workspace_root(a, b)
+        || super::outside::is_strictly_inside_abs(a, b, is_windows)
+        || super::outside::is_strictly_inside_abs(b, a, is_windows)
+}
+
+/// Validates whether a canonical outside folder is safe to attach to a project,
+/// mirroring `checkBotExtraFolderSafety` in `src/shared/bots.ts`.
+pub(super) fn is_safe_extra_folder(
+    folder_path: &str,
+    profile: Option<&Path>,
+    home_dir: Option<&str>,
+) -> bool {
+    let trimmed = folder_path.trim();
+    if trimmed.is_empty() || trimmed.contains(['\0', '\r', '\n']) {
+        return false;
+    }
+    let is_windows = cfg!(windows);
+    let cleaned = if is_windows {
+        super::strip_windows_prefix(trimmed)
+    } else {
+        trimmed.to_owned()
+    };
+
+    let (is_drive, segments) = if is_windows {
+        let norm_sep = cleaned.replace('/', "\\");
+        if let Some(rest) = norm_sep.strip_prefix(r"\\") {
+            let parts: Vec<&str> = rest.split('\\').filter(|s| !s.is_empty()).collect();
+            if parts.len() < 3 {
+                return false;
+            }
+            let segs = normalize_extra_segments(parts[2..].iter().copied());
+            if segs.is_empty() {
+                return false;
+            }
+            (false, segs)
+        } else if super::outside::has_ascii_drive_prefix(&norm_sep) {
+            let segs = normalize_extra_segments(norm_sep[3..].split('\\'));
+            if segs.is_empty() {
+                return false;
+            }
+            (true, segs)
+        } else {
+            return false;
+        }
+    } else if cleaned.starts_with('/') {
+        let segs = normalize_extra_segments(cleaned[1..].split('/'));
+        if segs.is_empty() {
+            return false;
+        }
+        (false, segs)
+    } else {
+        return false;
+    };
+
+    let lower: Vec<String> = segments
+        .iter()
+        .map(|s| {
+            let s = if is_windows {
+                s.trim_end_matches(['.', ' '])
+            } else {
+                s.as_str()
+            };
+            s.to_ascii_lowercase()
+        })
+        .collect();
+
+    if lower.iter().any(|s| s == ".kettu") {
+        return false;
+    }
+    if let Some(prof) = profile {
+        let prof_display = fs::canonicalize(prof)
+            .map(|p| super::outside::canonical_display(&p))
+            .unwrap_or_else(|_| super::outside::canonical_display(prof));
+        if path_overlaps_or_contains(&cleaned, &prof_display, is_windows) {
+            return false;
+        }
+    }
+    for seg in &lower {
+        if BLOCKED_SECRET_SEGMENTS.contains(&seg.as_str()) || is_blocked_env_segment(seg) {
+            return false;
+        }
+    }
+    for chain in BLOCKED_SECRET_CHAINS {
+        if lower.len() >= chain.len()
+            && lower
+                .windows(chain.len())
+                .any(|w| w.iter().map(String::as_str).eq(chain.iter().copied()))
+        {
+            return false;
+        }
+    }
+
+    if is_windows {
+        if is_drive {
+            let first = lower[0].as_str();
+            if WINDOWS_BLOCKED_SYSTEM_ROOT_SEGMENTS.contains(&first) {
+                return false;
+            }
+            if lower.len() == 1 && WINDOWS_BLOCKED_EXACT_ROOT_SEGMENTS.contains(&first) {
+                return false;
+            }
+            if lower.len() == 2 && first == "users" {
+                return false;
+            }
+        }
+    } else {
+        let lower_posix = format!("/{}", lower.join("/"));
+        if POSIX_BLOCKED_EXACT_ROOTS.contains(&lower_posix.as_str()) {
+            return false;
+        }
+        for prefix in POSIX_BLOCKED_SYSTEM_PREFIXES {
+            if lower_posix == *prefix
+                || lower_posix
+                    .strip_prefix(prefix)
+                    .is_some_and(|rest| rest.starts_with('/'))
+            {
+                return false;
+            }
+        }
+        if lower.len() == 2 && (lower[0] == "users" || lower[0] == "home") {
+            return false;
+        }
+    }
+
+    if let Some(home) = home_dir {
+        let home_display = fs::canonicalize(Path::new(home))
+            .map(|p| super::outside::canonical_display(&p))
+            .unwrap_or_else(|_| {
+                if is_windows {
+                    super::strip_windows_prefix(home)
+                } else {
+                    home.to_owned()
+                }
+            });
+        if same_workspace_root(&cleaned, &home_display) {
+            return false;
+        }
+    }
+
+    true
+}
+
+/// Evaluates whether an outside symlink target folder can be added to the project owning
+/// `target_root`, mirroring `Projects.linkFolderAdd` + `host.ts::linkTarget`.
+pub(super) fn link_folder_add(
+    profile: Option<&Path>,
+    target_root: &Path,
+    canonical_target: &str,
+) -> Result<Value, &'static str> {
+    let Some(profile) = profile else {
+        return Ok(json!({ "state": "no-project" }));
+    };
+    let Some(root_str) = target_root.to_str() else {
+        return Ok(json!({ "state": "no-project" }));
+    };
+    let projects = load_stored_projects(profile)?;
+    let owner = projects.iter().find(|proj| {
+        std::iter::once(proj.path.as_str())
+            .chain(proj.folders.iter().map(String::as_str))
+            .any(|folder| same_workspace_root(folder, root_str))
+    });
+    let Some(owner) = owner else {
+        return Ok(json!({ "state": "no-project" }));
+    };
+    for folder in
+        std::iter::once(owner.path.as_str()).chain(owner.folders.iter().map(String::as_str))
+    {
+        let folder_canon = fs::canonicalize(Path::new(folder))
+            .map(|p| super::outside::canonical_display(&p))
+            .unwrap_or_else(|_| folder.to_owned());
+        if same_workspace_root(canonical_target, folder)
+            || same_workspace_root(canonical_target, &folder_canon)
+            || super::outside::is_strictly_inside_abs(canonical_target, folder, cfg!(windows))
+            || super::outside::is_strictly_inside_abs(
+                canonical_target,
+                &folder_canon,
+                cfg!(windows),
+            )
+        {
+            return Ok(json!({ "state": "added", "within": folder }));
+        }
+    }
+    let home = super::outside::os_home_dir();
+    if !is_safe_extra_folder(canonical_target, Some(profile), home.as_deref()) {
+        return Ok(json!({ "state": "restricted" }));
+    }
+    Ok(json!({ "state": "ok" }))
 }

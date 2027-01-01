@@ -1,7 +1,7 @@
 //! Mutating file creation/write handlers: `write`, `saveCopy`, `create`, and `upload`.
 //!
 //! All validation, scope checks, and encoding-override checks happen before any disk mutation.
-//! Once a write begins, errors always return a terminal `SafeErrorCode` and never `"needs_host"`.
+//! Once a write begins, errors always return a terminal `SafeErrorCode`.
 
 use std::fs::{self, File};
 use std::io::{self, Write};

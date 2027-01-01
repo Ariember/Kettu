@@ -1,13 +1,9 @@
-//! Read-only native desktop implementation of single-repository `workspace` and
-//! `workspaceBranches` Git actions.
+//! Read-only native desktop implementation of `workspace` and `workspaceBranches` Git actions.
 //!
 //! Mirrors `workspaceStatus` and `workspaceBranches` in `native/desktop/preview/live-git.ts`
-//! for a single authorized local project root, running synchronously on a dedicated non-UI
-//! host thread. Multi-root projects, linked worktree branch actions, mutations, unsafe text,
-//! pending profile moves, and ambiguous or failing Git states return `Err("needs_host")` so
-//! the caller delegates to the Node.js host service instead of guessing.
+//! for an authorized local project root, running synchronously on a dedicated non-UI host thread.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, Metadata, OpenOptions};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
@@ -16,7 +12,8 @@ use serde_json::{Map, Value, json};
 
 use crate::git::parse_status_snapshot;
 
-const NEEDS_HOST: &str = "needs_host";
+const OPERATION_RESTRICTED: &str = "operation_restricted";
+const REQUEST_FAILED: &str = "request_failed";
 pub(super) const DEFAULT_BRANCH_TEMPLATE: &str = "kettu/{slug}";
 const FINGERPRINT_FILES: usize = 1_000;
 const LIST_BUDGET: isize = 512 * 1024;
@@ -25,8 +22,10 @@ const HEADS_PREFIX: &str = "refs/heads/";
 const REMOTES_PREFIX: &str = "refs/remotes/";
 
 const PROJECTS_VERSION: u64 = 1;
+const SESSIONS_VERSION: u64 = 1;
 const MAX_PROJECTS: usize = 4_096;
 const MAX_PROJECTS_JSON_BYTES: usize = 8 * 1024 * 1024;
+const MAX_SESSIONS_JSON_BYTES: usize = 16 * 1024 * 1024;
 const MAX_BRANCH_TEMPLATE_U16: usize = 200;
 const MAX_PATH_U16: usize = 32_768;
 const MAX_GIT_ANCESTOR_DEPTH: usize = 64;
@@ -42,7 +41,7 @@ const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 ///
 /// Supports non-Git folders and unborn Git repositories (`{ "kind": "empty" }`), reads
 /// actual per-project worktree preferences from `<profile>/state/projects.json` when present,
-/// redacts display text, and delegates errors, ambiguity, or pending moves via `Err("needs_host")`.
+/// and redacts display text.
 pub fn workspace(root: &Path, profile: &Path) -> Result<Value, &'static str> {
     workspace_with_redactor(
         root,
@@ -56,12 +55,19 @@ pub fn workspace(root: &Path, profile: &Path) -> Result<Value, &'static str> {
 
 /// Returns the wire `DATA` for the `workspaceBranches` action.
 ///
-/// Supports normal, detached-HEAD, and unborn Git repositories. Delegates via
-/// `Err("needs_host")` for non-Git folders, any branch checked out in another linked
-/// worktree (so the host can resolve `worktreeAction` against sessions), or failed checks.
+/// Supports normal, detached-HEAD, unborn, and linked-worktree Git repositories.
+#[allow(dead_code)]
 pub fn branches(root: &Path) -> Result<Value, &'static str> {
+    branches_for_profile(root, None)
+}
+
+pub(super) fn branches_for_profile(
+    root: &Path,
+    profile: Option<&Path>,
+) -> Result<Value, &'static str> {
     branches_with_redactor(
         root,
+        profile,
         HOST_IS_WINDOWS,
         super::run,
         super::safe_text,
@@ -97,6 +103,7 @@ pub(super) struct LocalBranch {
     pub(super) current: bool,
     pub(super) oid: Option<String>,
     pub(super) committed_at: Option<i64>,
+    pub(super) worktree: Option<String>,
 }
 
 pub(super) struct RemoteBranch {
@@ -115,14 +122,196 @@ fn display_text<S: Fn(&str) -> bool>(
             .chars()
             .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
         {
-            return Err(NEEDS_HOST);
+            return Err(REQUEST_FAILED);
         }
         Ok(redact(text))
     } else if safe(text) {
         Ok(text.to_owned())
     } else {
-        Err(NEEDS_HOST)
+        Err(REQUEST_FAILED)
     }
+}
+
+fn same_worktree_folder(a: &str, b: &str) -> bool {
+    let win = a.contains('\\')
+        || b.contains('\\')
+        || (a.len() >= 2 && a.as_bytes()[0].is_ascii_alphabetic() && a.as_bytes()[1] == b':')
+        || (b.len() >= 2 && b.as_bytes()[0].is_ascii_alphabetic() && b.as_bytes()[1] == b':');
+    let norm = |folder: &str| {
+        let s = folder.replace('\\', "/");
+        let trimmed = s.trim_end_matches('/');
+        if win {
+            trimmed.to_lowercase()
+        } else {
+            trimmed.to_owned()
+        }
+    };
+    norm(a) == norm(b)
+}
+
+fn is_usable_session_worktree(wt: &Map<String, Value>) -> bool {
+    let path = wt.get("path").and_then(Value::as_str).unwrap_or("");
+    if path.is_empty() || wt.get("removed").is_some_and(|v| !v.is_null()) {
+        return false;
+    }
+    !matches!(
+        wt.get("state").and_then(Value::as_str),
+        Some("removed" | "gone" | "missing" | "setup-failed")
+    )
+}
+
+fn session_matches_worktree_folder(session: &Map<String, Value>, folder: &str) -> bool {
+    if let Some(wt) = session.get("worktree").and_then(Value::as_object) {
+        let primary = wt
+            .get("cwd")
+            .and_then(Value::as_str)
+            .or_else(|| wt.get("path").and_then(Value::as_str))
+            .unwrap_or("");
+        if !primary.is_empty() && same_worktree_folder(primary, folder) {
+            return true;
+        }
+        if let Some(wt_path) = wt.get("path").and_then(Value::as_str)
+            && !wt_path.is_empty()
+            && same_worktree_folder(wt_path, folder)
+        {
+            return true;
+        }
+        if let Some(repos) = wt.get("repositories").and_then(Value::as_array)
+            && repos.iter().any(|repo| {
+                repo.get("path")
+                    .and_then(Value::as_str)
+                    .is_some_and(|p| !p.is_empty() && same_worktree_folder(p, folder))
+            })
+        {
+            return true;
+        }
+        return false;
+    }
+    session
+        .get("projectPath")
+        .and_then(Value::as_str)
+        .is_some_and(|p| !p.is_empty() && same_worktree_folder(p, folder))
+}
+
+/// Resolves `worktreeAction` descriptors for branches checked out in linked worktrees
+/// against `<profile>/state/sessions.json`, matching `resolveWorktreeBranchActions`.
+pub(super) fn resolve_branch_worktree_actions(
+    profile: Option<&Path>,
+    branches: &[LocalBranch],
+    redact: &dyn Fn(&str) -> String,
+) -> HashMap<String, Value> {
+    let mut out = HashMap::new();
+    let Some(profile) = profile else {
+        return out;
+    };
+    if !branches.iter().any(|b| b.worktree.is_some()) {
+        return out;
+    }
+    let state_dir = profile.join("state");
+    let Ok(Some(raw)) = read_safe_json(&state_dir.join("sessions.json"), MAX_SESSIONS_JSON_BYTES)
+    else {
+        return out;
+    };
+    if raw.get("version").and_then(Value::as_u64) != Some(SESSIONS_VERSION) {
+        return out;
+    }
+    let Some(sessions) = raw.get("sessions").and_then(Value::as_array) else {
+        return out;
+    };
+
+    for branch in branches {
+        let Some(wt_folder) = branch.worktree.as_deref() else {
+            continue;
+        };
+        let mut matching: Vec<&Map<String, Value>> = sessions
+            .iter()
+            .filter_map(Value::as_object)
+            .filter(|s| {
+                s.get("origin").and_then(Value::as_str) != Some("subagent")
+                    && s.get("prepared").and_then(Value::as_bool) != Some(true)
+                    && session_matches_worktree_folder(s, wt_folder)
+            })
+            .collect();
+        matching.sort_by(|a, b| {
+            let ua = a.get("updatedAt").and_then(Value::as_f64).unwrap_or(0.0);
+            let ub = b.get("updatedAt").and_then(Value::as_f64).unwrap_or(0.0);
+            ub.total_cmp(&ua)
+        });
+
+        let open_session = matching
+            .iter()
+            .copied()
+            .find(|s| s.get("archivedAt").is_none_or(Value::is_null));
+        let open_session_id = open_session
+            .and_then(|s| s.get("id"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let open_session_title = open_session
+            .and_then(|s| s.get("title"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(redact);
+
+        let usable_owners: Vec<&Map<String, Value>> = matching
+            .iter()
+            .copied()
+            .filter(|s| {
+                s.get("scratch").and_then(Value::as_bool) != Some(true)
+                    && s.get("worktree")
+                        .and_then(Value::as_object)
+                        .is_some_and(is_usable_session_worktree)
+            })
+            .collect();
+        let owner = usable_owners
+            .iter()
+            .copied()
+            .find(|s| {
+                s.get("archivedAt").is_none_or(Value::is_null)
+                    && s.get("parentId").is_none_or(Value::is_null)
+            })
+            .or_else(|| {
+                usable_owners
+                    .iter()
+                    .copied()
+                    .find(|s| s.get("archivedAt").is_none_or(Value::is_null))
+            })
+            .or_else(|| usable_owners.first().copied());
+
+        if let Some(owner) = owner
+            && let Some(wt) = owner.get("worktree").and_then(Value::as_object)
+            && let Some(wt_path) = wt.get("path").and_then(Value::as_str)
+            && let Some(project_path) = owner.get("projectPath").and_then(Value::as_str)
+        {
+            let target_branch = if branch.name.is_empty() {
+                wt.get("branch").and_then(Value::as_str).unwrap_or("")
+            } else {
+                branch.name.as_str()
+            };
+            out.insert(
+                branch.name.clone(),
+                json!({
+                    "mode": "actions",
+                    "openSessionId": open_session_id,
+                    "openSessionTitle": open_session_title,
+                    "projectPath": project_path,
+                    "worktreePath": wt_path,
+                    "branch": redact(target_branch),
+                }),
+            );
+        } else if open_session_id.is_some() {
+            out.insert(
+                branch.name.clone(),
+                json!({
+                    "mode": "jump",
+                    "openSessionId": open_session_id,
+                    "openSessionTitle": open_session_title,
+                }),
+            );
+        }
+    }
+    out
 }
 
 fn probe_root_repo_info<R, S>(
@@ -150,7 +339,7 @@ where
         ],
     )?;
     if !has_required_status_headers(&status_out) {
-        return Err(NEEDS_HOST);
+        return Err(REQUEST_FAILED);
     }
 
     let snapshot = parse_status_snapshot(&status_out, Some(FINGERPRINT_FILES));
@@ -159,7 +348,7 @@ where
         return Ok(None);
     };
     if !is_valid_oid(oid) {
-        return Err(NEEDS_HOST);
+        return Err(REQUEST_FAILED);
     }
     let shown_branch = parsed
         .branch
@@ -191,7 +380,7 @@ where
     let config_out = run(root, &["config", "-z", "--list"])?;
     let remote = pick_remote(&config_out, parsed.branch.as_deref());
     if remote.as_deref().is_some_and(|r| !is_safe_remote_name(r)) {
-        return Err(NEEDS_HOST);
+        return Err(REQUEST_FAILED);
     }
 
     let base_ref = resolve_base_ref(root, remote.as_deref(), run)?;
@@ -422,6 +611,7 @@ where
                 current: true,
                 oid: None,
                 committed_at: None,
+                worktree: None,
             },
         );
     }
@@ -450,11 +640,12 @@ where
     R: Fn(&Path, &[&str]) -> Result<String, &'static str>,
     S: Fn(&str) -> bool,
 {
-    branches_with_redactor(root, is_windows, run, safe, None)
+    branches_with_redactor(root, None, is_windows, run, safe, None)
 }
 
 fn branches_with_redactor<R, S>(
     root: &Path,
+    profile: Option<&Path>,
     is_windows: bool,
     run: R,
     safe: S,
@@ -465,6 +656,11 @@ where
     S: Fn(&str) -> bool,
 {
     let (local, remote) = read_raw_branches_with(root, is_windows, &run)?;
+    let action_redactor = |text: &str| match redact {
+        Some(f) => f(text),
+        None => super::redact(text),
+    };
+    let worktree_actions = resolve_branch_worktree_actions(profile, &local, &action_redactor);
 
     let mut budget = LIST_BUDGET;
     let mut out_branches = Vec::new();
@@ -474,13 +670,17 @@ where
             break;
         }
         let name = display_text(&b.name, &safe, redact)?;
-        out_branches.push(json!({
+        let mut entry = json!({
             "name": name,
             "current": b.current,
             "oid": b.oid,
             "committedAt": b.committed_at,
-            "inWorktree": false,
-        }));
+            "inWorktree": b.worktree.is_some(),
+        });
+        if let Some(action) = worktree_actions.get(&b.name) {
+            entry["worktreeAction"] = action.clone();
+        }
+        out_branches.push(entry);
     }
 
     let mut out_remote = Vec::new();
@@ -523,7 +723,7 @@ where
     )?;
     let lines: Vec<&str> = out.lines().collect();
     if lines.len() != 3 || lines.iter().any(|l| l.is_empty()) {
-        return Err(NEEDS_HOST);
+        return Err(REQUEST_FAILED);
     }
     Ok(lines[0].to_owned())
 }
@@ -544,7 +744,7 @@ where
     if is_confirmed_non_git_dir(root) {
         return Ok(None);
     }
-    Err(NEEDS_HOST)
+    Err(REQUEST_FAILED)
 }
 
 fn is_confirmed_non_git_dir(root: &Path) -> bool {
@@ -613,13 +813,13 @@ where
     // `symbolic-ref --quiet HEAD` exits 1 when HEAD is detached; confirm explicitly.
     let verified = run(root, &["rev-parse", "--verify", "--quiet", "HEAD"])?;
     if !is_valid_oid(verified.trim()) {
-        return Err(NEEDS_HOST);
+        return Err(REQUEST_FAILED);
     }
     let abbrev = run(root, &["rev-parse", "--abbrev-ref", "HEAD"])?;
     if abbrev.trim() == "HEAD" {
         Ok(None)
     } else {
-        Err(NEEDS_HOST)
+        Err(REQUEST_FAILED)
     }
 }
 
@@ -635,40 +835,46 @@ fn parse_local_branches(
         let refname = raw_ref.trim_start_matches(['\r', '\n']);
         if refname.is_empty() {
             return if parts.next().is_some() {
-                Err(NEEDS_HOST)
+                Err(REQUEST_FAILED)
             } else {
                 Ok(out)
             };
         }
-        let oid_raw = parts.next().ok_or(NEEDS_HOST)?;
-        let time_raw = parts.next().ok_or(NEEDS_HOST)?;
-        let worktree_raw = parts.next().ok_or(NEEDS_HOST)?;
+        let oid_raw = parts.next().ok_or(REQUEST_FAILED)?;
+        let time_raw = parts.next().ok_or(REQUEST_FAILED)?;
+        let worktree_raw = parts.next().ok_or(REQUEST_FAILED)?;
 
         let name = refname
             .strip_prefix(HEADS_PREFIX)
             .filter(|n| !n.is_empty())
-            .ok_or(NEEDS_HOST)?;
+            .ok_or(REQUEST_FAILED)?;
         let oid = if oid_raw.is_empty() {
             None
         } else if is_valid_oid(oid_raw) {
             Some(oid_raw.to_owned())
         } else {
-            return Err(NEEDS_HOST);
+            return Err(REQUEST_FAILED);
         };
 
-        if !worktree_raw.is_empty()
-            && (!is_absolute_path(worktree_raw, is_windows)
-                || canonical_key(Path::new(worktree_raw), is_windows)? != here_key)
-        {
-            // Delegate linked worktrees so the host can resolve session `worktreeAction`.
-            return Err(NEEDS_HOST);
-        }
+        let worktree = if !worktree_raw.is_empty() {
+            if !is_absolute_path(worktree_raw, is_windows) {
+                return Err(REQUEST_FAILED);
+            }
+            if canonical_key(Path::new(worktree_raw), is_windows)? != here_key {
+                Some(worktree_raw.to_owned())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         out.push(LocalBranch {
             name: name.to_owned(),
             current: current == Some(name),
             oid,
             committed_at: parse_unix_ms(time_raw),
+            worktree,
         });
     }
     Ok(out)
@@ -682,19 +888,19 @@ fn parse_remote_branches(output: &str) -> Result<Vec<RemoteBranch>, &'static str
             continue;
         }
         let mut parts = line.split('\0');
-        let refname = parts.next().ok_or(NEEDS_HOST)?;
-        let oid = parts.next().ok_or(NEEDS_HOST)?;
-        let time = parts.next().ok_or(NEEDS_HOST)?;
-        let symref = parts.next().ok_or(NEEDS_HOST)?;
+        let refname = parts.next().ok_or(REQUEST_FAILED)?;
+        let oid = parts.next().ok_or(REQUEST_FAILED)?;
+        let time = parts.next().ok_or(REQUEST_FAILED)?;
+        let symref = parts.next().ok_or(REQUEST_FAILED)?;
         if parts.next().is_some() {
-            return Err(NEEDS_HOST);
+            return Err(REQUEST_FAILED);
         }
         if !refname.starts_with(REMOTES_PREFIX) || !symref.is_empty() {
             continue;
         }
         let name = &refname[REMOTES_PREFIX.len()..];
         if name.is_empty() || !is_valid_oid(oid) {
-            return Err(NEEDS_HOST);
+            return Err(REQUEST_FAILED);
         }
         out.push(RemoteBranch {
             name: name.to_owned(),
@@ -797,7 +1003,7 @@ where
             return Ok(Some(strip_prefix(target)));
         }
         if !is_safe_ref_pattern(target) {
-            return Err(NEEDS_HOST);
+            return Err(REQUEST_FAILED);
         }
         let probe = run(root, &["for-each-ref", "--format=%(refname)", target])?;
         if probe
@@ -839,9 +1045,9 @@ fn load_worktree_prefs(
     profile: &Path,
     is_windows: bool,
 ) -> Result<WorktreePrefs, &'static str> {
-    let raw_root = root.to_str().ok_or(NEEDS_HOST)?;
+    let raw_root = root.to_str().ok_or(OPERATION_RESTRICTED)?;
     if raw_root.is_empty() || raw_root.chars().any(char::is_control) {
-        return Err(NEEDS_HOST);
+        return Err(OPERATION_RESTRICTED);
     }
     let not_found = || WorktreePrefs {
         branch_template: DEFAULT_BRANCH_TEMPLATE.to_owned(),
@@ -854,19 +1060,19 @@ fn load_worktree_prefs(
         return Ok(not_found());
     };
     if !profile_meta.is_dir() {
-        return Err(NEEDS_HOST);
+        return Err(OPERATION_RESTRICTED);
     }
     let state_dir = profile.join("state");
     let Some(state_meta) = safe_symlink_meta(&state_dir)? else {
         return Ok(not_found());
     };
     if !state_meta.is_dir() {
-        return Err(NEEDS_HOST);
+        return Err(OPERATION_RESTRICTED);
     }
     if safe_symlink_meta(&state_dir.join("project-move"))?.is_some()
         || safe_symlink_meta(&state_dir.join("project-move-request.json"))?.is_some()
     {
-        return Err(NEEDS_HOST);
+        return Err(OPERATION_RESTRICTED);
     }
 
     let Some(raw_json) = read_safe_json(&state_dir.join("projects.json"), MAX_PROJECTS_JSON_BYTES)?
@@ -891,16 +1097,16 @@ fn parse_projects_for_prefs(
     root_keys: &[String],
     is_windows: bool,
 ) -> Result<WorktreePrefs, &'static str> {
-    let obj = raw.as_object().ok_or(NEEDS_HOST)?;
+    let obj = raw.as_object().ok_or(REQUEST_FAILED)?;
     if obj.get("version").and_then(Value::as_u64) != Some(PROJECTS_VERSION) {
-        return Err(NEEDS_HOST);
+        return Err(REQUEST_FAILED);
     }
     let list = obj
         .get("projects")
         .and_then(Value::as_array)
-        .ok_or(NEEDS_HOST)?;
+        .ok_or(REQUEST_FAILED)?;
     if list.len() > MAX_PROJECTS {
-        return Err(NEEDS_HOST);
+        return Err(REQUEST_FAILED);
     }
 
     let valid_time = |v: Option<&Value>| {
@@ -915,9 +1121,14 @@ fn parse_projects_for_prefs(
     ) = (None, None, None);
 
     for item in list {
-        let rec = item.as_object().ok_or(NEEDS_HOST)?;
-        let path_str = rec.get("path").and_then(Value::as_str).ok_or(NEEDS_HOST)?;
-        rec.get("name").and_then(Value::as_str).ok_or(NEEDS_HOST)?;
+        let rec = item.as_object().ok_or(REQUEST_FAILED)?;
+        let path_str = rec
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or(REQUEST_FAILED)?;
+        rec.get("name")
+            .and_then(Value::as_str)
+            .ok_or(REQUEST_FAILED)?;
         if !valid_time(rec.get("addedAt"))
             || !valid_time(rec.get("lastOpenedAt"))
             || path_str.is_empty()
@@ -925,12 +1136,12 @@ fn parse_projects_for_prefs(
             || path_str.chars().any(char::is_control)
             || !is_absolute_path(path_str, is_windows)
         {
-            return Err(NEEDS_HOST);
+            return Err(REQUEST_FAILED);
         }
 
         let key = path_key(path_str, is_windows);
         if !seen_keys.insert(key.clone()) {
-            return Err(NEEDS_HOST);
+            return Err(REQUEST_FAILED);
         }
 
         if primary_match.is_none() && root_keys.iter().any(|c| c == &key) {
@@ -1007,10 +1218,10 @@ fn parse_projects_for_prefs(
 
 pub(super) fn safe_symlink_meta(path: &Path) -> Result<Option<Metadata>, &'static str> {
     match fs::symlink_metadata(path) {
-        Ok(meta) if is_symlink_or_reparse(&meta) => Err(NEEDS_HOST),
+        Ok(meta) if is_symlink_or_reparse(&meta) => Err(OPERATION_RESTRICTED),
         Ok(meta) => Ok(Some(meta)),
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
-        Err(_) => Err(NEEDS_HOST),
+        Err(_) => Err(REQUEST_FAILED),
     }
 }
 
@@ -1019,7 +1230,7 @@ pub(super) fn read_safe_json(path: &Path, max_bytes: usize) -> Result<Option<Val
         return Ok(None);
     };
     if !meta.is_file() || meta.len() > max_bytes as u64 {
-        return Err(NEEDS_HOST);
+        return Err(OPERATION_RESTRICTED);
     }
     let mut opts = OpenOptions::new();
     opts.read(true);
@@ -1028,28 +1239,28 @@ pub(super) fn read_safe_json(path: &Path, max_bytes: usize) -> Result<Option<Val
         use std::os::windows::fs::OpenOptionsExt;
         opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
-    let file = opts.open(path).map_err(|_| NEEDS_HOST)?;
-    let opened = file.metadata().map_err(|_| NEEDS_HOST)?;
+    let file = opts.open(path).map_err(|_| REQUEST_FAILED)?;
+    let opened = file.metadata().map_err(|_| REQUEST_FAILED)?;
     if is_symlink_or_reparse(&opened) || !opened.is_file() {
-        return Err(NEEDS_HOST);
+        return Err(OPERATION_RESTRICTED);
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         if opened.dev() != meta.dev() || opened.ino() != meta.ino() {
-            return Err(NEEDS_HOST);
+            return Err(OPERATION_RESTRICTED);
         }
     }
     let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes));
     file.take(max_bytes as u64 + 1)
         .read_to_end(&mut buf)
-        .map_err(|_| NEEDS_HOST)?;
+        .map_err(|_| REQUEST_FAILED)?;
     if buf.len() > max_bytes {
-        return Err(NEEDS_HOST);
+        return Err(OPERATION_RESTRICTED);
     }
     serde_json::from_slice(&buf)
         .map(Some)
-        .map_err(|_| NEEDS_HOST)
+        .map_err(|_| REQUEST_FAILED)
 }
 
 fn is_symlink_or_reparse(meta: &Metadata) -> bool {
@@ -1093,12 +1304,15 @@ fn is_safe_ref_pattern(refname: &str) -> bool {
 }
 
 fn canonical_key(path: &Path, is_windows: bool) -> Result<String, &'static str> {
-    let raw = path.to_str().ok_or(NEEDS_HOST)?;
+    let raw = path.to_str().ok_or(OPERATION_RESTRICTED)?;
     if raw.is_empty() || raw.chars().any(char::is_control) {
-        return Err(NEEDS_HOST);
+        return Err(OPERATION_RESTRICTED);
     }
     match fs::canonicalize(path) {
-        Ok(canon) => Ok(path_key(canon.to_str().ok_or(NEEDS_HOST)?, is_windows)),
+        Ok(canon) => Ok(path_key(
+            canon.to_str().ok_or(OPERATION_RESTRICTED)?,
+            is_windows,
+        )),
         Err(_) => Ok(path_key(raw, is_windows)),
     }
 }
@@ -1289,7 +1503,7 @@ mod tests {
                     "--format=%(refname)",
                     "refs/remotes/origin/develop",
                 ] => Ok("refs/remotes/origin/develop\n".into()),
-                _ => Err(NEEDS_HOST),
+                _ => Err(REQUEST_FAILED),
             },
             always_safe,
         )
@@ -1325,7 +1539,7 @@ mod tests {
                 ["status", "--porcelain=v2", ..] => {
                     Ok("# branch.oid (initial)\0# branch.head main\0".into())
                 }
-                _ => Err(NEEDS_HOST),
+                _ => Err(REQUEST_FAILED),
             },
             always_safe,
         )
@@ -1337,7 +1551,7 @@ mod tests {
             plain.path(),
             profile.path(),
             HOST_IS_WINDOWS,
-            |_, _| Err(NEEDS_HOST),
+            |_, _| Err(REQUEST_FAILED),
             always_safe,
         )
         .expect("non-git dir returns empty");
@@ -1351,7 +1565,7 @@ mod tests {
             HOST_IS_WINDOWS,
             |_, args| match args {
                 ["rev-parse", "--is-inside-work-tree"] => Ok("false\n".into()),
-                _ => Err(NEEDS_HOST),
+                _ => Err(REQUEST_FAILED),
             },
             always_safe,
         )
@@ -1365,10 +1579,10 @@ mod tests {
                 broken.path(),
                 profile.path(),
                 HOST_IS_WINDOWS,
-                |_, _| Err(NEEDS_HOST),
+                |_, _| Err(REQUEST_FAILED),
                 always_safe
             ),
-            Err(NEEDS_HOST)
+            Err(REQUEST_FAILED)
         );
     }
 
@@ -1390,7 +1604,7 @@ mod tests {
                 ["for-each-ref", "--format=%(refname)%00%(symref)", ..] => {
                     Ok("refs/heads/master\0\n".into())
                 }
-                _ => Err(NEEDS_HOST),
+                _ => Err(REQUEST_FAILED),
             },
             always_safe,
         )
@@ -1425,11 +1639,11 @@ mod tests {
                     ["status", "--porcelain=v2", ..] => Ok(detached_status.clone()),
                     ["config", "-z", "--list"] => Ok(String::new()),
                     ["for-each-ref", "--format=%(refname)%00%(symref)", ..] => Ok(String::new()),
-                    _ => Err(NEEDS_HOST),
+                    _ => Err(REQUEST_FAILED),
                 },
                 always_safe,
             ),
-            Err(NEEDS_HOST)
+            Err(REQUEST_FAILED)
         );
 
         let move_profile = TestDir::new("ws-move-profile");
@@ -1444,11 +1658,11 @@ mod tests {
                     ["status", "--porcelain=v2", ..] => Ok(detached_status.clone()),
                     ["config", "-z", "--list"] => Ok(String::new()),
                     ["for-each-ref", "--format=%(refname)%00%(symref)", ..] => Ok(String::new()),
-                    _ => Err(NEEDS_HOST),
+                    _ => Err(REQUEST_FAILED),
                 },
                 always_safe,
             ),
-            Err(NEEDS_HOST)
+            Err(OPERATION_RESTRICTED)
         );
 
         let status_main = format!("# branch.oid {H1}\0# branch.head main\0");
@@ -1460,11 +1674,11 @@ mod tests {
                 |_, args| match args {
                     ["rev-parse", "--show-toplevel", ..] => Ok(rev.clone()),
                     ["status", "--porcelain=v2", ..] => Ok(status_main.clone()),
-                    _ => Err(NEEDS_HOST),
+                    _ => Err(REQUEST_FAILED),
                 },
                 |text| text != "main",
             ),
-            Err(NEEDS_HOST)
+            Err(REQUEST_FAILED)
         );
     }
 
@@ -1505,7 +1719,7 @@ mod tests {
                     "--format=%(refname)",
                     "refs/remotes/upstream/missing",
                 ] => Ok(String::new()),
-                _ => Err(NEEDS_HOST),
+                _ => Err(REQUEST_FAILED),
             },
             always_safe,
         )
@@ -1542,7 +1756,7 @@ mod tests {
                 ["for-each-ref", "--sort=-committerdate", _, "refs/remotes/"] => {
                     Ok(remote_refs.clone())
                 }
-                _ => Err(NEEDS_HOST),
+                _ => Err(REQUEST_FAILED),
             },
             always_safe,
         )
@@ -1571,7 +1785,7 @@ mod tests {
                 ["symbolic-ref", "--quiet", "HEAD"] => Ok("refs/heads/main\n".into()),
                 ["for-each-ref", "--sort=-committerdate", _, "refs/heads/"] => Ok(String::new()),
                 ["for-each-ref", "--sort=-committerdate", _, "refs/remotes/"] => Ok(String::new()),
-                _ => Err(NEEDS_HOST),
+                _ => Err(REQUEST_FAILED),
             },
             always_safe,
         )
@@ -1590,14 +1804,14 @@ mod tests {
             HOST_IS_WINDOWS,
             |_, args| match args {
                 ["rev-parse", "--show-toplevel", ..] => Ok(rev.clone()),
-                ["symbolic-ref", "--quiet", "HEAD"] => Err(NEEDS_HOST),
+                ["symbolic-ref", "--quiet", "HEAD"] => Err(REQUEST_FAILED),
                 ["rev-parse", "--verify", "--quiet", "HEAD"] => Ok(format!("{H1}\n")),
                 ["rev-parse", "--abbrev-ref", "HEAD"] => Ok("HEAD\n".into()),
                 ["for-each-ref", "--sort=-committerdate", _, "refs/heads/"] => {
                     Ok(local_refs.clone())
                 }
                 ["for-each-ref", "--sort=-committerdate", _, "refs/remotes/"] => Ok(String::new()),
-                _ => Err(NEEDS_HOST),
+                _ => Err(REQUEST_FAILED),
             },
             always_safe,
         )
@@ -1607,38 +1821,78 @@ mod tests {
     }
 
     #[test]
-    fn branches_delegates_linked_worktrees_non_repos_and_enforces_list_budget() {
+    fn branches_resolves_linked_worktree_actions_and_enforces_list_budget() {
         let repo = TestDir::new("br-wt");
         let other_wt = TestDir::new("br-other-wt");
+        let profile = TestDir::new("br-wt-profile");
+        profile.write_json(
+            &["state", "sessions.json"],
+            &json!({
+                "version": 1,
+                "sessions": [{
+                    "id": "sess-1",
+                    "projectPath": repo.path().to_string_lossy(),
+                    "title": "Fix bug",
+                    "parentId": null,
+                    "origin": "user",
+                    "scratch": false,
+                    "archivedAt": null,
+                    "updatedAt": 1000,
+                    "prepared": false,
+                    "worktree": {
+                        "path": other_wt.path().to_string_lossy(),
+                        "branch": "busy",
+                        "state": "ready"
+                    }
+                }]
+            }),
+        );
         let rev = rev_parse_out(repo.path());
         let linked_refs = format!(
             "refs/heads/busy\0{H1}\01700000000\0{}\0\n",
             other_wt.path().to_string_lossy()
         );
 
+        let linked = branches_with_redactor(
+            repo.path(),
+            Some(profile.path()),
+            HOST_IS_WINDOWS,
+            |_, args| match args {
+                ["rev-parse", "--show-toplevel", ..] => Ok(rev.clone()),
+                ["symbolic-ref", "--quiet", "HEAD"] => Ok("refs/heads/main\n".into()),
+                ["for-each-ref", "--sort=-committerdate", _, "refs/heads/"] => {
+                    Ok(linked_refs.clone())
+                }
+                ["for-each-ref", "--sort=-committerdate", _, "refs/remotes/"] => Ok(String::new()),
+                _ => Err(REQUEST_FAILED),
+            },
+            always_safe,
+            Some(&|s| s.to_owned()),
+        )
+        .expect("linked worktree resolves natively");
+        let busy = linked["branches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["name"] == "busy")
+            .expect("busy branch");
+        assert_eq!(busy["inWorktree"], true);
+        assert_eq!(busy["worktreeAction"]["mode"], "actions");
+        assert_eq!(busy["worktreeAction"]["openSessionId"], "sess-1");
+        assert_eq!(busy["worktreeAction"]["openSessionTitle"], "Fix bug");
         assert_eq!(
-            branches_with(
-                repo.path(),
-                HOST_IS_WINDOWS,
-                |_, args| match args {
-                    ["rev-parse", "--show-toplevel", ..] => Ok(rev.clone()),
-                    ["symbolic-ref", "--quiet", "HEAD"] => Ok("refs/heads/main\n".into()),
-                    ["for-each-ref", "--sort=-committerdate", _, "refs/heads/"] =>
-                        Ok(linked_refs.clone()),
-                    _ => Err(NEEDS_HOST),
-                },
-                always_safe,
-            ),
-            Err(NEEDS_HOST)
+            busy["worktreeAction"]["worktreePath"],
+            other_wt.path().to_string_lossy().as_ref()
         );
+
         assert_eq!(
             branches_with(
                 repo.path(),
                 HOST_IS_WINDOWS,
-                |_, _| Err(NEEDS_HOST),
+                |_, _| Err(REQUEST_FAILED),
                 always_safe
             ),
-            Err(NEEDS_HOST)
+            Err(REQUEST_FAILED)
         );
 
         let mut many_local = String::new();
@@ -1658,7 +1912,7 @@ mod tests {
                 ["for-each-ref", "--sort=-committerdate", _, "refs/remotes/"] => {
                     Ok(one_remote.clone())
                 }
-                _ => Err(NEEDS_HOST),
+                _ => Err(REQUEST_FAILED),
             },
             always_safe,
         )
@@ -1739,11 +1993,11 @@ mod tests {
                     match dir.file_name().and_then(|s| s.to_str()) {
                         Some("app") => Ok(format!("# branch.oid {H1}\0# branch.head main\0")),
                         Some("lib") => Ok(format!("# branch.oid {H2}\0# branch.head dev\0")),
-                        _ => Err(NEEDS_HOST),
+                        _ => Err(REQUEST_FAILED),
                     }
                 }
                 ["config", "-z", "--list"] => Ok(String::new()),
-                _ => Err(NEEDS_HOST),
+                _ => Err(REQUEST_FAILED),
             },
             always_safe,
             Some(&|text| text.replace("SECRET", "<redacted>")),
@@ -1765,13 +2019,14 @@ mod tests {
         assert_eq!(candidates[1]["name"], "lib");
         assert_eq!(candidates[1]["branch"], "dev");
 
-        // Redactor redacts secret-bearing branch and remote branch names instead of delegating.
+        // Redactor redacts secret-bearing branch and remote branch names.
         let repo = TestDir::new("ws-redact-branches");
         let rev = rev_parse_out(repo.path());
         let local_refs = format!("refs/heads/feat/SECRET\0{H1}\01700000000\0\0\n");
         let remote_refs = format!("refs/remotes/origin/SECRET\0{H1}\01700000000\0\n");
         let redacted = branches_with_redactor(
             repo.path(),
+            None,
             HOST_IS_WINDOWS,
             |_, args| match args {
                 ["rev-parse", "--show-toplevel", ..] => Ok(rev.clone()),
@@ -1782,7 +2037,7 @@ mod tests {
                 ["for-each-ref", "--sort=-committerdate", _, "refs/remotes/"] => {
                     Ok(remote_refs.clone())
                 }
-                _ => Err(NEEDS_HOST),
+                _ => Err(REQUEST_FAILED),
             },
             |s| !s.contains("SECRET"),
             Some(&|s| s.replace("SECRET", "<redacted>")),

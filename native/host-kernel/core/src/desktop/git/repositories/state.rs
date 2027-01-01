@@ -45,10 +45,10 @@ pub(super) struct TaskWorktree {
 
 fn safe_symlink_meta(path: &Path) -> Result<Option<Metadata>, &'static str> {
     match fs::symlink_metadata(path) {
-        Ok(meta) if is_symlink_or_reparse(&meta) => Err(super::super::HOST),
+        Ok(meta) if is_symlink_or_reparse(&meta) => Err("operation_restricted"),
         Ok(meta) => Ok(Some(meta)),
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
-        Err(_) => Err(super::super::HOST),
+        Err(_) => Err("request_failed"),
     }
 }
 
@@ -61,26 +61,26 @@ fn read_state_json(
         return Ok(None);
     };
     if !profile_meta.is_dir() {
-        return Err(super::super::HOST);
+        return Err("operation_restricted");
     }
     let state_dir = profile.join("state");
     let Some(state_meta) = safe_symlink_meta(&state_dir)? else {
         return Ok(None);
     };
     if !state_meta.is_dir() {
-        return Err(super::super::HOST);
+        return Err("operation_restricted");
     }
     if safe_symlink_meta(&state_dir.join("project-move"))?.is_some()
         || safe_symlink_meta(&state_dir.join("project-move-request.json"))?.is_some()
     {
-        return Err(super::super::HOST);
+        return Err("operation_restricted");
     }
     let Some(raw) = read_bounded_utf8_nofollow(&state_dir.join(file_name), max_bytes)? else {
         return Ok(None);
     };
     serde_json::from_str(&raw)
         .map(Some)
-        .map_err(|_| super::super::HOST)
+        .map_err(|_| "request_failed")
 }
 
 pub(super) fn load_projects(
@@ -94,16 +94,16 @@ pub(super) fn load_projects(
 }
 
 fn parse_projects_file(raw: &Value, is_windows: bool) -> Result<Vec<ProjectRecord>, &'static str> {
-    let obj = raw.as_object().ok_or(super::super::HOST)?;
+    let obj = raw.as_object().ok_or("request_failed")?;
     if obj.get("version").and_then(Value::as_u64) != Some(PROJECTS_VERSION) {
-        return Err(super::super::HOST);
+        return Err("request_failed");
     }
     let list = obj
         .get("projects")
         .and_then(Value::as_array)
-        .ok_or(super::super::HOST)?;
+        .ok_or("request_failed")?;
     if list.len() > MAX_PROJECTS {
-        return Err(super::super::HOST);
+        return Err("request_failed");
     }
 
     let valid_time = |v: Option<&Value>| {
@@ -114,14 +114,14 @@ fn parse_projects_file(raw: &Value, is_windows: bool) -> Result<Vec<ProjectRecor
     let mut records = Vec::with_capacity(list.len());
 
     for item in list {
-        let rec = item.as_object().ok_or(super::super::HOST)?;
+        let rec = item.as_object().ok_or("request_failed")?;
         let path_str = rec
             .get("path")
             .and_then(Value::as_str)
-            .ok_or(super::super::HOST)?;
+            .ok_or("request_failed")?;
         rec.get("name")
             .and_then(Value::as_str)
-            .ok_or(super::super::HOST)?;
+            .ok_or("request_failed")?;
         if !valid_time(rec.get("addedAt"))
             || !valid_time(rec.get("lastOpenedAt"))
             || path_str.is_empty()
@@ -129,19 +129,19 @@ fn parse_projects_file(raw: &Value, is_windows: bool) -> Result<Vec<ProjectRecor
             || path_str.chars().any(char::is_control)
             || !is_absolute_for_platform(path_str, is_windows)
         {
-            return Err(super::super::HOST);
+            return Err("request_failed");
         }
 
         let key = path_key(path_str, is_windows);
         if !seen_keys.insert(key.clone()) {
-            return Err(super::super::HOST);
+            return Err("request_failed");
         }
 
         let archived = match rec.get("archivedAt") {
             None | Some(Value::Null) => false,
             Some(v) => {
                 if !valid_time(Some(v)) {
-                    return Err(super::super::HOST);
+                    return Err("request_failed");
                 }
                 true
             }
@@ -151,7 +151,7 @@ fn parse_projects_file(raw: &Value, is_windows: bool) -> Result<Vec<ProjectRecor
         seen_folders.insert(key);
         let mut folders = Vec::new();
         if let Some(raw_folders) = rec.get("folders").filter(|v| !v.is_null()) {
-            let arr = raw_folders.as_array().ok_or(super::super::HOST)?;
+            let arr = raw_folders.as_array().ok_or("request_failed")?;
             for entry in arr {
                 let Some(folder) = entry.as_str() else {
                     continue;
@@ -173,7 +173,7 @@ fn parse_projects_file(raw: &Value, is_windows: bool) -> Result<Vec<ProjectRecor
         let mut seen_ignore = HashSet::new();
         let mut ignore_repositories = Vec::new();
         if let Some(raw_ignore) = rec.get("ignoreRepositories").filter(|v| !v.is_null()) {
-            let arr = raw_ignore.as_array().ok_or(super::super::HOST)?;
+            let arr = raw_ignore.as_array().ok_or("request_failed")?;
             for entry in arr {
                 let Some(raw_str) = entry.as_str() else {
                     continue;
@@ -191,7 +191,7 @@ fn parse_projects_file(raw: &Value, is_windows: bool) -> Result<Vec<ProjectRecor
         let mut seen_remembered = HashSet::new();
         let mut remembered_repositories = Vec::new();
         if let Some(raw_rem) = rec.get("rememberedRepositories").filter(|v| !v.is_null()) {
-            let arr = raw_rem.as_array().ok_or(super::super::HOST)?;
+            let arr = raw_rem.as_array().ok_or("request_failed")?;
             for entry in arr {
                 if remembered_repositories.len() >= MAX_REMEMBERED_REPOSITORIES {
                     break;
@@ -260,16 +260,16 @@ pub(super) fn find_task_worktree(
     let Some(raw) = read_state_json(profile, "sessions.json", MAX_SESSIONS_JSON_BYTES)? else {
         return Ok(None);
     };
-    let obj = raw.as_object().ok_or(super::super::HOST)?;
+    let obj = raw.as_object().ok_or("request_failed")?;
     if obj.get("version").and_then(Value::as_u64) != Some(SESSIONS_VERSION) {
-        return Err(super::super::HOST);
+        return Err("request_failed");
     }
     let sessions = obj
         .get("sessions")
         .and_then(Value::as_array)
-        .ok_or(super::super::HOST)?;
+        .ok_or("request_failed")?;
     if sessions.len() > MAX_SESSIONS {
-        return Err(super::super::HOST);
+        return Err("request_failed");
     }
 
     let mut root_keys = vec![path_key(root, is_windows)];

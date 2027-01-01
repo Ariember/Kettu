@@ -5,7 +5,7 @@ use std::path::{Component, Path, PathBuf};
 use std::{fs, io};
 
 use super::porcelain::PorcelainState;
-use super::{HOST, OPERATION_RESTRICTED};
+use super::{OPERATION_RESTRICTED, REQUEST_FAILED};
 
 const MAX_DIR_DEPTH: usize = 64;
 #[cfg(windows)]
@@ -21,8 +21,8 @@ pub(super) enum TargetOccupancy {
     CoveredDirectory,
     /// Occupied by an unselected file, directory, empty folder, symlink, or nested repo.
     Occupied,
-    /// Complex, symlink-selected, or ambiguous case that must delegate before side effects.
-    DelegateHost,
+    /// Complex, symlink-selected, or ambiguous case that must be rejected before side effects.
+    Restricted,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -137,13 +137,13 @@ fn is_gone_error(err: &io::Error) -> bool {
 }
 
 pub(super) fn validate_repo_root(root: &Path) -> Result<(PathBuf, u64), &'static str> {
-    let raw = root.to_str().ok_or(HOST)?;
+    let raw = root.to_str().ok_or(OPERATION_RESTRICTED)?;
     if raw.is_empty()
         || raw.chars().any(char::is_control)
         || !root.is_absolute()
         || root.components().any(|c| matches!(c, Component::ParentDir))
     {
-        return Err(HOST);
+        return Err(OPERATION_RESTRICTED);
     }
     if cfg!(windows) {
         let s = raw.strip_prefix(r"\\?\").unwrap_or(raw);
@@ -154,26 +154,26 @@ pub(super) fn validate_repo_root(root: &Path) -> Result<(PathBuf, u64), &'static
                 && b[1] == b':'
                 && matches!(b[2], b'\\' | b'/'))
         {
-            return Err(HOST);
+            return Err(OPERATION_RESTRICTED);
         }
     } else if !raw.starts_with('/') {
-        return Err(HOST);
+        return Err(OPERATION_RESTRICTED);
     }
-    let raw_meta = fs::symlink_metadata(root).map_err(|_| HOST)?;
+    let raw_meta = fs::symlink_metadata(root).map_err(|_| OPERATION_RESTRICTED)?;
     if !raw_meta.is_dir() || is_symlink_or_reparse(&raw_meta) {
-        return Err(HOST);
+        return Err(OPERATION_RESTRICTED);
     }
-    let canon = fs::canonicalize(root).map_err(|_| HOST)?;
+    let canon = fs::canonicalize(root).map_err(|_| OPERATION_RESTRICTED)?;
     let (meta, git_meta) = (
-        fs::symlink_metadata(&canon).map_err(|_| HOST)?,
-        fs::symlink_metadata(canon.join(".git")).map_err(|_| HOST)?,
+        fs::symlink_metadata(&canon).map_err(|_| OPERATION_RESTRICTED)?,
+        fs::symlink_metadata(canon.join(".git")).map_err(|_| OPERATION_RESTRICTED)?,
     );
     if !meta.is_dir()
         || is_symlink_or_reparse(&meta)
         || is_symlink_or_reparse(&git_meta)
         || (!git_meta.is_dir() && !git_meta.is_file())
     {
-        return Err(HOST);
+        return Err(OPERATION_RESTRICTED);
     }
     #[cfg(unix)]
     let dev = {
@@ -193,12 +193,12 @@ fn read_dir_names<'a>(
         Entry::Occupied(e) => e.into_mut(),
         Entry::Vacant(v) => {
             let mut list = Vec::new();
-            for item in fs::read_dir(dir).map_err(|_| HOST)? {
+            for item in fs::read_dir(dir).map_err(|_| REQUEST_FAILED)? {
                 list.push(
-                    item.map_err(|_| HOST)?
+                    item.map_err(|_| REQUEST_FAILED)?
                         .file_name()
                         .into_string()
-                        .map_err(|_| HOST)?,
+                        .map_err(|_| OPERATION_RESTRICTED)?,
                 );
             }
             v.insert(list)
@@ -211,7 +211,7 @@ fn has_nested_git_marker(dir: &Path) -> Result<bool, &'static str> {
     match fs::symlink_metadata(dir.join(".git")) {
         Ok(_) => Ok(true),
         Err(e) if is_gone_error(&e) => Ok(false),
-        Err(_) => Err(HOST),
+        Err(_) => Err(REQUEST_FAILED),
     }
 }
 
@@ -242,12 +242,12 @@ pub(super) fn is_same_directory_entry(
             let meta_a = match fs::symlink_metadata(&next_a) {
                 Ok(m) => m,
                 Err(e) if is_gone_error(&e) => return Ok(false),
-                Err(_) => return Err(HOST),
+                Err(_) => return Err(REQUEST_FAILED),
             };
             let meta_b = match fs::symlink_metadata(&next_b) {
                 Ok(m) => m,
                 Err(e) if is_gone_error(&e) => return Ok(false),
-                Err(_) => return Err(HOST),
+                Err(_) => return Err(REQUEST_FAILED),
             };
             let names = read_dir_names(dir_cache, &dir_a)?;
             let has_a = names.iter().any(|n| n == seg_a);
@@ -271,8 +271,8 @@ pub(super) fn is_same_directory_entry(
                     return Ok(false);
                 }
                 if !link_a {
-                    let canon_a = fs::canonicalize(&next_a).map_err(|_| HOST)?;
-                    let canon_b = fs::canonicalize(&next_b).map_err(|_| HOST)?;
+                    let canon_a = fs::canonicalize(&next_a).map_err(|_| REQUEST_FAILED)?;
+                    let canon_b = fs::canonicalize(&next_b).map_err(|_| REQUEST_FAILED)?;
                     if canon_a != canon_b {
                         return Ok(false);
                     }
@@ -289,13 +289,13 @@ pub(super) fn is_same_directory_entry(
                         return Ok(false);
                     }
                 } else {
-                    return Err(HOST);
+                    return Err(OPERATION_RESTRICTED);
                 }
             }
             #[cfg(not(any(unix, windows)))]
             {
                 let _ = (&meta_a, &meta_b);
-                return Err(HOST);
+                return Err(OPERATION_RESTRICTED);
             }
         }
         dir_a = next_a;
@@ -324,40 +324,40 @@ pub(super) fn verify_regular_file(
             if name == seg {
                 exact = true;
             } else if may_alias_segment(seg, name) {
-                return Err(HOST);
+                return Err(OPERATION_RESTRICTED);
             }
         }
         if !exact {
-            return Err(HOST);
+            return Err(OPERATION_RESTRICTED);
         }
         let next = dir.join(seg);
         let is_last = idx + 1 == segs.len();
-        let meta = fs::symlink_metadata(&next).map_err(|_| HOST)?;
+        let meta = fs::symlink_metadata(&next).map_err(|_| OPERATION_RESTRICTED)?;
         if is_symlink_or_reparse(&meta) {
-            return Err(HOST);
+            return Err(OPERATION_RESTRICTED);
         }
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
             if meta.dev() != root_dev {
-                return Err(HOST);
+                return Err(OPERATION_RESTRICTED);
             }
         }
         if is_last {
             if !meta.is_file() {
-                return Err(HOST);
+                return Err(OPERATION_RESTRICTED);
             }
         } else {
             if !meta.is_dir() {
-                return Err(HOST);
+                return Err(OPERATION_RESTRICTED);
             }
             if has_nested_git_marker(&next)? {
                 return Err(OPERATION_RESTRICTED);
             }
         }
-        let canon = fs::canonicalize(&next).map_err(|_| HOST)?;
+        let canon = fs::canonicalize(&next).map_err(|_| OPERATION_RESTRICTED)?;
         let Ok(rel_c) = canon.strip_prefix(canon_root) else {
-            return Err(HOST);
+            return Err(OPERATION_RESTRICTED);
         };
         let mut comps = rel_c.components();
         if !segs[..=idx]
@@ -365,7 +365,7 @@ pub(super) fn verify_regular_file(
             .all(|&s| matches!(comps.next(), Some(Component::Normal(os)) if os.to_str() == Some(s)))
             || comps.next().is_some()
         {
-            return Err(HOST);
+            return Err(OPERATION_RESTRICTED);
         }
         dir = next;
     }
@@ -384,7 +384,7 @@ pub(super) fn inspect_deleted_disk_kind(
         let meta = match fs::symlink_metadata(&cur) {
             Ok(m) => m,
             Err(e) if is_gone_error(&e) => return Ok(DeletedDiskKind::Missing),
-            Err(_) => return Err(HOST),
+            Err(_) => return Err(OPERATION_RESTRICTED),
         };
         if idx + 1 < segs.len() {
             if is_symlink_or_reparse(&meta) || !meta.is_dir() {
@@ -423,7 +423,7 @@ pub(super) fn verify_absent_for_commit(
             if name == seg {
                 exact = true;
             } else if may_alias_segment(seg, name) {
-                return Err(HOST);
+                return Err(OPERATION_RESTRICTED);
             }
         }
         let next = dir.join(seg);
@@ -432,20 +432,20 @@ pub(super) fn verify_absent_for_commit(
             if matches!(fs::symlink_metadata(&next), Err(e) if is_gone_error(&e)) {
                 return Ok(());
             }
-            return Err(HOST);
+            return Err(OPERATION_RESTRICTED);
         }
         if is_last {
-            return Err(HOST);
+            return Err(OPERATION_RESTRICTED);
         }
-        let meta = fs::symlink_metadata(&next).map_err(|_| HOST)?;
+        let meta = fs::symlink_metadata(&next).map_err(|_| OPERATION_RESTRICTED)?;
         if is_symlink_or_reparse(&meta) || !meta.is_dir() {
-            return Err(HOST);
+            return Err(OPERATION_RESTRICTED);
         }
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
             if meta.dev() != root_dev {
-                return Err(HOST);
+                return Err(OPERATION_RESTRICTED);
             }
         }
         if has_nested_git_marker(&next)? {
@@ -481,11 +481,11 @@ pub(super) fn inspect_target_occupancy(
                     .iter()
                     .any(|n| (!n.is_ascii() || !seg.is_ascii()) && may_alias_segment(seg, n))
                 {
-                    return Ok(TargetOccupancy::DelegateHost);
+                    return Ok(TargetOccupancy::Restricted);
                 }
                 return Ok(TargetOccupancy::Safe);
             }
-            Err(_) => return Ok(TargetOccupancy::DelegateHost),
+            Err(_) => return Ok(TargetOccupancy::Restricted),
         };
 
         let actual_seg = {
@@ -523,7 +523,7 @@ pub(super) fn inspect_target_occupancy(
             }
         };
         let Some(actual_seg) = actual_seg else {
-            return Ok(TargetOccupancy::DelegateHost);
+            return Ok(TargetOccupancy::Restricted);
         };
 
         let next = dir.join(&actual_seg);
@@ -535,7 +535,7 @@ pub(super) fn inspect_target_occupancy(
             if is_symlink_or_reparse(&meta) {
                 return Ok(
                     if selected.is_covered(canon_root, &actual_rel, dir_cache)? {
-                        TargetOccupancy::DelegateHost
+                        TargetOccupancy::Restricted
                     } else {
                         TargetOccupancy::Occupied
                     },
@@ -554,7 +554,7 @@ pub(super) fn inspect_target_occupancy(
             {
                 use std::os::unix::fs::MetadataExt;
                 if meta.dev() != root_dev {
-                    return Ok(TargetOccupancy::DelegateHost);
+                    return Ok(TargetOccupancy::Restricted);
                 }
             }
             if has_nested_git_marker(&next)? {
@@ -567,7 +567,7 @@ pub(super) fn inspect_target_occupancy(
         if is_symlink_or_reparse(&meta) {
             return Ok(
                 if selected.is_covered(canon_root, &actual_rel, dir_cache)? {
-                    TargetOccupancy::DelegateHost
+                    TargetOccupancy::Restricted
                 } else {
                     TargetOccupancy::Occupied
                 },
@@ -578,7 +578,7 @@ pub(super) fn inspect_target_occupancy(
             {
                 use std::os::unix::fs::MetadataExt;
                 if meta.dev() != root_dev {
-                    return Ok(TargetOccupancy::DelegateHost);
+                    return Ok(TargetOccupancy::Restricted);
                 }
             }
             return check_dir_descendants_covered(
@@ -617,14 +617,14 @@ fn check_dir_descendants_covered(
 ) -> Result<TargetOccupancy, &'static str> {
     let _ = root_dev;
     if depth >= MAX_DIR_DEPTH {
-        return Ok(TargetOccupancy::DelegateHost);
+        return Ok(TargetOccupancy::Restricted);
     }
     if has_nested_git_marker(dir_path)? {
         return Ok(TargetOccupancy::Occupied);
     }
     let read = match fs::read_dir(dir_path) {
         Ok(it) => it,
-        Err(_) => return Ok(TargetOccupancy::DelegateHost),
+        Err(_) => return Ok(TargetOccupancy::Restricted),
     };
     let mut empty = true;
     let mut saw_delegate = false;
@@ -632,7 +632,7 @@ fn check_dir_descendants_covered(
     for entry in read {
         empty = false;
         let Ok(entry) = entry else {
-            return Ok(TargetOccupancy::DelegateHost);
+            return Ok(TargetOccupancy::Restricted);
         };
         let Ok(name) = entry.file_name().into_string() else {
             // Non-UTF-8 child cannot be covered by valid UTF-8 selection paths.
@@ -642,7 +642,7 @@ fn check_dir_descendants_covered(
         let child_rel = format!("{dir_rel}/{name}");
         let meta = match fs::symlink_metadata(&child_path) {
             Ok(m) => m,
-            Err(_) => return Ok(TargetOccupancy::DelegateHost),
+            Err(_) => return Ok(TargetOccupancy::Restricted),
         };
         if is_symlink_or_reparse(&meta) {
             if selected.is_covered(canon_root, &child_rel, dir_cache)? {
@@ -669,7 +669,7 @@ fn check_dir_descendants_covered(
                 depth + 1,
             )? {
                 TargetOccupancy::Occupied => return Ok(TargetOccupancy::Occupied),
-                TargetOccupancy::DelegateHost => saw_delegate = true,
+                TargetOccupancy::Restricted => saw_delegate = true,
                 TargetOccupancy::CoveredDirectory | TargetOccupancy::Safe => {}
             }
             continue;
@@ -688,7 +688,7 @@ fn check_dir_descendants_covered(
         return Ok(TargetOccupancy::Occupied);
     }
     if saw_delegate {
-        Ok(TargetOccupancy::DelegateHost)
+        Ok(TargetOccupancy::Restricted)
     } else {
         Ok(TargetOccupancy::CoveredDirectory)
     }

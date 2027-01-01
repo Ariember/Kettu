@@ -34,6 +34,9 @@ const ENCODING_SAMPLE_BYTES: usize = 64 * 1024;
 const MAX_PATH_U16: usize = 4_096;
 const MAX_SEGMENT_U16: usize = 255;
 const REDACTED: &str = "<redacted>";
+const OPERATION_RESTRICTED: &str = "operation_restricted";
+const PROJECT_UNAVAILABLE: &str = "project_unavailable";
+const REQUEST_FAILED: &str = "request_failed";
 
 #[cfg(windows)]
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
@@ -530,34 +533,47 @@ fn is_gone_error(err: &io::Error) -> bool {
 }
 
 fn validate_repo_root(root: &Path) -> Result<CanonicalRoot, &'static str> {
-    let raw = root.to_str().ok_or(super::HOST)?;
+    let raw = root.to_str().ok_or(OPERATION_RESTRICTED)?;
     if raw.is_empty() || raw.contains('\0') || !root.is_absolute() {
-        return Err(super::HOST);
+        return Err(OPERATION_RESTRICTED);
     }
     if cfg!(windows) {
         if raw.starts_with(r"\\.\") || raw.starts_with(r"\??\") {
-            return Err(super::HOST);
+            return Err(OPERATION_RESTRICTED);
         }
         if let Some(rest) = raw.strip_prefix(r"\\?\")
             && rest.len() >= 5
             && rest.as_bytes()[..5].eq_ignore_ascii_case(b"pipe\\")
         {
-            return Err(super::HOST);
+            return Err(OPERATION_RESTRICTED);
         }
     }
-    let raw_meta = fs::symlink_metadata(root).map_err(|_| super::HOST)?;
+    let raw_meta = fs::symlink_metadata(root).map_err(|err| {
+        if is_gone_error(&err) {
+            PROJECT_UNAVAILABLE
+        } else {
+            REQUEST_FAILED
+        }
+    })?;
     if !raw_meta.is_dir() || is_symlink_or_reparse(&raw_meta) {
-        return Err(super::HOST);
+        return Err(OPERATION_RESTRICTED);
     }
-    let canonical = fs::canonicalize(root).map_err(|_| super::HOST)?;
-    let meta = fs::symlink_metadata(&canonical).map_err(|_| super::HOST)?;
+    let canonical = fs::canonicalize(root).map_err(|err| {
+        if is_gone_error(&err) {
+            PROJECT_UNAVAILABLE
+        } else {
+            REQUEST_FAILED
+        }
+    })?;
+    let meta = fs::symlink_metadata(&canonical).map_err(|_| REQUEST_FAILED)?;
     if !meta.is_dir() || is_symlink_or_reparse(&meta) {
-        return Err(super::HOST);
+        return Err(OPERATION_RESTRICTED);
     }
     // Accept both standard `.git` directories and worktree/submodule `.git` gitfiles.
-    let git_meta = fs::symlink_metadata(canonical.join(".git")).map_err(|_| super::HOST)?;
+    let git_meta =
+        fs::symlink_metadata(canonical.join(".git")).map_err(|_| OPERATION_RESTRICTED)?;
     if is_symlink_or_reparse(&git_meta) || (!git_meta.is_dir() && !git_meta.is_file()) {
-        return Err(super::HOST);
+        return Err(OPERATION_RESTRICTED);
     }
     #[cfg(unix)]
     let dev = {
@@ -596,7 +612,7 @@ fn verify_confined_segments(root: &Path, canonical: &Path, segments: &[&str]) ->
 }
 
 fn read_symlink_target_bytes(path: &Path) -> Result<RawSide, &'static str> {
-    let target = fs::read_link(path).map_err(|_| super::HOST)?;
+    let target = fs::read_link(path).map_err(|_| REQUEST_FAILED)?;
     #[cfg(unix)]
     let bytes = {
         use std::os::unix::ffi::OsStrExt;
@@ -621,18 +637,18 @@ fn walk_to_leaf<'a>(root: &CanonicalRoot, rel: &'a str) -> Result<Option<Leaf<'a
         let meta = match fs::symlink_metadata(&current) {
             Ok(meta) => meta,
             Err(err) if is_gone_error(&err) => return Ok(None),
-            Err(_) => return Err(super::HOST),
+            Err(_) => return Err(REQUEST_FAILED),
         };
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
             if meta.dev() != root.dev {
-                return Err(super::HOST);
+                return Err(OPERATION_RESTRICTED);
             }
         }
         if idx + 1 < segments.len() {
             if is_symlink_or_reparse(&meta) {
-                return Err(super::HOST);
+                return Err(OPERATION_RESTRICTED);
             }
             if meta.is_dir() {
                 continue;
@@ -641,12 +657,12 @@ fn walk_to_leaf<'a>(root: &CanonicalRoot, rel: &'a str) -> Result<Option<Leaf<'a
             return if meta.is_file() {
                 Ok(None)
             } else {
-                Err(super::HOST)
+                Err(OPERATION_RESTRICTED)
             };
         }
         return Ok(Some((current, segments, meta)));
     }
-    Err(super::HOST)
+    Err(REQUEST_FAILED)
 }
 
 fn read_disk_side(root: &CanonicalRoot, rel: &str) -> Result<RawSide, &'static str> {
@@ -658,13 +674,13 @@ fn read_disk_side(root: &CanonicalRoot, rel: &str) -> Result<RawSide, &'static s
         return read_symlink_target_bytes(&current);
     }
     if is_symlink_or_reparse(&meta) {
-        return Err(super::HOST);
+        return Err(OPERATION_RESTRICTED);
     }
     if meta.is_dir() {
         return Ok(RawSide::Missing);
     }
     if !meta.is_file() {
-        return Err(super::HOST);
+        return Err(OPERATION_RESTRICTED);
     }
     read_regular_file(root, &current, &segments, &meta)
 }
@@ -708,9 +724,9 @@ fn read_regular_file(
     segments: &[&str],
     pre: &fs::Metadata,
 ) -> Result<RawSide, &'static str> {
-    let canonical = fs::canonicalize(current).map_err(|_| super::HOST)?;
+    let canonical = fs::canonicalize(current).map_err(|_| REQUEST_FAILED)?;
     if !verify_confined_segments(&root.path, &canonical, segments) {
-        return Err(super::HOST);
+        return Err(OPERATION_RESTRICTED);
     }
     let mut opts = OpenOptions::new();
     opts.read(true);
@@ -727,17 +743,17 @@ fn read_regular_file(
     let file = match opts.open(&canonical) {
         Ok(file) => file,
         Err(err) if is_gone_error(&err) => return Ok(RawSide::Missing),
-        Err(_) => return Err(super::HOST),
+        Err(_) => return Err(REQUEST_FAILED),
     };
-    let post = file.metadata().map_err(|_| super::HOST)?;
+    let post = file.metadata().map_err(|_| REQUEST_FAILED)?;
     if is_symlink_or_reparse(&post) || !post.is_file() {
-        return Err(super::HOST);
+        return Err(OPERATION_RESTRICTED);
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         if post.dev() != pre.dev() || post.ino() != pre.ino() || post.nlink() > 1 {
-            return Err(super::HOST);
+            return Err(OPERATION_RESTRICTED);
         }
     }
     #[cfg(not(unix))]
@@ -747,14 +763,14 @@ fn read_regular_file(
         let mut probe = Vec::with_capacity(LARGE_DISK_BINARY_SNIFF_BYTES);
         file.take(LARGE_DISK_BINARY_SNIFF_BYTES as u64)
             .read_to_end(&mut probe)
-            .map_err(|_| super::HOST)?;
+            .map_err(|_| REQUEST_FAILED)?;
         return Ok(classify_large_probe(&probe));
     }
 
     let mut bytes = Vec::with_capacity((post.len() as usize).min(64 * 1024));
     file.take(DIFF_SIDE_LIMIT + 1)
         .read_to_end(&mut bytes)
-        .map_err(|_| super::HOST)?;
+        .map_err(|_| REQUEST_FAILED)?;
     if (bytes.len() as u64) > DIFF_SIDE_LIMIT {
         return Ok(classify_large_probe(
             &bytes[..bytes.len().min(LARGE_DISK_BINARY_SNIFF_BYTES)],
@@ -784,17 +800,17 @@ where
     let out = run_git(root, &["rev-list", "--parents", "-n", "1", oid, "--"])?;
     let trimmed = out.trim_end_matches(['\r', '\n']);
     if trimmed.is_empty() || trimmed.contains(['\r', '\n']) {
-        return Err(super::HOST);
+        return Err(REQUEST_FAILED);
     }
     let mut parts = trimmed.split_ascii_whitespace();
-    let commit = parts.next().ok_or(super::HOST)?;
+    let commit = parts.next().ok_or(REQUEST_FAILED)?;
     if !is_oid(commit) || !commit.eq_ignore_ascii_case(oid) {
-        return Err(super::HOST);
+        return Err(REQUEST_FAILED);
     }
     let mut first_parent = None;
     for parent in parts {
         if !is_oid(parent) {
-            return Err(super::HOST);
+            return Err(REQUEST_FAILED);
         }
         if first_parent.is_none() {
             first_parent = Some(parent.to_owned());
@@ -847,7 +863,7 @@ where
 {
     match probe_tree_entry(root, "HEAD", old_name, run_git) {
         Ok(entry) => Ok(entry),
-        Err(_) if matches!(status, FileStatus::Added | FileStatus::Untracked) => {
+        Err(err) if matches!(status, FileStatus::Added | FileStatus::Untracked) => {
             let out = run_with_pathspec(
                 root,
                 path,
@@ -863,10 +879,10 @@ where
             if out.split('\0').any(|rec| rec == "# branch.oid (initial)") {
                 Ok(TreeEntry::Missing)
             } else {
-                Err(super::HOST)
+                Err(err)
             }
         }
-        Err(_) => Err(super::HOST),
+        Err(err) => Err(err),
     }
 }
 
@@ -874,13 +890,13 @@ fn parse_ls_tree_entry(output: &str, expected_path: &str) -> Result<TreeEntry, &
     if output.is_empty() {
         return Ok(TreeEntry::Missing);
     }
-    let record = output.strip_suffix('\0').ok_or(super::HOST)?;
+    let record = output.strip_suffix('\0').ok_or(REQUEST_FAILED)?;
     if record.contains('\0') {
-        return Err(super::HOST);
+        return Err(REQUEST_FAILED);
     }
-    let (meta, entry_path) = record.split_once('\t').ok_or(super::HOST)?;
+    let (meta, entry_path) = record.split_once('\t').ok_or(REQUEST_FAILED)?;
     if entry_path != expected_path {
-        return Err(super::HOST);
+        return Err(REQUEST_FAILED);
     }
     let mut parts = meta.split_ascii_whitespace();
     let (Some(mode), Some(obj_type), Some(oid), Some(size_str), None) = (
@@ -890,10 +906,10 @@ fn parse_ls_tree_entry(output: &str, expected_path: &str) -> Result<TreeEntry, &
         parts.next(),
         parts.next(),
     ) else {
-        return Err(super::HOST);
+        return Err(REQUEST_FAILED);
     };
     if !(oid.len() == 40 || oid.len() == 64) || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(super::HOST);
+        return Err(REQUEST_FAILED);
     }
     if obj_type != "blob" {
         return Ok(TreeEntry::Missing);
@@ -906,9 +922,9 @@ fn parse_ls_tree_entry(output: &str, expected_path: &str) -> Result<TreeEntry, &
         || size_str.is_empty()
         || !size_str.bytes().all(|b| b.is_ascii_digit())
     {
-        return Err(super::HOST);
+        return Err(REQUEST_FAILED);
     }
-    let size = size_str.parse::<u64>().map_err(|_| super::HOST)?;
+    let size = size_str.parse::<u64>().map_err(|_| REQUEST_FAILED)?;
     Ok(TreeEntry::Blob { size, is_symlink })
 }
 
@@ -930,17 +946,19 @@ where
     )?;
     let fields: Vec<&str> = attr_out
         .strip_suffix('\0')
-        .ok_or(super::HOST)?
+        .ok_or(REQUEST_FAILED)?
         .split('\0')
         .collect();
     if fields.len() != 6
         || fields[0] != path
         || fields[1] != "filter"
-        || !matches!(fields[2], "unspecified" | "unset" | "lfs")
         || fields[3] != path
         || fields[4] != "working-tree-encoding"
     {
-        return Err(super::HOST);
+        return Err(REQUEST_FAILED);
+    }
+    if !matches!(fields[2], "unspecified" | "unset" | "lfs") {
+        return Err(OPERATION_RESTRICTED);
     }
     Ok(!matches!(fields[5], "unspecified" | "unset"))
 }
@@ -1329,11 +1347,11 @@ mod tests {
                     "--",
                     "src/app.txt",
                 ] => Ok(attr_unspecified("src/app.txt")),
-                _ => Err(super::super::HOST),
+                _ => Err(REQUEST_FAILED),
             },
             |_root, args| match args {
                 ["cat-file", "--filters", "HEAD:src/app.txt"] => Ok(old.as_bytes().to_vec()),
-                _ => Err(super::super::HOST),
+                _ => Err(REQUEST_FAILED),
             },
         )
         .expect("modified diff");
@@ -1370,11 +1388,11 @@ mod tests {
                     "--",
                     "note.txt",
                 ] => Ok(attr_unspecified("note.txt")),
-                _ => Err(super::super::HOST),
+                _ => Err(REQUEST_FAILED),
             },
             |_root, args| match args {
                 ["cat-file", "--filters", "HEAD:note.txt"] => Ok(b"keep\r\nold-no-nl".to_vec()),
-                _ => Err(super::super::HOST),
+                _ => Err(REQUEST_FAILED),
             },
         )
         .expect("crlf diff");
@@ -1403,7 +1421,7 @@ mod tests {
             &json!({ "path": "\u{4e2d}\u{6587}.txt", "oldPath": null, "status": "untracked" }),
             None,
             |_, _| Ok(String::new()),
-            |_, _| Err(super::super::HOST),
+            |_, _| Err(REQUEST_FAILED),
         )
         .expect("utf8 filename");
         assert_eq!(utf8_name["rows"], json!([[null, 1, "hi"]]));
@@ -1413,7 +1431,7 @@ mod tests {
             &json!({ "path": "empty.txt", "oldPath": null, "status": "untracked" }),
             None,
             |_, _| Ok(String::new()),
-            |_, _| Err(super::super::HOST),
+            |_, _| Err(REQUEST_FAILED),
         )
         .expect("empty added");
         assert_eq!(
@@ -1429,7 +1447,7 @@ mod tests {
             &json!({ "path": "fresh.txt", "oldPath": null, "status": "untracked" }),
             None,
             |_root, args| match args {
-                ["ls-tree", "-z", "-l", "HEAD", "--", "fresh.txt"] => Err(super::super::HOST),
+                ["ls-tree", "-z", "-l", "HEAD", "--", "fresh.txt"] => Err(REQUEST_FAILED),
                 [
                     "status",
                     "--porcelain=v2",
@@ -1439,9 +1457,9 @@ mod tests {
                     "--",
                     "fresh.txt",
                 ] => Ok("# branch.oid (initial)\0# branch.head main\0".to_owned()),
-                _ => Err(super::super::HOST),
+                _ => Err(REQUEST_FAILED),
             },
-            |_, _| Err(super::super::HOST),
+            |_, _| Err(REQUEST_FAILED),
         )
         .expect("unborn untracked");
         assert_eq!(unborn["rows"], json!([[null, 1, "one"], [null, 2, "two"]]));
@@ -1460,11 +1478,11 @@ mod tests {
                     "--",
                     "gone.txt",
                 ] => Ok(attr_unspecified("gone.txt")),
-                _ => Err(super::super::HOST),
+                _ => Err(REQUEST_FAILED),
             },
             |_root, args| match args {
                 ["cat-file", "--filters", "HEAD:gone.txt"] => Ok(b"bye\n".to_vec()),
-                _ => Err(super::super::HOST),
+                _ => Err(REQUEST_FAILED),
             },
         )
         .expect("deleted");
@@ -1488,11 +1506,11 @@ mod tests {
                     "--",
                     "old.txt",
                 ] => Ok(attr_unspecified("old.txt")),
-                _ => Err(super::super::HOST),
+                _ => Err(REQUEST_FAILED),
             },
             |_root, args| match args {
                 ["cat-file", "--filters", "HEAD:old.txt"] => Ok(b"same\n".to_vec()),
-                _ => Err(super::super::HOST),
+                _ => Err(REQUEST_FAILED),
             },
         )
         .expect("renamed same");
@@ -1516,13 +1534,13 @@ mod tests {
                 ["ls-tree", "-z", "-l", oid, "--", "init.txt"] if *oid == COMMIT_OID => {
                     Ok(ls_blob("init.txt", 6))
                 }
-                _ => Err(super::super::HOST),
+                _ => Err(REQUEST_FAILED),
             },
             |_root, args| match args {
                 ["cat-file", "blob", spec] if *spec == format!("{COMMIT_OID}:init.txt") => {
                     Ok(b"hello\n".to_vec())
                 }
-                _ => Err(super::super::HOST),
+                _ => Err(REQUEST_FAILED),
             },
             is_hex_oid,
             always_safe,
@@ -1552,7 +1570,7 @@ mod tests {
                 ["ls-tree", "-z", "-l", c, "--", "dst.txt"] if *c == COMMIT_OID => {
                     Ok(ls_blob("dst.txt", 4))
                 }
-                _ => Err(super::super::HOST),
+                _ => Err(REQUEST_FAILED),
             },
             |_root, args| match args {
                 ["cat-file", "blob", spec] if *spec == format!("{PARENT_OID}:src.txt") => {
@@ -1561,7 +1579,7 @@ mod tests {
                 ["cat-file", "blob", spec] if *spec == format!("{COMMIT_OID}:dst.txt") => {
                     Ok(b"new\n".to_vec())
                 }
-                _ => Err(super::super::HOST),
+                _ => Err(REQUEST_FAILED),
             },
             is_hex_oid,
             always_safe,
@@ -1589,13 +1607,13 @@ mod tests {
                 ["ls-tree", "-z", "-l", c, "--", "sub"] if *c == COMMIT_OID => {
                     Ok(ls_blob("sub", 5))
                 }
-                _ => Err(super::super::HOST),
+                _ => Err(REQUEST_FAILED),
             },
             |_root, args| match args {
                 ["cat-file", "blob", spec] if *spec == format!("{COMMIT_OID}:sub") => {
                     Ok(b"file\n".to_vec())
                 }
-                _ => Err(super::super::HOST),
+                _ => Err(REQUEST_FAILED),
             },
             is_hex_oid,
             always_safe,
@@ -1620,13 +1638,13 @@ mod tests {
                 ["ls-tree", "-z", "-l", c, "--", "link.txt"] if *c == COMMIT_OID => {
                     Ok(format!("120000 blob {FAKE_OID}       8\tlink.txt\0"))
                 }
-                _ => Err(super::super::HOST),
+                _ => Err(REQUEST_FAILED),
             },
             |_root, args| match args {
                 ["cat-file", "blob", spec] if *spec == format!("{COMMIT_OID}:link.txt") => {
                     Ok(b"keep.txt".to_vec())
                 }
-                _ => Err(super::super::HOST),
+                _ => Err(REQUEST_FAILED),
             },
             is_hex_oid,
             always_safe,
@@ -1652,7 +1670,7 @@ mod tests {
             &json!({ "path": "gbk.txt", "oldPath": null, "status": "untracked" }),
             None,
             |_, _| Ok(String::new()),
-            |_, _| Err(super::super::HOST),
+            |_, _| Err(REQUEST_FAILED),
         )
         .expect("gbk auto");
         assert_eq!(gbk_out["kind"], "text");
@@ -1672,7 +1690,7 @@ mod tests {
             &json!({ "path": "utf16.txt", "oldPath": null, "status": "untracked" }),
             None,
             |_, _| Ok(String::new()),
-            |_, _| Err(super::super::HOST),
+            |_, _| Err(REQUEST_FAILED),
         )
         .expect("utf16 bom");
         assert_eq!(utf16_out["rows"], json!([[null, 1, "hello"]]));
@@ -1689,7 +1707,7 @@ mod tests {
             &json!({ "path": "short.txt", "oldPath": null, "status": "untracked" }),
             Some("gb18030"),
             |_, _| Ok(String::new()),
-            |_, _| Err(super::super::HOST),
+            |_, _| Err(REQUEST_FAILED),
         )
         .expect("encoding override");
         assert_eq!(forced["rows"], json!([[null, 1, "\u{4e2d}"]]));
@@ -1705,7 +1723,7 @@ mod tests {
             &json!({ "path": "bin.dat", "oldPath": null, "status": "untracked" }),
             Some("gb18030"),
             |_, _| Ok(String::new()),
-            |_, _| Err(super::super::HOST),
+            |_, _| Err(REQUEST_FAILED),
         )
         .expect("binary");
         assert_eq!(
@@ -1735,11 +1753,11 @@ mod tests {
                     "--",
                     "secret.env",
                 ] => Ok(attr_unspecified("secret.env")),
-                _ => Err(super::super::HOST),
+                _ => Err(REQUEST_FAILED),
             },
             |_root, args| match args {
                 ["cat-file", "--filters", "HEAD:secret.env"] => Ok(b"token=old-secret\n".to_vec()),
-                _ => Err(super::super::HOST),
+                _ => Err(REQUEST_FAILED),
             },
             is_hex_oid,
             always_safe,
@@ -1765,7 +1783,7 @@ mod tests {
                     &bad,
                     None,
                     |_, _| Ok(String::new()),
-                    |_, _| Err(super::super::HOST),
+                    |_, _| Err(REQUEST_FAILED),
                 ),
                 Err("invalid_request")
             );
@@ -1777,7 +1795,7 @@ mod tests {
                 Some("not-an-oid"),
                 Preference::default(),
                 |_, _| Ok(String::new()),
-                |_, _| Err(super::super::HOST),
+                |_, _| Err(REQUEST_FAILED),
                 is_hex_oid,
                 always_safe,
                 no_redact,
@@ -1790,12 +1808,12 @@ mod tests {
                 &json!({ "path": "short.txt", "oldPath": null, "status": "untracked" }),
                 Some("bogus-encoding"),
                 |_, _| Ok(String::new()),
-                |_, _| Err(super::super::HOST),
+                |_, _| Err(REQUEST_FAILED),
             ),
             Err("invalid_request")
         );
 
-        // Active custom external filter delegates before `cat-file --filters` runs.
+        // Active custom external filter is rejected before `cat-file --filters` runs.
         repo.write("custom.bin", b"hello\n");
         assert_eq!(
             run_wt_mock(
@@ -1823,7 +1841,7 @@ mod tests {
                 },
                 |_root, args| panic!("cat-file must not run when filter is set: {args:?}"),
             ),
-            Err(super::super::HOST)
+            Err(OPERATION_RESTRICTED)
         );
 
         // `filter=lfs` stays native under `GIT_LFS_SKIP_SMUDGE=1` and neutralized repo filters.
@@ -1895,7 +1913,7 @@ mod tests {
                     "--",
                     "big.txt",
                 ] => Ok(attr_unspecified("big.txt")),
-                _ => Err(super::super::HOST),
+                _ => Err(REQUEST_FAILED),
             },
             |_root, args| match args {
                 [
@@ -1911,7 +1929,7 @@ mod tests {
                     "--",
                     "big.txt",
                 ] => Ok(patch_bytes.clone()),
-                _ => Err(super::super::HOST),
+                _ => Err(REQUEST_FAILED),
             },
         )
         .expect("bounded patch fallback");
@@ -1947,13 +1965,13 @@ mod tests {
                     "--",
                     "big.txt",
                 ] => Ok(attr_unspecified("big.txt")),
-                _ => Err(super::super::HOST),
+                _ => Err(REQUEST_FAILED),
             },
             |_root, args| match args {
                 ["--literal-pathspecs", "diff", ..] => {
                     Ok(b"diff --git a/big.txt b/big.txt\nBinary files a/big.txt and b/big.txt differ\n".to_vec())
                 }
-                _ => Err(super::super::HOST),
+                _ => Err(REQUEST_FAILED),
             },
         )
         .expect("late-nul binary");

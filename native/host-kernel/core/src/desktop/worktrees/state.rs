@@ -67,6 +67,7 @@ pub(super) struct AgentDirCopy {
 pub(super) struct StoredWorktree {
     pub(super) path: String,
     pub(super) cwd: Option<String>,
+    pub(super) repo: Option<String>,
     pub(super) branch: String,
     pub(super) base: String,
     pub(super) base_oid: String,
@@ -107,6 +108,7 @@ pub(super) struct SessionRecord {
     pub(super) custom_title: Option<String>,
     pub(super) parent_id: Option<String>,
     pub(super) origin: SessionOrigin,
+    pub(super) bot_id: Option<String>,
     pub(super) bot_visibility: Option<BotWorkVisibility>,
     pub(super) archived_at: Option<u64>,
     pub(super) external_worktree: bool,
@@ -179,6 +181,7 @@ pub(super) struct ProjectRecord {
 pub(super) struct ProfileState {
     pub(super) sessions: Vec<SessionRecord>,
     pub(super) projects: Vec<ProjectRecord>,
+    pub(super) running_sessions: HashSet<String>,
     pub(super) zh_locale: bool,
     pub(super) worktree_root: Option<String>,
 }
@@ -258,6 +261,50 @@ impl ProfileState {
         out
     }
 
+    pub(super) fn worktree_users<'a>(
+        &'a self,
+        worktree_path: &str,
+        is_windows: bool,
+    ) -> Vec<&'a SessionRecord> {
+        let target_key = path_key(worktree_path, is_windows);
+        let mut out = Vec::new();
+        for user in &self.sessions {
+            let Some(wt) = user.worktree.as_ref() else {
+                continue;
+            };
+            if wt.is_unreadable() {
+                continue;
+            }
+            if path_key(&wt.path, is_windows) == target_key {
+                out.push(user);
+            }
+        }
+        out
+    }
+
+    pub(super) fn has_running_worktree_session(
+        &self,
+        target: &SessionRecord,
+        worktree_path: &str,
+        is_windows: bool,
+    ) -> bool {
+        if self.running_sessions.is_empty() {
+            return false;
+        }
+        if self.running_sessions.contains(&target.id) {
+            return true;
+        }
+        let target_key = path_key(worktree_path, is_windows);
+        self.sessions.iter().any(|user| {
+            if !self.running_sessions.contains(&user.id) || self.is_archived(user) {
+                return false;
+            }
+            user.worktree.as_ref().is_some_and(|wt| {
+                !wt.is_unreadable() && path_key(&wt.path, is_windows) == target_key
+            })
+        })
+    }
+
     pub(super) fn find_project(&self, target: &str, is_windows: bool) -> Option<&ProjectRecord> {
         let target_key = path_key(target, is_windows);
         if let Some(found) = self
@@ -299,13 +346,14 @@ pub(super) fn load_profile_state(
         return Ok(ProfileState {
             sessions: Vec::new(),
             projects: Vec::new(),
+            running_sessions: HashSet::new(),
             zh_locale: false,
             worktree_root: None,
         });
     }
 
     if probe_rel_entry(profile, &["update-resume.json"])?.is_some() {
-        return Err("needs_host");
+        return Err("conflict");
     }
 
     let (zh_locale, worktree_root) = load_settings_fields(profile, is_windows)?;
@@ -314,22 +362,25 @@ pub(super) fn load_profile_state(
         return Ok(ProfileState {
             sessions: Vec::new(),
             projects: Vec::new(),
+            running_sessions: HashSet::new(),
             zh_locale,
             worktree_root,
         });
     };
     if !state_meta.is_dir() {
-        return Err("needs_host");
+        return Err("request_failed");
     }
 
     if probe_rel_entry(profile, &["state", "project-move"])?.is_some()
         || probe_rel_entry(profile, &["state", "project-move-request.json"])?.is_some()
-        || probe_rel_entry(profile, &["state", "sessions-unreadable.json"])?.is_some()
     {
-        return Err("needs_host");
+        return Err("conflict");
+    }
+    if probe_rel_entry(profile, &["state", "sessions-unreadable.json"])?.is_some() {
+        return Err("request_failed");
     }
 
-    check_running_sessions(profile)?;
+    let running_sessions = load_running_sessions(profile)?;
 
     let sessions = match read_safe_json(
         profile,
@@ -352,27 +403,45 @@ pub(super) fn load_profile_state(
     Ok(ProfileState {
         sessions,
         projects,
+        running_sessions,
         zh_locale,
         worktree_root,
     })
 }
 
+pub(super) fn bot_shows_work_in_projects(
+    profile: &Path,
+    bot_id: &str,
+) -> Result<bool, &'static str> {
+    if bot_id.is_empty() || bot_id == "." || bot_id == ".." || bot_id.contains(['/', '\\', '\0']) {
+        return Ok(false);
+    }
+    let Some(raw) = read_safe_json(profile, &["bots", bot_id, "bot.json"], MAX_AUX_JSON_BYTES)?
+    else {
+        return Ok(false);
+    };
+    Ok(raw.get("showWorkInProjects").and_then(Value::as_bool) == Some(true))
+}
+
 fn validate_profile_root(profile: &Path) -> Result<bool, &'static str> {
     if profile.as_os_str().is_empty() {
-        return Err("needs_host");
+        return Err("invalid_request");
     }
     if profile.to_str().is_some_and(|s| s.contains('\0')) {
-        return Err("needs_host");
+        return Err("invalid_request");
     }
     match fs::symlink_metadata(profile) {
         Ok(meta) => {
-            if is_symlink_or_reparse(&meta) || !meta.is_dir() {
-                return Err("needs_host");
+            if is_symlink_or_reparse(&meta) {
+                return Err("operation_restricted");
+            }
+            if !meta.is_dir() {
+                return Err("request_failed");
             }
             Ok(true)
         }
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
-        Err(_) => Err("needs_host"),
+        Err(_) => Err("request_failed"),
     }
 }
 
@@ -381,7 +450,7 @@ fn probe_rel_entry(
     segments: &[&str],
 ) -> Result<Option<(PathBuf, fs::Metadata)>, &'static str> {
     if segments.is_empty() {
-        return Err("needs_host");
+        return Err("invalid_request");
     }
     let mut current = profile.to_path_buf();
     for (idx, seg) in segments.iter().enumerate() {
@@ -392,33 +461,36 @@ fn probe_rel_entry(
             || seg.contains('\\')
             || seg.contains('\0')
         {
-            return Err("needs_host");
+            return Err("invalid_request");
         }
         current.push(seg);
         let is_last = idx + 1 == segments.len();
         match fs::symlink_metadata(&current) {
             Ok(meta) => {
                 if is_symlink_or_reparse(&meta) {
-                    return Err("needs_host");
+                    return Err("operation_restricted");
                 }
                 if !is_last {
                     if !meta.is_dir() {
-                        return Err("needs_host");
+                        return Err("request_failed");
                     }
                 } else {
                     return Ok(Some((current, meta)));
                 }
             }
             Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(_) => return Err("needs_host"),
+            Err(_) => return Err("request_failed"),
         }
     }
     Ok(None)
 }
 
 fn open_safe_regular_file(path: &Path, lstat_meta: &fs::Metadata) -> Result<File, &'static str> {
-    if is_symlink_or_reparse(lstat_meta) || !lstat_meta.is_file() {
-        return Err("needs_host");
+    if is_symlink_or_reparse(lstat_meta) {
+        return Err("operation_restricted");
+    }
+    if !lstat_meta.is_file() {
+        return Err("request_failed");
     }
     let mut opts = OpenOptions::new();
     opts.read(true);
@@ -428,16 +500,19 @@ fn open_safe_regular_file(path: &Path, lstat_meta: &fs::Metadata) -> Result<File
         const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
         opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
-    let file = opts.open(path).map_err(|_| "needs_host")?;
-    let opened_meta = file.metadata().map_err(|_| "needs_host")?;
-    if is_symlink_or_reparse(&opened_meta) || !opened_meta.is_file() {
-        return Err("needs_host");
+    let file = opts.open(path).map_err(|_| "request_failed")?;
+    let opened_meta = file.metadata().map_err(|_| "request_failed")?;
+    if is_symlink_or_reparse(&opened_meta) {
+        return Err("operation_restricted");
+    }
+    if !opened_meta.is_file() {
+        return Err("request_failed");
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         if opened_meta.dev() != lstat_meta.dev() || opened_meta.ino() != lstat_meta.ino() {
-            return Err("needs_host");
+            return Err("request_failed");
         }
     }
     Ok(file)
@@ -452,19 +527,19 @@ fn read_safe_json(
         return Ok(None);
     };
     if !meta.is_file() || meta.len() > max_bytes as u64 {
-        return Err("needs_host");
+        return Err("request_failed");
     }
     let file = open_safe_regular_file(&path, &meta)?;
     let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes));
     file.take((max_bytes as u64) + 1)
         .read_to_end(&mut buf)
-        .map_err(|_| "needs_host")?;
+        .map_err(|_| "request_failed")?;
     if buf.len() > max_bytes {
-        return Err("needs_host");
+        return Err("request_failed");
     }
     serde_json::from_slice(&buf)
         .map(Some)
-        .map_err(|_| "needs_host")
+        .map_err(|_| "request_failed")
 }
 
 fn json_safe_nonneg_u64(value: &Value) -> Option<u64> {
@@ -491,11 +566,11 @@ fn load_settings_fields(
     let Some(raw) = read_safe_json(profile, &["settings.json"], MAX_SETTINGS_JSON_BYTES)? else {
         return Ok((false, None));
     };
-    let obj = raw.as_object().ok_or("needs_host")?;
+    let obj = raw.as_object().ok_or("request_failed")?;
     if let Some(v) = obj.get("version") {
-        let ver = json_safe_nonneg_u64(v).ok_or("needs_host")?;
+        let ver = json_safe_nonneg_u64(v).ok_or("request_failed")?;
         if ver > SETTINGS_VERSION {
-            return Err("needs_host");
+            return Err("request_failed");
         }
     }
     let lang = obj
@@ -515,58 +590,68 @@ fn load_settings_fields(
     Ok((zh, worktree_root))
 }
 
-fn check_running_sessions(profile: &Path) -> Result<(), &'static str> {
+fn load_running_sessions(profile: &Path) -> Result<HashSet<String>, &'static str> {
     let Some(raw) = read_safe_json(
         profile,
         &["state", "running-sessions.json"],
         MAX_AUX_JSON_BYTES,
     )?
     else {
-        return Ok(());
+        return Ok(HashSet::new());
     };
-    let obj = raw.as_object().ok_or("needs_host")?;
+    let obj = raw.as_object().ok_or("request_failed")?;
     if obj.get("version").and_then(json_safe_nonneg_u64) != Some(RUNNING_SESSIONS_VERSION) {
-        return Err("needs_host");
+        return Err("request_failed");
     }
     let sessions = obj
         .get("sessions")
         .and_then(Value::as_array)
-        .ok_or("needs_host")?;
-    if !sessions.is_empty() {
-        return Err("needs_host");
+        .ok_or("request_failed")?;
+    let mut ids = HashSet::with_capacity(sessions.len());
+    for entry in sessions {
+        if let Some(id) = entry.as_str().filter(|s| !s.is_empty()) {
+            ids.insert(id.to_owned());
+        } else if let Some(id) = entry
+            .as_object()
+            .and_then(|o| o.get("sessionId"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            ids.insert(id.to_owned());
+        }
     }
-    Ok(())
+    Ok(ids)
 }
 
 fn parse_sessions_file(raw: &Value) -> Result<Vec<SessionRecord>, &'static str> {
-    let obj = raw.as_object().ok_or("needs_host")?;
+    let obj = raw.as_object().ok_or("request_failed")?;
     if obj.get("version").and_then(json_safe_nonneg_u64) != Some(SESSIONS_VERSION) {
-        return Err("needs_host");
+        return Err("request_failed");
     }
     let list = obj
         .get("sessions")
         .and_then(Value::as_array)
-        .ok_or("needs_host")?;
+        .ok_or("request_failed")?;
     if list.len() > MAX_SESSIONS {
-        return Err("needs_host");
+        return Err("request_failed");
     }
 
     let mut seen_ids = HashSet::with_capacity(list.len());
     let mut sessions = Vec::with_capacity(list.len());
     for item in list {
-        let rec = item.as_object().ok_or("needs_host")?;
+        let rec = item.as_object().ok_or("request_failed")?;
         let id = rec
             .get("id")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
-            .ok_or("needs_host")?;
+            .ok_or("request_failed")?;
         if !seen_ids.insert(id.to_owned()) {
-            return Err("needs_host");
+            return Err("request_failed");
         }
         let project_path = rec
             .get("projectPath")
             .and_then(Value::as_str)
-            .ok_or("needs_host")?;
+            .ok_or("request_failed")?;
         let project_owner = rec
             .get("projectOwner")
             .and_then(Value::as_str)
@@ -575,7 +660,7 @@ fn parse_sessions_file(raw: &Value) -> Result<Vec<SessionRecord>, &'static str> 
         let title = match rec.get("title") {
             Some(Value::Null) => None,
             Some(Value::String(s)) => Some(s.clone()),
-            _ => return Err("needs_host"),
+            _ => return Err("request_failed"),
         };
         let custom_title = rec
             .get("customTitle")
@@ -584,7 +669,7 @@ fn parse_sessions_file(raw: &Value) -> Result<Vec<SessionRecord>, &'static str> 
         let parent_id = match rec.get("parentId") {
             Some(Value::Null) => None,
             Some(Value::String(s)) => Some(s.clone()),
-            _ => return Err("needs_host"),
+            _ => return Err("request_failed"),
         };
         let raw_origin = match rec.get("origin").and_then(Value::as_str) {
             Some("user") => SessionOrigin::User,
@@ -593,7 +678,7 @@ fn parse_sessions_file(raw: &Value) -> Result<Vec<SessionRecord>, &'static str> 
             Some("task") => SessionOrigin::Task,
             Some("bot_main") => SessionOrigin::BotMain,
             Some("bot_work") => SessionOrigin::BotWork,
-            _ => return Err("needs_host"),
+            _ => return Err("request_failed"),
         };
         let has_task = rec.get("task").and_then(Value::as_object).is_some_and(|t| {
             t.get("taskId").and_then(Value::as_str).is_some()
@@ -604,6 +689,16 @@ fn parse_sessions_file(raw: &Value) -> Result<Vec<SessionRecord>, &'static str> 
             SessionOrigin::Task
         } else {
             raw_origin
+        };
+        let bot_id = if origin == SessionOrigin::BotWork {
+            rec.get("bot")
+                .and_then(Value::as_object)
+                .and_then(|b| b.get("botId"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        } else {
+            None
         };
         let bot_visibility = if origin == SessionOrigin::BotWork {
             match rec
@@ -621,7 +716,7 @@ fn parse_sessions_file(raw: &Value) -> Result<Vec<SessionRecord>, &'static str> 
         };
         let archived_at = match rec.get("archivedAt") {
             None | Some(Value::Null) => None,
-            Some(v) => Some(json_safe_nonneg_u64(v).ok_or("needs_host")?),
+            Some(v) => Some(json_safe_nonneg_u64(v).ok_or("request_failed")?),
         };
         let external_worktree = rec.get("externalWorktree").and_then(Value::as_bool) == Some(true);
         let worktree = parse_worktree(rec.get("worktree"));
@@ -634,6 +729,7 @@ fn parse_sessions_file(raw: &Value) -> Result<Vec<SessionRecord>, &'static str> 
             custom_title,
             parent_id,
             origin,
+            bot_id,
             bot_visibility,
             archived_at,
             external_worktree,
@@ -652,6 +748,7 @@ fn unreadable_worktree() -> StoredWorktree {
     StoredWorktree {
         path: String::new(),
         cwd: None,
+        repo: None,
         branch: String::new(),
         base: String::new(),
         base_oid: String::new(),
@@ -699,6 +796,11 @@ fn parse_worktree(value: Option<&Value>) -> Option<StoredWorktree> {
         return Some(unreadable_worktree());
     }
     let cwd = match rec.get("cwd") {
+        None => None,
+        Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+        _ => return Some(unreadable_worktree()),
+    };
+    let repo = match rec.get("repo") {
         None => None,
         Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
         _ => return Some(unreadable_worktree()),
@@ -782,6 +884,7 @@ fn parse_worktree(value: Option<&Value>) -> Option<StoredWorktree> {
     Some(StoredWorktree {
         path: path.to_owned(),
         cwd,
+        repo,
         branch: branch.to_owned(),
         base: base.to_owned(),
         base_oid: base_oid.to_owned(),
@@ -795,29 +898,29 @@ fn parse_worktree(value: Option<&Value>) -> Option<StoredWorktree> {
 }
 
 fn parse_projects_file(raw: &Value, is_windows: bool) -> Result<Vec<ProjectRecord>, &'static str> {
-    let obj = raw.as_object().ok_or("needs_host")?;
+    let obj = raw.as_object().ok_or("request_failed")?;
     if obj.get("version").and_then(json_safe_nonneg_u64) != Some(PROJECTS_VERSION) {
-        return Err("needs_host");
+        return Err("request_failed");
     }
     let list = obj
         .get("projects")
         .and_then(Value::as_array)
-        .ok_or("needs_host")?;
+        .ok_or("request_failed")?;
     if list.len() > MAX_PROJECTS {
-        return Err("needs_host");
+        return Err("request_failed");
     }
 
     let mut seen_keys = HashSet::with_capacity(list.len());
     let mut records = Vec::with_capacity(list.len());
     for item in list {
-        let rec = item.as_object().ok_or("needs_host")?;
+        let rec = item.as_object().ok_or("request_failed")?;
         let path_str = rec
             .get("path")
             .and_then(Value::as_str)
-            .ok_or("needs_host")?;
+            .ok_or("request_failed")?;
         rec.get("name")
             .and_then(Value::as_str)
-            .ok_or("needs_host")?;
+            .ok_or("request_failed")?;
         if rec.get("addedAt").and_then(json_time_f64).is_none()
             || rec.get("lastOpenedAt").and_then(json_time_f64).is_none()
             || path_str.is_empty()
@@ -825,17 +928,17 @@ fn parse_projects_file(raw: &Value, is_windows: bool) -> Result<Vec<ProjectRecor
             || has_control_char(path_str)
             || !is_absolute_for_platform(path_str, is_windows)
         {
-            return Err("needs_host");
+            return Err("request_failed");
         }
         let key = path_key(path_str, is_windows);
         if !seen_keys.insert(key.clone()) {
-            return Err("needs_host");
+            return Err("request_failed");
         }
         let archived = match rec.get("archivedAt") {
             None | Some(Value::Null) => false,
             Some(v) => {
                 if json_time_f64(v).is_none() {
-                    return Err("needs_host");
+                    return Err("request_failed");
                 }
                 true
             }
@@ -1020,7 +1123,7 @@ fn read_sessions_bytes(profile: &Path) -> Result<Option<Vec<u8>>, &'static str> 
 /// `worktree.path` matches `worktree_path`, preserving all other fields and sessions verbatim.
 ///
 /// Serializes against concurrent session management writes via `catalog::session_write_guard()`
-/// strictly around the read-modify-CAS-rename transaction. Never returns `Err("needs_host")`.
+/// strictly around the read-modify-CAS-rename transaction.
 pub(super) fn update_worktree_sessions<F>(
     profile: &Path,
     worktree_path: &str,

@@ -2,10 +2,10 @@
 //! `revert`, `continueOperation`, and `abortOperation`.
 
 use super::{
-    Deps, HOST, INVALID_REQUEST, MAX_BRANCH_LENGTH, MAX_COMMIT_ACTION_OIDS, MAX_TAG_MESSAGE_U16,
-    MAX_TAG_NAME_LENGTH, OPERATION_RESTRICTED, check_matching_repo_pair,
-    check_matching_writable_pair, check_optional_confirmed, parse_repo_status, utf16_len,
-    valid_oid, valid_ref_name,
+    CONFLICT, Deps, INVALID_REQUEST, MAX_BRANCH_LENGTH, MAX_COMMIT_ACTION_OIDS,
+    MAX_TAG_MESSAGE_U16, MAX_TAG_NAME_LENGTH, NOT_FOUND, OPERATION_RESTRICTED, REQUEST_FAILED,
+    check_matching_repo_pair, check_matching_writable_pair, check_optional_confirmed,
+    parse_repo_status, utf16_len, valid_oid, valid_ref_name,
 };
 use serde_json::Value;
 use std::collections::HashSet;
@@ -55,7 +55,7 @@ pub(super) fn prepare_create_branch(
     )?;
     let existing = parse_ref_names(&refs_out, HEADS_PREFIX)?;
     if existing.iter().any(|name| has_ref_conflict(name, branch)) {
-        return Err(HOST);
+        return Err(CONFLICT);
     }
 
     let args = if checkout {
@@ -120,7 +120,7 @@ pub(super) fn prepare_create_tag(
     )?;
     let existing = parse_ref_names(&refs_out, TAGS_PREFIX)?;
     if existing.iter().any(|item| has_ref_conflict(item, name)) {
-        return Err(HOST);
+        return Err(CONFLICT);
     }
 
     match message {
@@ -308,10 +308,16 @@ fn parse_commit_action_oids<'a>(
 
 fn resolve_commit_oid(root: &Path, raw: &str, deps: &Deps<'_>) -> Result<String, &'static str> {
     let spec = format!("{raw}^{{commit}}");
-    let out = (deps.run)(root, &["rev-parse", "--verify", "--quiet", &spec])?;
+    let out = (deps.run)(root, &["rev-parse", "--verify", "--quiet", &spec]).map_err(|err| {
+        if err == REQUEST_FAILED {
+            NOT_FOUND
+        } else {
+            err
+        }
+    })?;
     let resolved = out.trim().to_ascii_lowercase();
     if !valid_oid(&resolved, deps.is_oid) {
-        return Err(HOST);
+        return Err(REQUEST_FAILED);
     }
     Ok(resolved)
 }
@@ -336,7 +342,7 @@ fn read_commit_parents(
     for tok in out.split_whitespace() {
         let lower = tok.to_ascii_lowercase();
         if !valid_oid(&lower, deps.is_oid) {
-            return Err(HOST);
+            return Err(REQUEST_FAILED);
         }
         parents.push(lower);
     }
@@ -435,7 +441,7 @@ fn check_operation_head(
     let git_dir_str = git_dir_raw.trim_end_matches(['\r', '\n']);
     let git_dir = Path::new(git_dir_str);
     if git_dir_str.is_empty() || !git_dir.is_absolute() {
-        return Err(HOST);
+        return Err(REQUEST_FAILED);
     }
     if super::super::status::read_operation(git_dir, head)? != Some(kind) {
         return Err(OPERATION_RESTRICTED);
@@ -448,7 +454,7 @@ fn parse_ref_names<'a>(output: &'a str, prefix: &str) -> Result<Vec<&'a str>, &'
         return Ok(Vec::new());
     }
     if !output.ends_with("\0\n") && !output.ends_with("\0\r\n") {
-        return Err(HOST);
+        return Err(REQUEST_FAILED);
     }
     let mut parts = output.split('\0');
     let mut refs = Vec::new();
@@ -456,7 +462,7 @@ fn parse_ref_names<'a>(output: &'a str, prefix: &str) -> Result<Vec<&'a str>, &'
         let refname = raw.trim_start_matches(['\r', '\n']);
         if refname.is_empty() {
             return if parts.next().is_some() {
-                Err(HOST)
+                Err(REQUEST_FAILED)
             } else {
                 Ok(refs)
             };
@@ -464,7 +470,7 @@ fn parse_ref_names<'a>(output: &'a str, prefix: &str) -> Result<Vec<&'a str>, &'
         let name = refname
             .strip_prefix(prefix)
             .filter(|n| !n.is_empty())
-            .ok_or(HOST)?;
+            .ok_or(REQUEST_FAILED)?;
         refs.push(name);
     }
     Ok(refs)

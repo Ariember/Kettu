@@ -1,5 +1,4 @@
-//! Native local Git stash listing and pure write planning for a normal
-//! single-root checkout.
+//! Native local Git stash listing and pure write planning.
 //!
 //! Mirrors `'stashes'`, `'stashPush'`, `'stashApply'`, `'stashPop'`, and
 //! `'stashDrop'` in `native/desktop/preview/live-git.ts` and
@@ -11,9 +10,9 @@ use serde_json::{Map, Value, json};
 use std::collections::HashSet;
 use std::path::Path;
 
-const NEEDS_HOST: &str = "needs_host";
 const INVALID_REQUEST: &str = "invalid_request";
 const OPERATION_RESTRICTED: &str = "operation_restricted";
+const REQUEST_FAILED: &str = "request_failed";
 const MAX_STASH_ENTRIES: usize = 200;
 const MAX_STASH_MESSAGE_LENGTH: usize = 500;
 const LIST_BUDGET: isize = 512 * 1024;
@@ -70,7 +69,7 @@ where
     S: Fn(&str) -> bool,
 {
     if !root.is_absolute() {
-        return Err(NEEDS_HOST);
+        return Err(OPERATION_RESTRICTED);
     }
     let output = run_git(root, STASH_LIST_ARGS)?;
     let records = parse_stash_records(&output)?;
@@ -83,13 +82,13 @@ where
                 .chars()
                 .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
             {
-                return Err(NEEDS_HOST);
+                return Err(REQUEST_FAILED);
             }
             Ok(redact(text))
         } else if is_safe(text) {
             Ok(text.to_owned())
         } else {
-            Err(NEEDS_HOST)
+            Err(REQUEST_FAILED)
         }
     };
 
@@ -141,7 +140,7 @@ where
         "stashPush" | "stashApply" | "stashPop" | "stashDrop"
     ) || obj.contains_key("handle")
     {
-        return Err(NEEDS_HOST);
+        return Err(INVALID_REQUEST);
     }
 
     if action == "stashPush" {
@@ -209,7 +208,7 @@ where
     }
     let head_oid = validate_status_pair(root, snapshot, fresh, is_drop)?;
     if !is_drop && head_oid.is_none() {
-        return Err(NEEDS_HOST);
+        return Err(OPERATION_RESTRICTED);
     }
     let live = run_git(root, STASH_LIST_ARGS)?;
     let records = parse_stash_records(&live)?;
@@ -239,11 +238,11 @@ fn parse_stash_records(output: &str) -> Result<Vec<(u64, &str, &str, &str, &str)
         let (Some(stash_ref), Some(oid), Some(time_raw)) =
             (parts.next(), parts.next(), parts.next())
         else {
-            return Err(NEEDS_HOST);
+            return Err(REQUEST_FAILED);
         };
-        let index = parse_stash_ref_index(stash_ref).ok_or(NEEDS_HOST)?;
+        let index = parse_stash_ref_index(stash_ref).ok_or(REQUEST_FAILED)?;
         if !is_lowercase_oid(oid) || !seen.insert(stash_ref) {
-            return Err(NEEDS_HOST);
+            return Err(REQUEST_FAILED);
         }
         out.push((index, stash_ref, oid, time_raw, parts.next().unwrap_or("")));
     }
@@ -308,36 +307,31 @@ fn opt_str<'a>(obj: &'a Map<String, Value>, k: &str) -> Result<Option<&'a str>, 
     match obj.get(k) {
         Some(Value::Null) => Ok(None),
         Some(Value::String(s)) => Ok(Some(s.as_str())),
-        _ => Err(NEEDS_HOST),
+        _ => Err(REQUEST_FAILED),
     }
 }
 
 fn parse_status(val: &Value) -> Result<(Option<&str>, Option<&str>, bool, bool), &'static str> {
-    let obj = val.as_object().ok_or(NEEDS_HOST)?;
+    let obj = val.as_object().ok_or(REQUEST_FAILED)?;
     match obj.get("kind").and_then(Value::as_str) {
         Some("repo") => {}
         Some("empty" | "stale") => return Err(OPERATION_RESTRICTED),
-        _ => return Err(NEEDS_HOST),
-    }
-    if obj.contains_key("workspacePrefix")
-        && !matches!(opt_str(obj, "workspacePrefix")?, None | Some(""))
-    {
-        return Err(NEEDS_HOST);
+        _ => return Err(REQUEST_FAILED),
     }
     let oid = opt_str(obj, "oid")?;
     if oid.is_some_and(|s| !is_lowercase_oid(s)) {
-        return Err(NEEDS_HOST);
+        return Err(REQUEST_FAILED);
     }
     let branch = opt_str(obj, "branch")?;
     let detached = obj
         .get("detached")
         .and_then(Value::as_bool)
-        .ok_or(NEEDS_HOST)?;
+        .ok_or(REQUEST_FAILED)?;
     let op_active = opt_str(obj, "operation")?.is_some();
     let conflicts = obj
         .get("conflicts")
         .and_then(Value::as_u64)
-        .ok_or(NEEDS_HOST)?;
+        .ok_or(REQUEST_FAILED)?;
     Ok((oid, branch, detached, op_active || conflicts != 0))
 }
 
@@ -348,7 +342,7 @@ fn validate_status_pair<'a>(
     allow_blocked: bool,
 ) -> Result<Option<&'a str>, &'static str> {
     if !root.is_absolute() {
-        return Err(NEEDS_HOST);
+        return Err(OPERATION_RESTRICTED);
     }
     let (s_oid, s_br, s_det, s_blk) = parse_status(snapshot)?;
     let (f_oid, f_br, f_det, f_blk) = parse_status(fresh)?;
@@ -362,11 +356,11 @@ fn has_stashable_changes(status: &Value, include_untracked: bool) -> Result<bool
     let tracked = status
         .get("tracked")
         .and_then(Value::as_u64)
-        .ok_or(NEEDS_HOST)?;
+        .ok_or(REQUEST_FAILED)?;
     let untracked = status
         .get("untracked")
         .and_then(Value::as_u64)
-        .ok_or(NEEDS_HOST)?;
+        .ok_or(REQUEST_FAILED)?;
     Ok(tracked > 0 || (include_untracked && untracked > 0))
 }
 
@@ -381,7 +375,7 @@ fn listed_matches(
     let entries = listed
         .get("entries")
         .and_then(Value::as_array)
-        .ok_or(NEEDS_HOST)?;
+        .ok_or(REQUEST_FAILED)?;
     let mut matches = 0usize;
     for entry in entries {
         if entry.get("ref").and_then(Value::as_str) == Some(req_ref) {
@@ -496,10 +490,13 @@ mod tests {
         assert_eq!(data["entries"][2]["message"], "Manual stash");
         assert_eq!(
             list_with(root(), |_, _| Ok(raw), |_| false),
-            Err(NEEDS_HOST)
+            Err(REQUEST_FAILED)
         );
         let bad = format!("stash@{{01}}\x1f{}\x1f1\x1fbad\0", oid('a'));
-        assert_eq!(list_with(root(), |_, _| Ok(bad), |_| true), Err(NEEDS_HOST));
+        assert_eq!(
+            list_with(root(), |_, _| Ok(bad), |_| true),
+            Err(REQUEST_FAILED)
+        );
     }
 
     #[test]
@@ -512,7 +509,7 @@ mod tests {
             &st,
             &st,
             None,
-            |_, _| Err(NEEDS_HOST),
+            |_, _| Err(REQUEST_FAILED),
             |_| true,
         ));
         assert_eq!(
@@ -535,7 +532,7 @@ mod tests {
                 &st,
                 &st,
                 None,
-                |_, _| Err(NEEDS_HOST),
+                |_, _| Err(REQUEST_FAILED),
                 |_| true
             ))
             .args,
@@ -594,7 +591,7 @@ mod tests {
                 |_, _| Ok(String::new()),
                 |_| true
             )),
-            NEEDS_HOST
+            INVALID_REQUEST
         );
     }
 

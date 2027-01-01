@@ -13,7 +13,7 @@ use std::io::Read;
 use std::path::Path;
 
 use super::{
-    CanonicalRoot, HOST, INVALID_REQUEST, REQUEST_FAILED, has_workspace_prefix, is_gone_error,
+    CanonicalRoot, INVALID_REQUEST, OPERATION_RESTRICTED, REQUEST_FAILED, is_gone_error,
     is_symlink_or_reparse, trim_js, utf16_len, valid_path, validate_repo_root,
     verify_confined_segments,
 };
@@ -47,20 +47,17 @@ where
     check_fields(data, &["paths"], &[])?;
     let req_paths = parse_requested_paths(data.get("paths"), safe_text)?;
 
-    let st = status.as_object().ok_or(HOST)?;
+    let st = status.as_object().ok_or(REQUEST_FAILED)?;
     match st.get("kind").and_then(Value::as_str) {
         Some("repo") => {}
         // Non-repo pane has an empty authorized file list, so any non-empty request is invalid.
         Some("empty") => return Err(INVALID_REQUEST),
-        _ => return Err(HOST),
-    }
-    if has_workspace_prefix(st)? {
-        return Err(HOST);
+        _ => return Err(REQUEST_FAILED),
     }
     match st.get("oid") {
         Some(Value::Null) => {}
         Some(Value::String(oid)) if is_oid(oid) => {}
-        _ => return Err(HOST),
+        _ => return Err(REQUEST_FAILED),
     }
     authorize_paths(st, &req_paths)?;
 
@@ -74,7 +71,7 @@ where
                 .as_deref()
                 .is_some_and(|old| !valid_path(old, safe_text))
         {
-            return Err(HOST);
+            return Err(OPERATION_RESTRICTED);
         }
     }
 
@@ -141,12 +138,21 @@ fn authorize_paths(
     status: &serde_json::Map<String, Value>,
     req_paths: &[&str],
 ) -> Result<(), &'static str> {
-    let files = status.get("files").and_then(Value::as_array).ok_or(HOST)?;
+    let files = status
+        .get("files")
+        .and_then(Value::as_array)
+        .ok_or(REQUEST_FAILED)?;
     let mut allowed = HashSet::with_capacity(files.len());
     for item in files {
-        let obj = item.as_object().ok_or(HOST)?;
-        let path = obj.get("path").and_then(Value::as_str).ok_or(HOST)?;
-        let st = obj.get("status").and_then(Value::as_str).ok_or(HOST)?;
+        let obj = item.as_object().ok_or(REQUEST_FAILED)?;
+        let path = obj
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or(REQUEST_FAILED)?;
+        let st = obj
+            .get("status")
+            .and_then(Value::as_str)
+            .ok_or(REQUEST_FAILED)?;
         if st != "conflicted" {
             allowed.insert(path);
         }
@@ -181,7 +187,7 @@ where
     )?;
     let snap = parse_status_snapshot(&porcelain, None);
     if snap.status.oid.as_deref().is_some_and(|oid| !is_oid(oid)) {
-        return Err(HOST);
+        return Err(REQUEST_FAILED);
     }
     let unborn = snap.status.oid.is_none();
 
@@ -326,7 +332,7 @@ fn open_confined_regular_file(
             .iter()
             .any(|s| s.is_empty() || *s == "." || *s == "..")
     {
-        return Err(HOST);
+        return Err(OPERATION_RESTRICTED);
     }
     let mut current = canon_root.path.clone();
     for (idx, seg) in segments.iter().enumerate() {
@@ -334,34 +340,38 @@ fn open_confined_regular_file(
         let meta = match fs::symlink_metadata(&current) {
             Ok(meta) => meta,
             Err(err) if is_gone_error(&err) => return Ok(None),
-            Err(_) => return Err(HOST),
+            Err(_) => return Err(REQUEST_FAILED),
         };
         if is_symlink_or_reparse(&meta) {
-            return Err(HOST);
+            return Err(OPERATION_RESTRICTED);
         }
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
             if meta.dev() != canon_root.dev {
-                return Err(HOST);
+                return Err(OPERATION_RESTRICTED);
             }
         }
         if idx + 1 < segments.len() {
             if meta.is_dir() {
                 continue;
             }
-            return if meta.is_file() { Ok(None) } else { Err(HOST) };
+            return if meta.is_file() {
+                Ok(None)
+            } else {
+                Err(OPERATION_RESTRICTED)
+            };
         }
         if meta.is_dir() {
-            return Err(HOST);
+            return Err(OPERATION_RESTRICTED);
         }
         if !meta.is_file() {
-            return Err(HOST);
+            return Err(OPERATION_RESTRICTED);
         }
 
-        let canonical = fs::canonicalize(&current).map_err(|_| HOST)?;
+        let canonical = fs::canonicalize(&current).map_err(|_| REQUEST_FAILED)?;
         if !verify_confined_segments(&canon_root.path, &canonical, &segments) {
-            return Err(HOST);
+            return Err(OPERATION_RESTRICTED);
         }
 
         let mut opts = OpenOptions::new();
@@ -379,22 +389,22 @@ fn open_confined_regular_file(
         let file = match opts.open(&canonical) {
             Ok(f) => f,
             Err(err) if is_gone_error(&err) => return Ok(None),
-            Err(_) => return Err(HOST),
+            Err(_) => return Err(REQUEST_FAILED),
         };
-        let post = file.metadata().map_err(|_| HOST)?;
+        let post = file.metadata().map_err(|_| REQUEST_FAILED)?;
         if is_symlink_or_reparse(&post) || !post.is_file() {
-            return Err(HOST);
+            return Err(OPERATION_RESTRICTED);
         }
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
             if post.dev() != meta.dev() || post.ino() != meta.ino() || post.nlink() > 1 {
-                return Err(HOST);
+                return Err(OPERATION_RESTRICTED);
             }
         }
         return Ok(Some((file, post)));
     }
-    Err(HOST)
+    Err(REQUEST_FAILED)
 }
 
 fn count_untracked_lines(canon_root: &CanonicalRoot, rel: &str) -> Option<u64> {
@@ -420,9 +430,19 @@ fn count_untracked_lines(canon_root: &CanonicalRoot, rel: &str) -> Option<u64> {
     Some(lines)
 }
 
-fn has_utf16_bom(bytes: &[u8]) -> bool {
-    bytes.len() >= 2
-        && ((bytes[0] == 0xff && bytes[1] == 0xfe) || (bytes[0] == 0xfe && bytes[1] == 0xff))
+fn decode_fresh_text(bytes: &[u8]) -> Option<String> {
+    if bytes.len() >= 2 && bytes[0] == 0xff && bytes[1] == 0xfe {
+        let (cow, _, _) = encoding_rs::UTF_16LE.decode(&bytes[2..]);
+        return Some(cow.into_owned());
+    }
+    if bytes.len() >= 2 && bytes[0] == 0xfe && bytes[1] == 0xff {
+        let (cow, _, _) = encoding_rs::UTF_16BE.decode(&bytes[2..]);
+        return Some(cow.into_owned());
+    }
+    if bytes[..bytes.len().min(BINARY_SNIFF_BYTES)].contains(&0) {
+        return None;
+    }
+    Some(String::from_utf8_lossy(bytes).into_owned())
 }
 
 fn read_fresh_diff(canon_root: &CanonicalRoot, rel: &str) -> Result<String, &'static str> {
@@ -433,37 +453,17 @@ fn read_fresh_diff(canon_root: &CanonicalRoot, rel: &str) -> Result<String, &'st
     if meta.len() == 0 {
         return Ok(String::new());
     }
-    if meta.len() > DIFF_SIDE_LIMIT {
-        let mut probe = Vec::with_capacity(BINARY_SNIFF_BYTES);
-        file.take(BINARY_SNIFF_BYTES as u64)
-            .read_to_end(&mut probe)
-            .map_err(|_| HOST)?;
-        if has_utf16_bom(&probe) {
-            return Err(HOST);
-        }
-        if probe.contains(&0) {
-            return Ok(format_binary_fresh_diff(rel));
-        }
-        return Err(HOST);
-    }
-
-    let mut bytes = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
-    file.take(DIFF_SIDE_LIMIT + 1)
+    let read_limit = meta.len().min(64 * 1024);
+    let mut bytes = Vec::with_capacity(read_limit as usize);
+    file.take(read_limit)
         .read_to_end(&mut bytes)
-        .map_err(|_| HOST)?;
+        .map_err(|_| REQUEST_FAILED)?;
     if bytes.is_empty() {
         return Ok(String::new());
     }
-    if bytes.len() as u64 > DIFF_SIDE_LIMIT {
-        return Err(HOST);
-    }
-    if has_utf16_bom(&bytes) {
-        return Err(HOST);
-    }
-    if bytes[..bytes.len().min(BINARY_SNIFF_BYTES)].contains(&0) {
+    let Some(text) = decode_fresh_text(&bytes) else {
         return Ok(format_binary_fresh_diff(rel));
-    }
-    let text = String::from_utf8(bytes).map_err(|_| HOST)?;
+    };
 
     #[cfg(unix)]
     let mode = {
@@ -562,20 +562,25 @@ where
         args.extend(["check-attr", "-z", "filter", "working-tree-encoding", "--"]);
         args.extend_from_slice(chunk);
         let raw = run_git(root, &args)?;
-        let fields: Vec<&str> = raw.strip_suffix('\0').ok_or(HOST)?.split('\0').collect();
+        let fields: Vec<&str> = raw
+            .strip_suffix('\0')
+            .ok_or(REQUEST_FAILED)?
+            .split('\0')
+            .collect();
         if fields.len() != chunk.len() * 6 {
-            return Err(HOST);
+            return Err(REQUEST_FAILED);
         }
         for (i, &expected_path) in chunk.iter().enumerate() {
             let base = i * 6;
             if fields[base] != expected_path
                 || fields[base + 1] != "filter"
-                || !matches!(fields[base + 2], "unspecified" | "unset")
                 || fields[base + 3] != expected_path
                 || fields[base + 4] != "working-tree-encoding"
-                || !matches!(fields[base + 5], "unspecified" | "unset")
             {
-                return Err(HOST);
+                return Err(REQUEST_FAILED);
+            }
+            if !matches!(fields[base + 2], "unspecified" | "unset" | "lfs") {
+                return Err(OPERATION_RESTRICTED);
             }
         }
     }
@@ -616,7 +621,7 @@ where
         return Ok((recent, Vec::new()));
     }
     if email.chars().any(char::is_control) {
-        return Err(HOST);
+        return Ok((recent, Vec::new()));
     }
 
     let author_arg = format!("--author={email}");
@@ -697,6 +702,7 @@ fn clip_diff(diff: &str, limit: usize) -> String {
 
 struct SelectedPaths<'a> {
     exact: HashSet<&'a str>,
+    list: Vec<&'a str>,
     folded_ascii: HashMap<String, Vec<&'a str>>,
     has_non_ascii: bool,
 }
@@ -704,6 +710,7 @@ struct SelectedPaths<'a> {
 impl<'a> SelectedPaths<'a> {
     fn from_files(files: &'a [ChangedFile]) -> Self {
         let mut exact = HashSet::new();
+        let mut list = Vec::new();
         let mut folded_ascii: HashMap<String, Vec<&'a str>> = HashMap::new();
         let mut has_non_ascii = false;
         for file in files {
@@ -711,7 +718,9 @@ impl<'a> SelectedPaths<'a> {
                 continue;
             }
             let p = file.path.as_str();
-            exact.insert(p);
+            if exact.insert(p) {
+                list.push(p);
+            }
             if p.is_ascii() {
                 folded_ascii
                     .entry(p.to_ascii_lowercase())
@@ -723,6 +732,7 @@ impl<'a> SelectedPaths<'a> {
         }
         Self {
             exact,
+            list,
             folded_ascii,
             has_non_ascii,
         }
@@ -742,7 +752,7 @@ fn assert_rename_old_paths_safe(
     }
     let selected = SelectedPaths::from_files(files);
     for file in renamed {
-        let old_path = file.old_path.as_deref().ok_or(HOST)?;
+        let old_path = file.old_path.as_deref().ok_or(REQUEST_FAILED)?;
         inspect_target_occupancy(&canon_root.path, old_path, &selected)?;
     }
     Ok(())
@@ -759,7 +769,7 @@ fn inspect_target_occupancy(
             .iter()
             .any(|s| s.is_empty() || *s == "." || *s == "..")
     {
-        return Err(HOST);
+        return Err(OPERATION_RESTRICTED);
     }
     let mut full = root.to_path_buf();
     for (idx, seg) in segments.iter().enumerate() {
@@ -767,7 +777,7 @@ fn inspect_target_occupancy(
         let meta = match fs::symlink_metadata(&full) {
             Ok(meta) => meta,
             Err(err) if is_gone_error(&err) => break,
-            Err(_) => return Err(HOST),
+            Err(_) => return Err(REQUEST_FAILED),
         };
         let rel = segments[..=idx].join("/");
         if idx + 1 < segments.len() {
@@ -801,16 +811,16 @@ fn has_unselected_descendant(
     visited: &mut usize,
 ) -> Result<bool, &'static str> {
     if depth >= MAX_RENAME_DIR_DEPTH {
-        return Err(HOST);
+        return Err(OPERATION_RESTRICTED);
     }
     let mut dir_path = root.to_path_buf();
     for seg in dir_rel.split('/') {
         dir_path.push(seg);
     }
     let entries: Vec<fs::DirEntry> = fs::read_dir(&dir_path)
-        .map_err(|_| HOST)?
+        .map_err(|_| REQUEST_FAILED)?
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| HOST)?;
+        .map_err(|_| REQUEST_FAILED)?;
     // Empty directories cannot appear in git status, so they are never covered by selected files.
     if entries.is_empty() {
         return Ok(true);
@@ -818,11 +828,14 @@ fn has_unselected_descendant(
     for entry in entries {
         *visited += 1;
         if *visited > MAX_RENAME_DIR_ENTRIES {
-            return Err(HOST);
+            return Err(OPERATION_RESTRICTED);
         }
-        let name = entry.file_name().into_string().map_err(|_| HOST)?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| OPERATION_RESTRICTED)?;
         let child_rel = format!("{dir_rel}/{name}");
-        let meta = fs::symlink_metadata(entry.path()).map_err(|_| HOST)?;
+        let meta = fs::symlink_metadata(entry.path()).map_err(|_| REQUEST_FAILED)?;
         if meta.is_dir() && !is_symlink_or_reparse(&meta) {
             if has_unselected_descendant(root, &child_rel, selected, depth + 1, visited)? {
                 return Ok(true);
@@ -843,7 +856,12 @@ fn is_path_selected(
         return Ok(true);
     }
     if !candidate_rel.is_ascii() || selected.has_non_ascii {
-        return Err(HOST);
+        for &alias in &selected.list {
+            if is_same_directory_entry(root, candidate_rel, alias)? {
+                return Ok(true);
+            }
+        }
+        return Ok(false);
     }
     let Some(aliases) = selected
         .folded_ascii
@@ -978,11 +996,11 @@ mod tests {
                 .env("GIT_COMMITTER_EMAIL", "me@example.com")
                 .env("LC_ALL", "C")
                 .output()
-                .map_err(|_| HOST)?;
+                .map_err(|_| REQUEST_FAILED)?;
             if !out.status.success() {
-                return Err(HOST);
+                return Err(REQUEST_FAILED);
             }
-            String::from_utf8(out.stdout).map_err(|_| HOST)
+            String::from_utf8(out.stdout).map_err(|_| REQUEST_FAILED)
         }
 
         fn git_ok(&self, args: &[&str]) -> String {
@@ -1054,7 +1072,7 @@ mod tests {
     }
 
     #[test]
-    fn enforces_authorization_validation_and_delegates_special_encoding() {
+    fn enforces_authorization_validation_and_handles_special_encoding() {
         let repo = TempRepo::new("auth");
         repo.init_bare_marker();
         repo.write("ok.txt", b"hello\n");
@@ -1088,7 +1106,7 @@ mod tests {
                     &repo.dir,
                     &status,
                     &req,
-                    &|_, _| Err(HOST),
+                    &|_, _| Err(REQUEST_FAILED),
                     &safe_ok,
                     &test_fields,
                     &test_is_oid
@@ -1097,7 +1115,7 @@ mod tests {
             );
         }
 
-        // Non-UTF-8 and UTF-16 BOM fresh files delegate via HOST before any side effect.
+        // UTF-16 BOM and non-UTF-8 fresh files decode natively without failing.
         for enc_path in ["utf16.txt", "gbk.txt"] {
             let req = json!({
                 "action": "commitMessage", "project": "p", "version": 1, "paths": [enc_path],
@@ -1113,16 +1131,22 @@ mod tests {
                     "check-attr" => Ok(attr_unspecified(&[enc_path])),
                     "log" => Ok("init\n".to_owned()),
                     "config" => Ok(String::new()),
-                    _ => Err(HOST),
+                    _ => Err(REQUEST_FAILED),
                 },
                 &safe_ok,
                 &test_fields,
                 &test_is_oid,
+            )
+            .expect("special encoding stays native");
+            assert!(
+                res["diff"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&format!("diff --git a/{enc_path} b/{enc_path}"))
             );
-            assert_eq!(res, Err(HOST), "expected HOST for {enc_path}");
         }
 
-        // Custom working-tree-encoding attribute delegates via HOST.
+        // Active custom external filter attribute is restricted.
         let req = json!({
             "action": "commitMessage", "project": "p", "version": 1, "paths": ["ok.txt"],
         });
@@ -1135,16 +1159,16 @@ mod tests {
                 "status" => Ok(porcelain.clone()),
                 "diff" => Ok(String::new()),
                 "check-attr" => Ok(
-                    "ok.txt\0filter\0unspecified\0ok.txt\0working-tree-encoding\0UTF-16\0"
+                    "ok.txt\0filter\0custom-smudge\0ok.txt\0working-tree-encoding\0unspecified\0"
                         .to_owned(),
                 ),
-                _ => Err(HOST),
+                _ => Err(REQUEST_FAILED),
             },
             &safe_ok,
             &test_fields,
             &test_is_oid,
         );
-        assert_eq!(res, Err(HOST));
+        assert_eq!(res, Err(OPERATION_RESTRICTED));
     }
 
     #[test]
@@ -1206,7 +1230,7 @@ mod tests {
                 }
                 "log" => Ok("feat: shared\nchore: other\n".to_owned()),
                 "config" => Ok("user.email\nme@example.com\0".to_owned()),
-                _ => Err(HOST),
+                _ => Err(REQUEST_FAILED),
             },
             &safe_ok,
             &test_fields,

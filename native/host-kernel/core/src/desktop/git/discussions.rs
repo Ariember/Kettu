@@ -162,7 +162,7 @@ fn handle_with(
         "prDiscussions" => {
             (deps.fields)(data, &["url"], &[])?;
             let url = data["url"].as_str().ok_or(INVALID_REQUEST)?;
-            let target = resolve_target(root, status, current_url, url, true, deps)?;
+            let target = resolve_target(root, status, current_url, url, deps)?;
             fetch_discussions(root, &target, deps)
         }
         "replyPrDiscussion" => {
@@ -174,14 +174,14 @@ fn handle_with(
             if !is_valid_thread_id(thread_id) || !is_valid_reply_body(body) {
                 return Err(INVALID_REQUEST);
             }
-            let target = resolve_target(root, status, current_url, url, false, deps)?;
+            let target = resolve_target(root, status, current_url, url, deps)?;
             if matches!(target, PrTarget::GitLab { .. })
                 && !is_valid_gitlab_discussion_id(thread_id)
             {
                 return Err(INVALID_REQUEST);
             }
             require_thread_of(root, &target, thread_id, deps)?;
-            // Never replay or delegate after mutation dispatch.
+            // Never replay after mutation dispatch.
             reply_discussion(root, &target, thread_id, body, deps)
         }
         "resolvePrDiscussion" => {
@@ -193,23 +193,23 @@ fn handle_with(
             if !is_valid_thread_id(thread_id) {
                 return Err(INVALID_REQUEST);
             }
-            let target = resolve_target(root, status, current_url, url, false, deps)?;
+            let target = resolve_target(root, status, current_url, url, deps)?;
             if matches!(target, PrTarget::GitLab { .. })
                 && !is_valid_gitlab_discussion_id(thread_id)
             {
                 return Err(INVALID_REQUEST);
             }
             require_thread_of(root, &target, thread_id, deps)?;
-            // Never replay or delegate after mutation dispatch.
+            // Never replay after mutation dispatch.
             resolve_discussion(root, &target, thread_id, resolved, deps)
         }
         "prFiles" => {
             (deps.fields)(data, &["url"], &[])?;
             let url = data["url"].as_str().ok_or(INVALID_REQUEST)?;
-            let target = resolve_target(root, status, current_url, url, true, deps)?;
+            let target = resolve_target(root, status, current_url, url, deps)?;
             fetch_pr_files(root, status, &target, deps)
         }
-        _ => Err(super::HOST),
+        _ => Err(INVALID_REQUEST),
     }
 }
 
@@ -225,7 +225,6 @@ fn resolve_target(
     status: &Value,
     current_url: Option<&str>,
     requested_url: &str,
-    allow_subfolder: bool,
     deps: &Deps<'_>,
 ) -> Result<PrTarget, &'static str> {
     // Validate the URL shape before authorization checks so malformed URLs fail as invalid_request.
@@ -237,11 +236,6 @@ fn resolve_target(
     let status_obj = status.as_object().ok_or(OPERATION_RESTRICTED)?;
     if status_obj.get("kind").and_then(Value::as_str) != Some("repo")
         || status_obj.get("detached").and_then(Value::as_bool) != Some(false)
-        || (!allow_subfolder
-            && status_obj
-                .get("workspacePrefix")
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.is_empty()))
     {
         return Err(OPERATION_RESTRICTED);
     }
@@ -1157,7 +1151,6 @@ mod tests {
         );
         let err = handle_with(&root, &status, Some(GH_URL), &req, &deps).unwrap_err();
         assert_eq!(err, REQUEST_FAILED);
-        assert_ne!(err, super::super::HOST);
         assert_eq!(*write_attempts.borrow(), 1);
     }
 
@@ -1354,7 +1347,7 @@ mod tests {
             ])
             .to_string())
         };
-        let run = |_: &Path, _: &[&str]| Err("needs_host");
+        let run = |_: &Path, _: &[&str]| Err(REQUEST_FAILED);
         let deps = Deps {
             fields: &test_fields,
             run: &run,
@@ -1619,7 +1612,7 @@ mod tests {
     fn rejects_mismatched_returned_pr_url_and_handles_gitlab_pr_files_fallback() {
         let root = test_root();
         let gh_status = github_status(&fake_oid('a'));
-        let run = |_: &Path, _: &[&str]| Err("needs_host");
+        let run = |_: &Path, _: &[&str]| Err(REQUEST_FAILED);
 
         let wrong_url_forge = |_: &Path, _: &str, _: &[&str], _: Option<&[u8]>| {
             Ok(json!({
@@ -1764,13 +1757,41 @@ mod tests {
     }
 
     #[test]
-    fn subfolder_allows_discussion_reads_but_blocks_mutations() {
+    fn subfolder_allows_discussion_reads_and_mutations() {
         let root = test_root();
         let mut status = github_status(&fake_oid('a'));
         status["workspacePrefix"] = json!("packages/app");
         let run = |_: &Path, _: &[&str]| Err("unexpected git");
-        let forge =
-            |_: &Path, _: &str, _: &[&str], _input: Option<&[u8]>| Ok(gh_discussions_payload());
+        let forge = |_: &Path, _: &str, args: &[&str], input: Option<&[u8]>| {
+            assert!(
+                args.iter()
+                    .all(|arg| !arg.contains("addPullRequestReviewThreadReply"))
+            );
+            let body: Value =
+                serde_json::from_slice(input.expect("GraphQL request on stdin")).unwrap();
+            if body["query"]
+                .as_str()
+                .unwrap()
+                .contains("addPullRequestReviewThreadReply")
+            {
+                Ok(json!({
+                    "data": {
+                        "addPullRequestReviewThreadReply": {
+                            "comment": {
+                                "id": "PRRC_sub",
+                                "body": "reply",
+                                "author": { "login": "alice" },
+                                "createdAt": "2026-04-02T00:00:00Z",
+                                "url": "https://github.com/octo/app/pull/42#discussion_r9"
+                            }
+                        }
+                    }
+                })
+                .to_string())
+            } else {
+                Ok(gh_discussions_payload())
+            }
+        };
         let deps = Deps {
             fields: &test_fields,
             run: &run,
@@ -1789,9 +1810,9 @@ mod tests {
             &root,
             json!({ "url": GH_URL, "threadId": "PRRT_kwDO_1", "body": "reply" }),
         );
-        assert_eq!(
-            handle_with(&root, &status, Some(GH_URL), &reply_req, &deps),
-            Err(OPERATION_RESTRICTED)
-        );
+        let reply =
+            handle_with(&root, &status, Some(GH_URL), &reply_req, &deps).expect("subfolder reply");
+        assert_eq!(reply["id"], "PRRC_sub");
+        assert_eq!(reply["body"], "reply");
     }
 }

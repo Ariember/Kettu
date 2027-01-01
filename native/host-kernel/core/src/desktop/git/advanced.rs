@@ -5,8 +5,8 @@
 //! Mirrors `native/desktop/preview/live-git.ts` and `src/agent-host/git/`
 //! (`operations.ts`, `commit-actions.ts`, `validate/git.ts`). Pure planning
 //! module: validates request schemas, snapshot/fresh parity, and live read-only
-//! Git invariants, returning a `super::WritePlan` or conservatively delegating
-//! via `Err(super::HOST)` before any side effect.
+//! Git invariants, returning a `super::WritePlan` or a domain error before any
+//! side effect.
 
 mod commit_ops;
 #[cfg(test)]
@@ -19,7 +19,9 @@ use std::{fs, io};
 
 const INVALID_REQUEST: &str = "invalid_request";
 const OPERATION_RESTRICTED: &str = "operation_restricted";
-const HOST: &str = super::HOST;
+const CONFLICT: &str = "conflict";
+const NOT_FOUND: &str = "not_found";
+const REQUEST_FAILED: &str = "request_failed";
 
 const MAX_PATHS: usize = 1_000;
 const MAX_MESSAGE_U16: usize = 65_536;
@@ -49,6 +51,7 @@ struct Deps<'a> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct RepoStatus<'a> {
+    workspace_prefix: Option<&'a str>,
     oid: Option<&'a str>,
     branch: Option<&'a str>,
     detached: bool,
@@ -98,7 +101,7 @@ fn prepare_with(
         "revert" => commit_ops::prepare_revert(root, data, old, fresh, deps),
         "continueOperation" => commit_ops::prepare_continue_operation(root, data, old, fresh, deps),
         "abortOperation" => commit_ops::prepare_abort_operation(root, data, old, fresh, deps),
-        _ => Err(HOST),
+        _ => Err(INVALID_REQUEST),
     }
     .map(ExecutionPlan::Single)
 }
@@ -115,7 +118,7 @@ fn prepare_init(
     validate_empty_status(old)?;
     validate_empty_status(fresh)?;
     validate_abs_dir(root)?;
-    let canon_root = fs::canonicalize(root).map_err(|_| HOST)?;
+    let canon_root = fs::canonicalize(root).map_err(|_| REQUEST_FAILED)?;
     ensure_not_in_repo(root)?;
     ensure_not_in_repo(&canon_root)?;
     Ok(super::WritePlan {
@@ -206,7 +209,7 @@ fn ensure_paths_in_snapshot(snapshot: &Value, paths: &[&str]) -> Result<(), &'st
     let files = snapshot
         .get("files")
         .and_then(Value::as_array)
-        .ok_or(HOST)?;
+        .ok_or(REQUEST_FAILED)?;
     for &path in paths {
         let found = files.iter().any(|item| {
             item.get("path").and_then(Value::as_str) == Some(path)
@@ -229,7 +232,7 @@ fn check_amend_target(
     let head_raw = (deps.run)(root, &["rev-parse", "--verify", "--quiet", "HEAD"])?;
     let live_head = head_raw.trim().to_ascii_lowercase();
     if !valid_oid(&live_head, deps.is_oid) {
-        return Err(HOST);
+        return Err(REQUEST_FAILED);
     }
     if !live_head.eq_ignore_ascii_case(expected_head) {
         return Err(OPERATION_RESTRICTED);
@@ -271,7 +274,7 @@ fn validate_empty_status(status: &Value) -> Result<(), &'static str> {
     match status.get("kind").and_then(Value::as_str) {
         Some("empty") => Ok(()),
         Some("repo" | "stale") => Err(OPERATION_RESTRICTED),
-        _ => Err(HOST),
+        _ => Err(REQUEST_FAILED),
     }
 }
 
@@ -279,33 +282,42 @@ fn parse_repo_status<'a>(
     status: &'a Value,
     is_oid: OidFn<'_>,
 ) -> Result<RepoStatus<'a>, &'static str> {
-    let obj = status.as_object().ok_or(HOST)?;
+    let obj = status.as_object().ok_or(REQUEST_FAILED)?;
     match obj.get("kind").and_then(Value::as_str) {
         Some("repo") => {}
         Some("empty" | "stale") => return Err(OPERATION_RESTRICTED),
-        _ => return Err(HOST),
+        _ => return Err(REQUEST_FAILED),
     }
-    if obj.get("workspacePrefix").is_some_and(|v| !v.is_null()) {
-        return Err(HOST);
-    }
+    let workspace_prefix = match obj.get("workspacePrefix") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if !s.is_empty() => Some(s.as_str()),
+        Some(_) => return Err(REQUEST_FAILED),
+    };
     let oid = match obj.get("oid") {
         Some(Value::Null) => None,
         Some(Value::String(s)) if valid_oid(s, is_oid) => Some(s.as_str()),
-        _ => return Err(HOST),
+        _ => return Err(REQUEST_FAILED),
     };
-    let detached = obj.get("detached").and_then(Value::as_bool).ok_or(HOST)?;
+    let detached = obj
+        .get("detached")
+        .and_then(Value::as_bool)
+        .ok_or(REQUEST_FAILED)?;
     let branch = match (detached, obj.get("branch")) {
         (true, Some(Value::Null) | None) => None,
         (false, Some(Value::String(s))) if !s.is_empty() => Some(s.as_str()),
-        _ => return Err(HOST),
+        _ => return Err(REQUEST_FAILED),
     };
     let operation = match obj.get("operation") {
         Some(Value::Null) | None => None,
         Some(Value::String(s)) => Some(s.as_str()),
-        Some(_) => return Err(HOST),
+        Some(_) => return Err(REQUEST_FAILED),
     };
-    let conflicts = obj.get("conflicts").and_then(Value::as_u64).ok_or(HOST)?;
+    let conflicts = obj
+        .get("conflicts")
+        .and_then(Value::as_u64)
+        .ok_or(REQUEST_FAILED)?;
     Ok(RepoStatus {
+        workspace_prefix,
         oid,
         branch,
         detached,
@@ -318,7 +330,11 @@ fn check_matching_repo_pair(
     old: &RepoStatus<'_>,
     fresh: &RepoStatus<'_>,
 ) -> Result<(), &'static str> {
-    if old.oid != fresh.oid || old.branch != fresh.branch || old.detached != fresh.detached {
+    if old.workspace_prefix != fresh.workspace_prefix
+        || old.oid != fresh.oid
+        || old.branch != fresh.branch
+        || old.detached != fresh.detached
+    {
         return Err(OPERATION_RESTRICTED);
     }
     Ok(())
@@ -421,13 +437,13 @@ fn utf16_len(s: &str) -> usize {
 }
 
 fn validate_abs_dir(root: &Path) -> Result<(), &'static str> {
-    let raw = root.to_str().ok_or(HOST)?;
+    let raw = root.to_str().ok_or(OPERATION_RESTRICTED)?;
     if raw.is_empty()
         || raw.chars().any(char::is_control)
         || !root.is_absolute()
         || root.components().any(|c| matches!(c, Component::ParentDir))
     {
-        return Err(HOST);
+        return Err(OPERATION_RESTRICTED);
     }
     if cfg!(windows) {
         let s = raw.strip_prefix(r"\\?\").unwrap_or(raw);
@@ -438,14 +454,14 @@ fn validate_abs_dir(root: &Path) -> Result<(), &'static str> {
                 && b[1] == b':'
                 && matches!(b[2], b'\\' | b'/'))
         {
-            return Err(HOST);
+            return Err(OPERATION_RESTRICTED);
         }
     } else if !raw.starts_with('/') {
-        return Err(HOST);
+        return Err(OPERATION_RESTRICTED);
     }
-    let meta = fs::symlink_metadata(root).map_err(|_| HOST)?;
+    let meta = fs::symlink_metadata(root).map_err(|_| OPERATION_RESTRICTED)?;
     if !meta.is_dir() || is_symlink_or_reparse(&meta) {
-        return Err(HOST);
+        return Err(OPERATION_RESTRICTED);
     }
     Ok(())
 }
@@ -459,7 +475,7 @@ fn ensure_not_in_repo(start: &Path) -> Result<(), &'static str> {
         match fs::symlink_metadata(dir.join(".git")) {
             Ok(_) => return Err(OPERATION_RESTRICTED),
             Err(err) if is_gone_error(&err) => {}
-            Err(_) => return Err(HOST),
+            Err(_) => return Err(REQUEST_FAILED),
         }
         if fs::symlink_metadata(dir.join("HEAD")).is_ok()
             && fs::symlink_metadata(dir.join("objects")).is_ok()
@@ -468,7 +484,7 @@ fn ensure_not_in_repo(start: &Path) -> Result<(), &'static str> {
         }
         cur = dir.parent().filter(|p| *p != dir);
     }
-    Err(HOST)
+    Err(OPERATION_RESTRICTED)
 }
 
 fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {

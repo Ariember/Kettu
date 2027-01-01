@@ -1,5 +1,4 @@
-//! Exercise the same versioned request boundary as the local broker. A
-//! "needs_host" result here would otherwise hide gaps in native coverage.
+//! Exercise the same versioned request boundary as the local broker.
 
 use super::*;
 use std::fs;
@@ -201,7 +200,7 @@ fn only_a_matching_cancel_can_interrupt_an_open_read() {
         .run(&graph, || {
             assert!(gate.cancel());
             assert!(command::cancelled());
-            Err(HOST)
+            Err(FAILED)
         })
         .unwrap();
     assert_eq!(result["cancelled"], true);
@@ -354,45 +353,42 @@ fn fetch_incoming_pull_push_and_publish_use_a_local_bare_remote() {
 }
 
 #[test]
-fn draft_context_is_private_scoped_and_expires_on_the_next_request() {
+fn commit_message_validates_sanitizes_and_reports_unavailable_without_agents() {
     let mut repo = Fixture::init();
+    fs::write(
+        repo.profile.join("settings.json"),
+        json!({ "disabledAgents": crate::desktop::agents::catalog::HARNESS_ORDER }).to_string(),
+    )
+    .unwrap();
     repo.write("story", "first\n");
     repo.git(&["add", "story"]);
     repo.git(&["commit", "-qm", "start"]);
     repo.write("story", "changed\npassword=fixture-only-value\n");
     repo.write("other", "outside the selection\n");
-    repo.status();
+    let status = repo.status();
     assert_eq!(
         repo.send(json!({"action":"commitMessage","paths":["../elsewhere"]})),
         Err(INVALID)
     );
-    assert!(repo.git.resume().unwrap().get("draft").is_none());
+    let mut context = drafts::context(
+        &repo.root,
+        &status,
+        &json!({"action":"commitMessage","project":repo.root,"version":repo.version,"paths":["story"]}),
+    )
+    .expect("commit message context");
+    drafts::sanitize(&mut context);
+    assert_eq!(context["files"][0]["path"], "story");
+    assert!(context["diff"].as_str().unwrap().contains("+changed"));
+    assert!(!context.to_string().contains("outside the selection"));
+    assert!(!context.to_string().contains("fixture-only-value"));
     assert_eq!(
         repo.send(json!({"action":"commitMessage","paths":["story"]})),
-        Err(HOST)
+        Err("agent_unavailable")
     );
-    let seed = repo.git.resume().unwrap();
-    let draft = &seed["draft"];
-    assert_eq!(draft["token"], repo.token);
-    assert_eq!(draft["paths"], json!(["story"]));
-    assert_eq!(draft["context"]["files"][0]["path"], "story");
-    assert!(
-        draft["context"]["diff"]
-            .as_str()
-            .unwrap()
-            .contains("+changed")
-    );
-    assert!(
-        !draft["context"]
-            .to_string()
-            .contains("outside the selection")
-    );
-    assert!(!draft["context"].to_string().contains("fixture-only-value"));
     assert_eq!(
         repo.send(json!({"action":"pr"})).unwrap()["kind"],
         "unsupported"
     );
-    assert!(repo.git.resume().unwrap().get("draft").is_none());
     assert_eq!(
         repo.send(json!({"action":"searchReferences","query":"test"}))
             .unwrap()["items"],
@@ -409,21 +405,23 @@ fn draft_context_is_private_scoped_and_expires_on_the_next_request() {
 #[test]
 fn pull_request_draft_uses_the_checked_out_branch_and_requested_base() {
     let mut repo = Fixture::init();
+    fs::write(
+        repo.profile.join("settings.json"),
+        json!({ "disabledAgents": crate::desktop::agents::catalog::HARNESS_ORDER }).to_string(),
+    )
+    .unwrap();
     repo.git(&["commit", "--allow-empty", "-qm", "base commit"]);
     repo.git(&["switch", "-qc", "topic"]);
     repo.write("story", "one line\n");
     repo.git(&["add", "story"]);
     repo.git(&["commit", "-qm", "write story"]);
-    repo.status();
-    assert_eq!(
-        repo.send(json!({"action":"prDraft","base":"main"})),
-        Err(HOST)
-    );
-    let seed = repo.git.resume().unwrap();
-    let draft = &seed["draft"];
-    assert_eq!(draft["token"], repo.token);
-    assert_eq!(draft["action"], "prDraft");
-    let context = &draft["context"];
+    let status = repo.status();
+    let context = drafts::context(
+        &repo.root,
+        &status,
+        &json!({"action":"prDraft","project":repo.root,"version":repo.version,"base":"main"}),
+    )
+    .expect("pr draft context");
     assert_eq!(context["branch"], "topic");
     assert_eq!(context["base"], "main");
     assert_eq!(
@@ -433,10 +431,13 @@ fn pull_request_draft_uses_the_checked_out_branch_and_requested_base() {
     assert_eq!(context["files"][0]["path"], "story");
     assert_eq!(context["files"][0]["insertions"], 1);
     assert_eq!(
+        repo.send(json!({"action":"prDraft","base":"main"})),
+        Err("agent_unavailable")
+    );
+    assert_eq!(
         repo.send(json!({"action":"prDraft","base":"--all"})),
         Err(INVALID)
     );
-    assert!(repo.git.resume().unwrap().get("draft").is_none());
 }
 
 #[test]
@@ -517,7 +518,7 @@ fn changing_only_the_push_url_cannot_redirect_a_confirmed_write() {
 }
 
 #[test]
-fn subfolder_workspace_supports_reads_and_encoding_while_writes_delegate() {
+fn subfolder_workspace_supports_reads_encoding_and_writes() {
     let repo = Fixture::init();
     repo.write("packages/app/main.txt", "before\n");
     repo.write("shared/note.txt", "shared-before\n");
@@ -572,15 +573,69 @@ fn subfolder_workspace_supports_reads_and_encoding_while_writes_delegate() {
     let stashes = send(json!({"action":"stashes"}), Some(ver)).expect("subfolder stashes");
     assert_eq!(stashes["entries"], json!([]));
 
-    // Subfolder writes still delegate cleanly before any mutation.
+    // Subfolder writes commit natively against the repository root.
     assert_eq!(
         send(
             json!({"action":"commit","message":"sub write","paths":["packages/app/main.txt"]}),
             Some(ver)
         ),
-        Err(HOST)
+        Ok(json!({"kind":"done"}))
     );
-    assert_eq!(repo.git(&["rev-list", "--count", "HEAD"]), "1");
+    assert_eq!(repo.git(&["rev-list", "--count", "HEAD"]), "2");
+    assert_eq!(repo.git(&["show", "HEAD:packages/app/main.txt"]), "after");
+}
+
+#[test]
+fn workspace_switch_handles_existing_branch_noop_and_creation() {
+    let mut repo = Fixture::init();
+    repo.write("story", "first\n");
+    repo.git(&["add", "story"]);
+    repo.git(&["commit", "-qm", "start"]);
+
+    // Creating an already-existing branch reports `exists` without failing the transport.
+    let exists = repo
+        .git
+        .handle(
+            &repo.profile,
+            &repo.root,
+            9,
+            1,
+            &json!({"action":"workspaceSwitch","project":repo.root,"branch":"main","create":true}),
+        )
+        .expect("workspaceSwitch existing");
+    assert_eq!(
+        exists,
+        json!({"ok":false,"kind":"exists","suggestWorktree":false})
+    );
+
+    // Switching to the already-current branch succeeds as a clean no-op.
+    let noop = repo
+        .git
+        .handle(
+            &repo.profile,
+            &repo.root,
+            9,
+            2,
+            &json!({"action":"workspaceSwitch","project":repo.root,"branch":"main","create":false}),
+        )
+        .expect("workspaceSwitch noop");
+    assert_eq!(noop["ok"], true);
+    assert_eq!(noop["branch"], "main");
+
+    // Creating and switching to a new branch succeeds natively.
+    let created = repo
+        .git
+        .handle(
+            &repo.profile,
+            &repo.root,
+            9,
+            3,
+            &json!({"action":"workspaceSwitch","project":repo.root,"branch":"feat/native","create":true}),
+        )
+        .expect("workspaceSwitch create");
+    assert_eq!(created["ok"], true);
+    assert_eq!(created["branch"], "feat/native");
+    assert_eq!(repo.git(&["branch", "--show-current"]), "feat/native");
 }
 
 #[test]

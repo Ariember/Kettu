@@ -1,7 +1,7 @@
 //! Profile edits are serialized by the local broker's ProfileLock. Never
 //! rewrite a malformed store, a newer schema or a redirected state file.
 
-use super::{HOST, safe_text, switch, workspace};
+use super::{safe_text, switch, workspace};
 use serde_json::{Value, json};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -10,11 +10,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const STORE_LIMIT: usize = 8 * 1024 * 1024;
 const FAILED: &str = "request_failed";
+const RESTRICTED: &str = "operation_restricted";
 
 fn store_path(profile: &Path, name: &str) -> Result<PathBuf, &'static str> {
     let state = profile.join("state");
     if !workspace::safe_symlink_meta(&state)?.is_some_and(|m| m.is_dir()) {
-        return Err(HOST);
+        return Err(FAILED);
     }
     Ok(state.join(name))
 }
@@ -46,23 +47,23 @@ pub(super) fn update_project(
     edit: impl FnOnce(&mut Value) -> Result<(), &'static str>,
 ) -> Result<(), &'static str> {
     let path = store_path(profile, "projects.json")?;
-    let mut data = workspace::read_safe_json(&path, STORE_LIMIT)?.ok_or(HOST)?;
+    let mut data = workspace::read_safe_json(&path, STORE_LIMIT)?.ok_or(FAILED)?;
     if data["version"] != 1 {
-        return Err(HOST);
+        return Err(FAILED);
     }
-    let key = workspace::path_key(base.to_str().ok_or(HOST)?, cfg!(windows));
+    let key = workspace::path_key(base.to_str().ok_or(RESTRICTED)?, cfg!(windows));
     let mut entries = data["projects"]
         .as_array_mut()
-        .ok_or(HOST)?
+        .ok_or(FAILED)?
         .iter_mut()
         .filter(|entry| {
             entry["path"]
                 .as_str()
                 .is_some_and(|p| workspace::path_key(p, cfg!(windows)) == key)
         });
-    let entry = entries.next().ok_or("operation_restricted")?;
+    let entry = entries.next().ok_or(RESTRICTED)?;
     if entries.next().is_some() {
-        return Err(HOST);
+        return Err(FAILED);
     }
     edit(entry)?;
     save(&path, &data)
@@ -105,14 +106,14 @@ pub(super) fn template(
         if entry["worktree"].is_null() {
             entry["worktree"] = json!({});
         }
-        let wt = entry["worktree"].as_object_mut().ok_or(HOST)?;
+        let wt = entry["worktree"].as_object_mut().ok_or(FAILED)?;
         if template == workspace::DEFAULT_BRANCH_TEMPLATE {
             wt.remove("branchTemplate");
         } else {
             wt.insert("branchTemplate".into(), json!(template));
         }
         if wt.is_empty() {
-            entry.as_object_mut().ok_or(HOST)?.remove("worktree");
+            entry.as_object_mut().ok_or(FAILED)?.remove("worktree");
         }
         Ok(())
     })?;
@@ -183,7 +184,7 @@ impl EncodingStore {
         let data = workspace::read_safe_json(&path, STORE_LIMIT)?
             .unwrap_or_else(|| json!({"version":1,"projects":{}}));
         if data["version"] != 1 || !data["projects"].is_object() {
-            return Err(HOST);
+            return Err(FAILED);
         }
         // A worktree shares the source project's settings. A nested repository
         // contributes its path relative to the workspace to the file key, while a
@@ -193,13 +194,17 @@ impl EncodingStore {
             Ok(relative) => (base, relative),
             Err(_) => (root, Path::new("")),
         };
-        let project = workspace::path_key(project.to_str().ok_or(HOST)?, cfg!(windows));
+        let project = workspace::path_key(project.to_str().ok_or(RESTRICTED)?, cfg!(windows));
         let mut file = if relative.as_os_str().is_empty()
             && let Some(prefix) = workspace_prefix.filter(|p| !p.is_empty())
         {
             relative_from_prefix(prefix, name, cfg!(windows))
         } else {
-            relative.join(name).to_str().ok_or(HOST)?.replace('\\', "/")
+            relative
+                .join(name)
+                .to_str()
+                .ok_or(RESTRICTED)?
+                .replace('\\', "/")
         };
         if cfg!(windows) {
             file = file.to_lowercase();
@@ -235,14 +240,14 @@ impl EncodingStore {
             .duration_since(UNIX_EPOCH)
             .map_err(|_| FAILED)?
             .as_millis() as u64;
-        let projects = self.data["projects"].as_object_mut().ok_or(HOST)?;
+        let projects = self.data["projects"].as_object_mut().ok_or(FAILED)?;
         let mut record = projects
             .remove(&self.project)
             .unwrap_or_else(|| json!({"encoding":null,"files":{}}));
         if !record.is_object() {
-            return Err(HOST);
+            return Err(FAILED);
         }
-        let files = record["files"].as_object_mut().ok_or(HOST)?;
+        let files = record["files"].as_object_mut().ok_or(FAILED)?;
         let was = files.remove(&self.file);
         if let Some(enc) = encoding {
             let mut item = json!({"encoding":enc,"at":now});

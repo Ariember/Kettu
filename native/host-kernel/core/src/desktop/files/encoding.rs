@@ -588,14 +588,16 @@ fn prune_projects(
 }
 
 fn parse_store(raw: &Value) -> Result<FileEncodingsStoreData, &'static str> {
-    let obj = raw.as_object().ok_or("needs_host")?;
-    if obj.get("version").and_then(Value::as_u64) != Some(1) {
-        return Err("needs_host");
+    let obj = raw.as_object().ok_or("request_failed")?;
+    match obj.get("version").and_then(Value::as_u64) {
+        Some(1) => {}
+        Some(v) if v > 1 => return Err("unsupported_version"),
+        _ => return Err("request_failed"),
     }
     let projects_obj = obj
         .get("projects")
         .and_then(Value::as_object)
-        .ok_or("needs_host")?;
+        .ok_or("request_failed")?;
     let mut projects = BTreeMap::new();
     for (folder, kept_val) in projects_obj {
         let Some(kept) = kept_val.as_object() else {
@@ -681,6 +683,31 @@ fn load_store(profile: &Path) -> Result<FileEncodingsStoreData, &'static str> {
         return Ok(FileEncodingsStoreData::default());
     };
     parse_store(&raw)
+}
+
+/// Loads `file-encodings.json` for an explicit write, quarantining corrupt v1/JSON files to a
+/// sibling backup instead of failing permanently. Never touches symlinks or newer-version files.
+fn load_or_repair_store_for_write(profile: &Path) -> Result<FileEncodingsStoreData, &'static str> {
+    match load_store(profile) {
+        Ok(store) => Ok(store),
+        Err("operation_restricted") => Err("operation_restricted"),
+        Err("unsupported_version") => Err("unsupported_version"),
+        Err(_) => {
+            let state_dir = profile.join("state");
+            let target = state_dir.join("file-encodings.json");
+            let meta = fs::symlink_metadata(&target).map_err(|_| "request_failed")?;
+            if is_symlink_or_reparse(&meta) || !meta.is_file() {
+                return Err("operation_restricted");
+            }
+            let backup = state_dir.join(format!(
+                "file-encodings.json.corrupt-{}-{}.json",
+                now_unix_ms(),
+                unique_hex_token(4)
+            ));
+            fs::rename(&target, &backup).map_err(|_| "request_failed")?;
+            Ok(FileEncodingsStoreData::default())
+        }
+    }
 }
 
 fn write_store_atomic(profile: &Path, data: &FileEncodingsStoreData) -> Result<(), &'static str> {
@@ -976,7 +1003,7 @@ pub(super) fn handle_set_encoding(
 ) -> Result<Value, &'static str> {
     check_optional_fields(body, &["path", "encoding"], &["repository", "root"])?;
     let Some(profile) = profile else {
-        return Err("needs_host");
+        return Err("operation_restricted");
     };
     let target_root = roots::resolve_target_root(
         Some(profile),
@@ -1021,7 +1048,7 @@ pub(super) fn handle_set_encoding(
     let insisted = compute_is_insisted(&top, rel_path, encoding);
 
     let _guard = store_lock().lock().map_err(|_| "request_failed")?;
-    let mut store = load_store(profile)?;
+    let mut store = load_or_repair_store_for_write(profile)?;
     let at = now_unix_ms();
     let existing = store.projects.remove(&place.project_key);
     let prev_project_enc = existing.as_ref().and_then(|p| p.encoding);

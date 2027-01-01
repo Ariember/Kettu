@@ -13,7 +13,6 @@ type ForgeCall = (String, Vec<String>, Option<Vec<u8>>);
 type ForgeReply = Result<String, &'static str>;
 
 struct MockEnv {
-    has_env_glab: bool,
     config: RefCell<String>,
     fresh_status: RefCell<Value>,
     branches: RefCell<Value>,
@@ -30,7 +29,6 @@ struct MockEnv {
 impl MockEnv {
     fn new(config: &str, fresh_status: Value) -> Self {
         Self {
-            has_env_glab: false,
             config: RefCell::new(config.to_owned()),
             fresh_status: RefCell::new(fresh_status),
             branches: RefCell::new(default_branches()),
@@ -55,10 +53,6 @@ impl MockEnv {
 }
 
 impl PrEnv for MockEnv {
-    fn has_env_glab(&self) -> bool {
-        self.has_env_glab
-    }
-
     fn fields(
         &self,
         data: &Value,
@@ -90,7 +84,7 @@ impl PrEnv for MockEnv {
         if args == ["config", "-z", "--list"] {
             Ok(self.config.borrow().clone())
         } else {
-            Err("needs_host")
+            Err("request_failed")
         }
     }
 
@@ -422,10 +416,28 @@ fn pr_unsupported_and_tool_unavailable_states_for_github_and_gitlab() {
         })
     );
 
-    // Custom GITLAB_HOST env delegates to Node host before any side effects.
-    let mut env = MockEnv::new(gitlab_config(), gl.clone());
-    env.has_env_glab = true;
-    assert_eq!(prs.handle_with(&env, root, &gl, &req), Err("needs_host"));
+    // Self-hosted GitLab instances work natively with host-specific login commands.
+    let mut self_hosted = gl.clone();
+    self_hosted["remote"] = json!({
+        "name": "origin",
+        "provider": "gitlab",
+        "webUrl": "https://gitlab.corp.example:8443/team/sub/app"
+    });
+    let env = MockEnv::new(
+        "remote.origin.url\nhttps://gitlab.corp.example:8443/team/sub/app.git\0",
+        self_hosted.clone(),
+    );
+    env.push_forge(Err("tool_missing"));
+    let res = prs.handle_with(&env, root, &self_hosted, &req).unwrap();
+    assert_eq!(
+        res,
+        json!({
+            "kind": "toolUnavailable",
+            "provider": "gitlab",
+            "state": "notInstalled",
+            "loginCommand": "glab auth login --hostname gitlab.corp.example:8443"
+        })
+    );
 }
 
 #[test]

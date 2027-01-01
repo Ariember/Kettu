@@ -79,11 +79,11 @@ fn real_run_git(root: &Path, args: &[&str]) -> Result<String, &'static str> {
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("LC_ALL", "C")
         .output()
-        .map_err(|_| HOST)?;
+        .map_err(|_| REQUEST_FAILED)?;
     if !out.status.success() {
-        return Err(HOST);
+        return Err(REQUEST_FAILED);
     }
-    String::from_utf8(out.stdout).map_err(|_| HOST)
+    String::from_utf8(out.stdout).map_err(|_| REQUEST_FAILED)
 }
 
 fn git_ok(root: &Path, args: &[&str]) -> String {
@@ -548,7 +548,7 @@ fn create_branch_handles_checkout_no_checkout_dirty_and_collisions() {
     );
     assert_eq!(git_ok(repo.path(), &["rev-parse", "HEAD"]).trim(), head1);
 
-    // Existing branch and D/F prefix collision delegate to host.
+    // Existing branch and D/F prefix collision return conflict.
     let on_feat = clean_status(Some(&head1), Some("feat/from-first"), false);
     let dup = json!({
         "action": "createBranch", "project": "/p", "version": 2,
@@ -556,7 +556,7 @@ fn create_branch_handles_checkout_no_checkout_dirty_and_collisions() {
     });
     assert_eq!(
         err_code(prepare_with(repo.path(), &dup, &on_feat, &on_feat, &deps)),
-        HOST
+        CONFLICT
     );
     let df_conflict = json!({
         "action": "createBranch", "project": "/p", "version": 2,
@@ -570,7 +570,7 @@ fn create_branch_handles_checkout_no_checkout_dirty_and_collisions() {
             &on_feat,
             &deps
         )),
-        HOST
+        CONFLICT
     );
 
     // Switch without forcing. Git refuses if local changes would be lost.
@@ -633,10 +633,10 @@ fn create_tag_handles_lightweight_annotated_collisions_and_signing() {
         "commit"
     );
 
-    // Duplicate tag delegates to host.
+    // Duplicate tag returns conflict.
     assert_eq!(
         err_code(prepare_with(repo.path(), &light_req, &st, &st, &deps)),
-        HOST
+        CONFLICT
     );
 
     // Annotated tag passes message over stdin with `-F -`.
@@ -868,7 +868,7 @@ fn cherry_pick_and_revert_order_commits_and_enforce_guards() {
         OPERATION_RESTRICTED
     );
 
-    // Missing commit OID delegates to host so not_found is preserved.
+    // Missing commit OID returns not_found.
     let missing_oid = "f".repeat(40);
     let missing_tag = json!({
         "action": "createTag", "project": "/p", "version": 4,
@@ -882,7 +882,7 @@ fn cherry_pick_and_revert_order_commits_and_enforce_guards() {
             &merge_st,
             &deps
         )),
-        HOST
+        NOT_FOUND
     );
 }
 

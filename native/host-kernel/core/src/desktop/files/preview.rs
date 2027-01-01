@@ -8,9 +8,8 @@
 //! SVG/BMP/ICO/AVIF), playable audio, MP4/MOV/WebM/MKV video metadata,
 //! bounded PDF text extraction, and Office (DOCX/XLSX/PPTX/XLS) previews.
 //! Files whose magic bytes do not match their extension fall back to the
-//! encoding-aware non-media reader. Genuine unsupported cases (e.g., exotic
-//! ZIP compression methods or empty DOCX needing mammoth fallback) return
-//! `Err("needs_host")` without side effects.
+//! encoding-aware non-media reader; unsupported or corrupt archives return a
+//! standard `unsupported` media preview without side effects.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -2493,10 +2492,23 @@ impl<'a> ZipArchive<'a> {
                 let mut decoder = DeflateDecoder::new(raw);
                 let mut out = Vec::new();
                 let mut limited = (&mut decoder).take(MAX_XML_ENTRY_BYTES as u64);
-                limited.read_to_end(&mut out).map_err(|_| "needs_host")?;
+                if limited.read_to_end(&mut out).is_err() {
+                    return Ok(None);
+                }
                 out
             }
-            _ => return Err("needs_host"),
+            93 => {
+                let Ok(mut decoder) = zstd::stream::read::Decoder::new(raw) else {
+                    return Ok(None);
+                };
+                let mut out = Vec::new();
+                let mut limited = (&mut decoder).take(MAX_XML_ENTRY_BYTES as u64);
+                if limited.read_to_end(&mut out).is_err() {
+                    return Ok(None);
+                }
+                out
+            }
+            _ => return Ok(None),
         };
         Ok(Some(String::from_utf8_lossy(&inflated).into_owned()))
     }
@@ -2653,12 +2665,12 @@ fn extract_docx_preview(bytes: &[u8]) -> Result<Option<Value>, &'static str> {
     let mut remaining_bytes = MAX_OFFICE_TEXT_BYTES as isize;
     let mut truncated = false;
 
-    if let Some(xml) = doc_xml {
-        let body = find_xml_elements(&xml, "w:body")
+    if let Some(xml) = doc_xml.as_deref() {
+        let body = find_xml_elements(xml, "w:body")
             .into_iter()
             .next()
             .map(|el| xml_inner_of(el, "w:body"))
-            .unwrap_or(&xml);
+            .unwrap_or(xml);
 
         // Extract top-level tables and build a body string without tables.
         let mut without_tables = String::with_capacity(body.len());
@@ -2725,9 +2737,25 @@ fn extract_docx_preview(bytes: &[u8]) -> Result<Option<Value>, &'static str> {
         }
     }
 
-    if blocks.is_empty() && tables.is_empty() {
-        // Delegate empty XML extraction so Node's mammoth fallback can inspect the document.
-        return Err("needs_host");
+    if blocks.is_empty()
+        && tables.is_empty()
+        && let Some(ref doc_xml) = doc_xml
+    {
+        // Fallback scan for raw `<w:t>` text runs when paragraphs are nested in non-standard containers.
+        let raw_text = extract_word_runs(doc_xml);
+        for line in raw_text.split('\n') {
+            let text = clean_text(line, 4000);
+            if text.is_empty() {
+                continue;
+            }
+            let cost = (text.len() + 16) as isize;
+            if blocks.len() >= MAX_DOCX_BLOCKS || cost > remaining_bytes {
+                truncated = true;
+                break;
+            }
+            remaining_bytes -= cost;
+            blocks.push(json!({ "heading": 0, "text": text }));
+        }
     }
 
     Ok(Some(json!({
@@ -3036,7 +3064,7 @@ fn extract_xlsx_preview(bytes: &[u8]) -> Result<Option<Value>, &'static str> {
 
     let sheet_defs = parse_xlsx_workbook_sheets(&workbook_xml, &rels);
     if sheet_defs.is_empty() {
-        return Err("needs_host");
+        return Ok(None);
     }
 
     let mut sheets: Vec<Value> = Vec::new();
@@ -3045,7 +3073,7 @@ fn extract_xlsx_preview(bytes: &[u8]) -> Result<Option<Value>, &'static str> {
 
     for (raw_name, target_path) in sheet_defs.into_iter().take(MAX_XLSX_SHEETS) {
         let Some(sheet_xml) = zip.read_xml(&target_path)? else {
-            return Err("needs_host");
+            continue;
         };
         let mut parsed_rows: HashMap<usize, HashMap<usize, String>> = HashMap::new();
         let mut total_rows = 0usize;
@@ -3146,4 +3174,168 @@ fn extract_office_preview(mime: &str, bytes: &[u8]) -> Result<Option<Value>, &'s
         PPTX_TYPE => extract_pptx_preview(bytes),
         _ => Ok(None),
     }
+}
+
+/// Inspects a verified regular file for `mediaOpen` (image, audio, or video; documents are not
+/// granted by thread media references). Returns `Ok(None)` when the file is not recognized media,
+/// or `Ok(Some((grant, optional_inline_preview)))` matching `live-files.ts::case 'mediaOpen'`.
+pub(super) fn inspect_media_open_file(
+    real: &Path,
+    file_name: &str,
+    can_load_inline: bool,
+) -> Result<Option<(Value, Option<Value>)>, &'static str> {
+    let Some(nominated) = nominate_media_kind(file_name) else {
+        return Ok(None);
+    };
+    // `media.open` passes `documents = false` (documents are Files-pane-only).
+    if nominated == MediaKind::Document {
+        return Ok(None);
+    }
+    let (mut file, meta) = match open_verified_regular_file(real) {
+        Ok(pair) => pair,
+        Err("is_directory") => return Ok(None),
+        Err(code) => return Err(code),
+    };
+    let size = meta.len();
+    let head_len = size.min(MEDIA_HEAD_BYTES as u64);
+    let (head, _) = read_bounded(&mut file, head_len)?;
+    let Some(media) = detect_media(&file, size, &head, file_name, nominated) else {
+        return Ok(None);
+    };
+    let grant_dims = if media.kind == MediaKind::Image {
+        pixel_size(media.mime_type, &head)
+    } else {
+        None
+    };
+
+    let mut grant = Map::new();
+    grant.insert("kind".to_owned(), json!(media.kind.as_str()));
+    grant.insert("mimeType".to_owned(), json!(media.mime_type));
+    grant.insert("size".to_owned(), json!(size));
+    if let (Some(w), Some(h)) = grant_dims
+        .map(|(w, h)| (Some(w), Some(h)))
+        .unwrap_or((None, None))
+    {
+        grant.insert("width".to_owned(), json!(w));
+        grant.insert("height".to_owned(), json!(h));
+    }
+    grant.insert("tooLarge".to_owned(), json!(false));
+
+    let preview = if can_load_inline {
+        build_media_open_inline_preview(real, media, size, grant_dims)
+    } else {
+        None
+    };
+
+    Ok(Some((Value::Object(grant), preview)))
+}
+
+fn build_media_open_inline_preview(
+    real: &Path,
+    media: DetectedMedia,
+    size: u64,
+    grant_dims: Option<(u32, u32)>,
+) -> Option<Value> {
+    match media.kind {
+        MediaKind::Image => {
+            let is_inline = matches!(
+                media.mime_type,
+                "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+            );
+            if !is_inline || size > IMAGE_PREVIEW_LIMIT {
+                return None;
+            }
+            let (mut file, meta) = open_verified_regular_file(real).ok()?;
+            if meta.len() > IMAGE_PREVIEW_LIMIT {
+                return None;
+            }
+            let (bytes, exceeded) = read_bounded(&mut file, IMAGE_PREVIEW_LIMIT).ok()?;
+            if exceeded {
+                return None;
+            }
+            if detect_image_mime(&bytes) != Some(media.mime_type) {
+                return None;
+            }
+            match inspect_image_bytes(media.mime_type, &bytes) {
+                InspectedImage::Ok { width, height } => Some(json!({
+                    "kind": "image",
+                    "mimeType": media.mime_type,
+                    "size": bytes.len(),
+                    "width": width,
+                    "height": height,
+                    "data": BASE64_STANDARD.encode(&bytes),
+                })),
+                _ => None,
+            }
+        }
+        MediaKind::Audio => {
+            if !is_playable_audio_type(media.mime_type) || size > AUDIO_PREVIEW_LIMIT {
+                return None;
+            }
+            let (mut file, meta) = open_verified_regular_file(real).ok()?;
+            if meta.len() > AUDIO_PREVIEW_LIMIT {
+                return None;
+            }
+            let (bytes, exceeded) = read_bounded(&mut file, AUDIO_PREVIEW_LIMIT).ok()?;
+            if exceeded {
+                return None;
+            }
+            Some(json!({
+                "kind": "audio",
+                "mimeType": media.mime_type,
+                "size": bytes.len(),
+                "data": BASE64_STANDARD.encode(&bytes),
+            }))
+        }
+        MediaKind::Video => {
+            let container = match media.mime_type {
+                "video/quicktime" => "MOV",
+                "video/webm" => "WebM",
+                "video/x-matroska" => "MKV",
+                _ => "MP4",
+            };
+            let (head, tail) = read_verified_head_tail(real, size).unwrap_or_default();
+            let meta = if matches!(media.mime_type, "video/webm" | "video/x-matroska") {
+                inspect_webm_like(&head)
+            } else {
+                inspect_mp4_like(&head, &tail)
+            };
+            let width = meta.width.or(grant_dims.map(|(w, _)| w));
+            let height = meta.height.or(grant_dims.map(|(_, h)| h));
+            let mut out = Map::new();
+            out.insert("kind".to_owned(), json!("video"));
+            out.insert("mimeType".to_owned(), json!(media.mime_type));
+            out.insert("size".to_owned(), json!(size));
+            if let (Some(w), Some(h)) = (width, height) {
+                out.insert("width".to_owned(), json!(w));
+                out.insert("height".to_owned(), json!(h));
+            }
+            if let Some(duration) = meta.duration_ms {
+                out.insert("durationMs".to_owned(), json!(duration));
+            }
+            if let Some(vc) = meta.video_codec {
+                out.insert("videoCodec".to_owned(), json!(vc));
+            }
+            if let Some(ac) = meta.audio_codec {
+                out.insert("audioCodec".to_owned(), json!(ac));
+            }
+            out.insert("container".to_owned(), json!(container));
+            Some(Value::Object(out))
+        }
+        MediaKind::Document => None,
+    }
+}
+
+fn read_verified_head_tail(real: &Path, size: u64) -> Option<(Vec<u8>, Vec<u8>)> {
+    let (file, meta) = open_verified_regular_file(real).ok()?;
+    let actual_size = meta.len().min(size);
+    let head_len = (actual_size as usize).min(VIDEO_PROBE_CHUNK_BYTES);
+    let head = read_bytes_at(&file, 0, head_len).ok()?;
+    let tail = if actual_size > VIDEO_PROBE_CHUNK_BYTES as u64 {
+        let tail_start = actual_size - VIDEO_PROBE_CHUNK_BYTES as u64;
+        read_bytes_at(&file, tail_start, VIDEO_PROBE_CHUNK_BYTES).ok()?
+    } else {
+        Vec::new()
+    };
+    Some((head, tail))
 }

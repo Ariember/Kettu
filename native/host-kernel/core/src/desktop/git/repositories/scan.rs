@@ -219,23 +219,6 @@ fn resolve_git_dir_for_folder(folder: &str, is_windows: bool) -> Option<String> 
     }
 }
 
-fn is_valid_git_dir_quick(folder: &str, is_windows: bool) -> bool {
-    let mut current = folder.to_owned();
-    for _ in 0..MAX_ANCESTOR_STEPS {
-        if let Some(git_dir) = resolve_git_dir_for_folder(&current, is_windows) {
-            let head = Path::new(&git_dir).join("HEAD");
-            return fs::symlink_metadata(head)
-                .is_ok_and(|m| !is_symlink_or_reparse(&m) && m.is_file());
-        }
-        let parent = dirname_for_platform(&current, is_windows);
-        if parent == current {
-            return false;
-        }
-        current = parent;
-    }
-    false
-}
-
 fn read_index_bytes(folder: &str, is_windows: bool) -> u64 {
     let Some(git_dir) = resolve_git_dir_for_folder(folder, is_windows) else {
         return 0;
@@ -869,7 +852,6 @@ pub(super) fn resolve_remembered(
 pub(super) fn read_summary<R, I, S>(
     target: &RepoTarget,
     is_windows: bool,
-    allow_host_fallback: bool,
     run_git: &R,
     is_oid: &I,
     safe_text: &S,
@@ -892,12 +874,7 @@ where
         &["status", "--porcelain=v2", "--branch", "-z", untracked_arg],
     ) {
         Ok(out) => out,
-        Err(_) => {
-            if !allow_host_fallback || !is_valid_git_dir_quick(&target.root, is_windows) {
-                return Ok(RepoSummary::failed(target));
-            }
-            return Err(super::super::HOST);
-        }
+        Err(_) => return Ok(RepoSummary::failed(target)),
     };
 
     let snap = crate::git::parse_status_snapshot(&porcelain, None);
@@ -905,15 +882,7 @@ where
     let branch = snap.status.branch;
     let changed = u64::from(snap.changed_count);
 
-    let config_raw = match run_git(root_path, &["config", "-z", "--list"]) {
-        Ok(out) => Some(out),
-        Err(_) => {
-            if allow_host_fallback {
-                return Err(super::super::HOST);
-            }
-            None
-        }
-    };
+    let config_raw = run_git(root_path, &["config", "-z", "--list"]).ok();
     let config = config_raw
         .as_deref()
         .map(parse_filtered_config)

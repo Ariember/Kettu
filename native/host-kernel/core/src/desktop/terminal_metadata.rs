@@ -1,25 +1,28 @@
-//! Read-only native desktop metadata loader for ordinary local terminal `list`.
+//! Read-only native desktop metadata loader for local terminal `list`,
+//! multi-root / multi-repository `folderKey` resolution, and persisted project
+//! script lookup.
 //!
-//! Mirrors `TerminalService.listProjectMetadata` in `native/desktop/preview/live-terminal.ts`
-//! and `resolveTerminalFolders` in `native/desktop/preview/live-terminal-folders.ts`
-//! synchronously on a dedicated non-UI host thread.
-//!
-//! Focused on simple single-root local projects (and linked worktrees outside a single-root
-//! project). Multi-root projects, remembered or discovered sub-repositories (`folderKey`
-//! workflows), mapped-drive or symlink aliases, secret-bearing script commands, pending
-//! profile moves, and corrupt or unreadable project state delegate via `Err("needs_host")`.
+//! Mirrors `TerminalService.listProjectMetadata` in
+//! `native/desktop/preview/live-terminal.ts` and `resolveTerminalFolders` in
+//! `native/desktop/preview/live-terminal-folders.ts` synchronously on a
+//! dedicated non-UI host thread.
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
 
 use serde::Serialize;
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 
-const NEEDS_HOST: &str = "needs_host";
+use crate::desktop::files::redact_log_text;
+
+const OPERATION_RESTRICTED: &str = "operation_restricted";
+const REQUEST_FAILED: &str = "request_failed";
 const HOST_IS_WINDOWS: bool = cfg!(windows);
 
 const PROJECTS_VERSION: u64 = 1;
@@ -36,7 +39,11 @@ const WIRE_SCRIPT_COMMAND_MAX: usize = 240;
 
 const MAX_LIST_FOLDERS: usize = 24;
 const MAX_WORKSPACE_ENTRIES: usize = 8_192;
-const MAX_SHALLOW_PROBE_DIRS: usize = 256;
+const MAX_SHALLOW_PROBE_DIRS: usize = 2_000;
+const MAX_DISCOVERED_REPOSITORIES: usize = 64;
+const MAX_LABEL_CHARS: usize = 128;
+const MAX_GIT_POINTER_BYTES: usize = 4_096;
+const MAX_ANCESTOR_STEPS: usize = 64;
 
 const HOME_SIGN_IN_WORKSPACE: &str = "__kettu_home_sign_in__";
 const REMOTE_HOST_PREFIX: &str = "kettu-host:";
@@ -78,6 +85,32 @@ struct WireProjectScript {
     icon: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WireTerminalFolderOption {
+    key: String,
+    name: String,
+    hint: String,
+    source: &'static str,
+    is_current: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FolderCandidate {
+    key: String,
+    name: String,
+    hint: String,
+    source: &'static str,
+    is_current: bool,
+    target_project_path: String,
+    relative_folder: Option<String>,
+}
+
+struct DiscoveredRepo {
+    path: String,
+    name: String,
+}
+
 struct ProjectEntry {
     path: String,
     drive_path: Option<String>,
@@ -88,18 +121,35 @@ struct ProjectEntry {
     archived: bool,
 }
 
-/// Loads `{"scripts":[...],"folders":[...],"folderOptions":[...]}` for an ordinary local
+/// Loads `{"scripts":[...],"folders":[...],"folderOptions":[...]}` for a local
 /// terminal `list` request.
-///
-/// `profile` is the data directory containing `state/projects.json`, `base` is the trusted
-/// project path, and `workspace` is the trusted local cwd. Returns `Err("needs_host")`
-/// whenever exact fidelity or safety requires the full Node host service.
 pub(super) fn metadata(
     profile: &Path,
     base: &Path,
     workspace: &Path,
 ) -> Result<Value, &'static str> {
     metadata_for_platform(profile, base, workspace, HOST_IS_WINDOWS)
+}
+
+/// Resolves an opaque 16-hex `folderKey` to `(target_project_path, relative_folder)`
+/// for a local terminal `create` request.
+pub(super) fn resolve_folder_key(
+    profile: &Path,
+    base: &Path,
+    workspace: &Path,
+    folder_key: &str,
+) -> Result<Option<(String, Option<String>)>, &'static str> {
+    resolve_folder_key_for_platform(profile, base, workspace, folder_key, HOST_IS_WINDOWS)
+}
+
+/// Looks up a validated persisted project script by `script_id` on `base`,
+/// returning `(name, command)`.
+pub(super) fn find_project_script(
+    profile: &Path,
+    base: &Path,
+    script_id: &str,
+) -> Result<Option<(String, String)>, &'static str> {
+    find_project_script_for_platform(profile, base, script_id, HOST_IS_WINDOWS)
 }
 
 fn metadata_for_platform(
@@ -112,109 +162,630 @@ fn metadata_for_platform(
     let workspace_str = validate_trusted_local_path(workspace, is_windows)?;
 
     let projects = load_projects(profile, is_windows)?;
+    let base_project = find_project_for_scripts(&projects, base, base_str, is_windows);
+    let matched_project = find_matching_project(
+        &projects,
+        base,
+        base_str,
+        workspace,
+        workspace_str,
+        is_windows,
+    );
 
-    // Reject mapped-drive aliases, secondary roots, and remembered-repo targets.
-    for project in &projects {
-        if let Some(drive) = project.drive_path.as_deref()
-            && (is_folder_within(base_str, drive, is_windows)
-                || is_folder_within(workspace_str, drive, is_windows))
-        {
-            return Err(NEEDS_HOST);
-        }
-        if !project.archived {
-            for folder in &project.extra_folders {
-                if same_folder_path(folder, base_str, is_windows)
-                    || same_folder_path(folder, workspace_str, is_windows)
-                    || is_folder_within(workspace_str, folder, is_windows)
-                {
-                    return Err(NEEDS_HOST);
-                }
-            }
-            for repo in &project.remembered_repositories {
-                let abs = resolve_remembered_path(&project.path, repo, is_windows);
-                if same_folder_path(&abs, base_str, is_windows)
-                    || same_folder_path(&abs, workspace_str, is_windows)
-                {
-                    return Err(NEEDS_HOST);
-                }
-            }
-        }
-    }
-
-    let base_project = projects
-        .iter()
-        .find(|p| same_folder_path(&p.path, base_str, is_windows));
-    if base_project.is_some_and(|p| p.archived) {
-        return Err(NEEDS_HOST);
-    }
-
-    // If raw base or workspace did not match directly, verify neither is a symlink/alias
-    // pointing at a stored project path in `projects.json`.
-    let workspace_exact = projects
-        .iter()
-        .find(|p| !p.archived && same_folder_path(&p.path, workspace_str, is_windows));
-    if base_project.is_none() && canonical_matches_any(base, &projects, is_windows)? {
-        return Err(NEEDS_HOST);
-    }
-    if workspace_exact.is_none() && canonical_matches_any(workspace, &projects, is_windows)? {
-        return Err(NEEDS_HOST);
-    }
-
-    // Mirror `findMatchingProject`: exact workspace, exact base, or deepest containing root.
-    let matched_project = if let Some(exact_ws) = workspace_exact {
-        if let Some(bp) = base_project
-            && !same_folder_path(&bp.path, &exact_ws.path, is_windows)
-        {
-            return Err(NEEDS_HOST);
-        }
-        Some(exact_ws)
-    } else if let Some(bp) = base_project {
-        Some(bp)
-    } else {
-        // Without an exact match, check if `base` lies inside another active project where
-        // Step 2 (discovered sub-repository match) could select that project.
-        if projects.iter().any(|p| {
-            !p.archived
-                && (is_folder_within(base_str, &p.path, is_windows)
-                    || p.extra_folders
-                        .iter()
-                        .any(|f| is_folder_within(base_str, f, is_windows)))
-        }) {
-            return Err(NEEDS_HOST);
-        }
-        deepest_containing_project(&projects, workspace_str, is_windows)
-    };
-
-    if let Some(project) = matched_project {
-        // Multi-root or remembered-repo projects use `folderOptions` / `folderKey` workflows.
-        if !project.extra_folders.is_empty() || !project.remembered_repositories.is_empty() {
-            return Err(NEEDS_HOST);
-        }
-        // When workspace lies within the project root, ensure no shallow sub-repository
-        // would populate `folderOptions`. Linked worktrees outside `project.path` stay
-        // single-root (`folderOptions: []`) in `resolveTerminalFolders`.
-        if is_folder_within(workspace_str, &project.path, is_windows)
-            && has_shallow_subrepo(
-                Path::new(&project.path),
-                &project.ignore_repositories,
-                is_windows,
-            )?
-        {
-            return Err(NEEDS_HOST);
-        }
-    }
-
-    let scripts = match base_project {
-        Some(project) => build_wire_scripts(&project.scripts)?,
+    let folder_options: Vec<WireTerminalFolderOption> = match matched_project {
+        Some(project) => resolve_terminal_folders(project, workspace_str, is_windows)
+            .into_iter()
+            .map(|c| WireTerminalFolderOption {
+                key: c.key,
+                name: c.name,
+                hint: c.hint,
+                source: c.source,
+                is_current: c.is_current,
+            })
+            .collect(),
         None => Vec::new(),
     };
-    let folders = list_visible_subfolders(workspace)?;
+
+    let scripts = match base_project {
+        Some(project) => build_wire_scripts(&project.scripts),
+        None => Vec::new(),
+    };
+    let folders = list_visible_subfolders(workspace);
 
     Ok(json!({
         "scripts": scripts,
         "folders": folders,
-        "folderOptions": [],
+        "folderOptions": folder_options,
     }))
+}
+
+fn resolve_folder_key_for_platform(
+    profile: &Path,
+    base: &Path,
+    workspace: &Path,
+    folder_key: &str,
+    is_windows: bool,
+) -> Result<Option<(String, Option<String>)>, &'static str> {
+    let base_str = validate_trusted_local_path(base, is_windows)?;
+    let workspace_str = validate_trusted_local_path(workspace, is_windows)?;
+
+    let projects = load_projects(profile, is_windows)?;
+    let Some(project) = find_matching_project(
+        &projects,
+        base,
+        base_str,
+        workspace,
+        workspace_str,
+        is_windows,
+    ) else {
+        return Ok(None);
+    };
+
+    let candidates = resolve_terminal_folders(project, workspace_str, is_windows);
+    Ok(candidates
+        .into_iter()
+        .find(|c| c.key == folder_key)
+        .map(|c| (c.target_project_path, c.relative_folder)))
+}
+
+fn find_project_script_for_platform(
+    profile: &Path,
+    base: &Path,
+    script_id: &str,
+    is_windows: bool,
+) -> Result<Option<(String, String)>, &'static str> {
+    let base_str = validate_trusted_local_path(base, is_windows)?;
+    let projects = load_projects(profile, is_windows)?;
+    let Some(project) = find_project_for_scripts(&projects, base, base_str, is_windows) else {
+        return Ok(None);
+    };
+    Ok(project
+        .scripts
+        .iter()
+        .find(|s| s.id == script_id)
+        .map(|s| (s.name.clone(), s.command.clone())))
+}
+
+// -----------------------------------------------------------------------------
+// Project matching and multi-folder / multi-repository resolution
+// -----------------------------------------------------------------------------
+
+fn project_matches_exact(project: &ProjectEntry, target: &str, is_windows: bool) -> bool {
+    same_folder_path(&project.path, target, is_windows)
+        || project
+            .drive_path
+            .as_deref()
+            .is_some_and(|d| same_folder_path(d, target, is_windows))
+}
+
+fn find_project_for_scripts<'a>(
+    projects: &'a [ProjectEntry],
+    base: &Path,
+    base_str: &str,
+    is_windows: bool,
+) -> Option<&'a ProjectEntry> {
+    if let Some(found) = projects
+        .iter()
+        .find(|p| !p.archived && project_matches_exact(p, base_str, is_windows))
+    {
+        return Some(found);
+    }
+    let canon = canonicalize_clean(base, is_windows)?;
+    projects.iter().find(|p| {
+        !p.archived
+            && (same_folder_path(&p.path, &canon, is_windows)
+                || p.drive_path
+                    .as_deref()
+                    .is_some_and(|d| same_folder_path(d, &canon, is_windows))
+                || canonicalize_clean(Path::new(&p.path), is_windows)
+                    .is_some_and(|pc| same_folder_path(&pc, &canon, is_windows)))
+    })
+}
+
+fn find_matching_project<'a>(
+    projects: &'a [ProjectEntry],
+    base: &Path,
+    base_str: &str,
+    workspace: &Path,
+    workspace_str: &str,
+    is_windows: bool,
+) -> Option<&'a ProjectEntry> {
+    // 1. Exact project root match on workspace, then base.
+    for target in [workspace_str, base_str] {
+        if let Some(found) = projects
+            .iter()
+            .find(|p| !p.archived && project_matches_exact(p, target, is_windows))
+        {
+            return Some(found);
+        }
+    }
+
+    // 2. Associated extra folder or remembered repository match on workspace, then base.
+    for target in [workspace_str, base_str] {
+        if let Some(found) = projects.iter().find(|p| {
+            !p.archived
+                && (p
+                    .extra_folders
+                    .iter()
+                    .any(|f| same_folder_path(f, target, is_windows))
+                    || p.remembered_repositories.iter().any(|r| {
+                        let abs = resolve_remembered_path(&p.path, r, is_windows);
+                        same_folder_path(&abs, target, is_windows)
+                    }))
+        }) {
+            return Some(found);
+        }
+    }
+
+    // 3. Canonical symlink alias match on workspace, then base.
+    for path in [workspace, base] {
+        if let Some(canon) = canonicalize_clean(path, is_windows)
+            && let Some(found) = projects.iter().find(|p| {
+                !p.archived
+                    && (project_matches_exact(p, &canon, is_windows)
+                        || p.extra_folders
+                            .iter()
+                            .any(|f| same_folder_path(f, &canon, is_windows))
+                        || canonicalize_clean(Path::new(&p.path), is_windows)
+                            .is_some_and(|pc| same_folder_path(&pc, &canon, is_windows)))
+            })
+        {
+            return Some(found);
+        }
+    }
+
+    // 4. Deepest containing root across primary root, drive alias, and extra folders.
+    let mut best: Option<(&'a ProjectEntry, usize)> = None;
+    for project in projects {
+        if project.archived {
+            continue;
+        }
+        let mut roots: Vec<&str> = Vec::with_capacity(2 + project.extra_folders.len());
+        roots.push(&project.path);
+        if let Some(drive) = project.drive_path.as_deref() {
+            roots.push(drive);
+        }
+        for folder in &project.extra_folders {
+            roots.push(folder);
+        }
+        for root in roots {
+            if is_folder_within(workspace_str, root, is_windows) {
+                let len = normalize_folder_path_key(root, is_windows).len();
+                if best.is_none_or(|(_, best_len)| len > best_len) {
+                    best = Some((project, len));
+                }
+            }
+        }
+    }
+    best.map(|(p, _)| p)
+}
+
+fn resolve_terminal_folders(
+    project: &ProjectEntry,
+    workspace_str: &str,
+    is_windows: bool,
+) -> Vec<FolderCandidate> {
+    let mut registered_folders: Vec<String> = Vec::with_capacity(1 + project.extra_folders.len());
+    let mut seen_reg = HashSet::new();
+    let push_reg = |folder: &str, out: &mut Vec<String>, seen: &mut HashSet<String>| {
+        if folder.trim().is_empty() {
+            return;
+        }
+        let key = normalize_folder_path_key(folder, is_windows);
+        if seen.insert(key) {
+            out.push(folder.to_owned());
+        }
+    };
+    push_reg(&project.path, &mut registered_folders, &mut seen_reg);
+    for folder in &project.extra_folders {
+        push_reg(folder, &mut registered_folders, &mut seen_reg);
+    }
+
+    let discovered_repos = discover_project_repositories(project, is_windows);
+
+    let mut known_roots: Vec<&str> =
+        Vec::with_capacity(registered_folders.len() + discovered_repos.len() + 1);
+    for f in &registered_folders {
+        known_roots.push(f);
+    }
+    for r in &discovered_repos {
+        known_roots.push(&r.path);
+    }
+    if let Some(drive) = project.drive_path.as_deref() {
+        known_roots.push(drive);
+    }
+
+    // Linked worktree sessions live outside the project's known roots: stay single-root.
+    if !known_roots
+        .iter()
+        .any(|root| is_folder_within(workspace_str, root, is_windows))
+    {
+        return Vec::new();
+    }
+
+    struct RawCandidate {
+        path: String,
+        name: String,
+        source: &'static str,
+    }
+
+    let mut raw_candidates: Vec<RawCandidate> = Vec::new();
+    let mut seen = HashSet::new();
+    let mut add = |folder_path: &str, name: &str, source: &'static str| {
+        let key = normalize_folder_path_key(folder_path, is_windows);
+        if !seen.insert(key) {
+            return;
+        }
+        let fallback_name = folder_basename(folder_path);
+        let chosen_name = if name.is_empty() { fallback_name } else { name };
+        raw_candidates.push(RawCandidate {
+            path: folder_path.to_owned(),
+            name: sanitize_label(chosen_name, "folder"),
+            source,
+        });
+    };
+
+    if is_existing_dir(&project.path) {
+        add(&project.path, folder_basename(&project.path), "root");
+    }
+    for repo in &discovered_repos {
+        add(&repo.path, &repo.name, "discovered");
+    }
+    for folder in &registered_folders {
+        if same_folder_path(folder, &project.path, is_windows) {
+            continue;
+        }
+        if is_existing_dir(folder) {
+            add(folder, folder_basename(folder), "added");
+        }
+    }
+
+    if raw_candidates.len() <= 1 {
+        return Vec::new();
+    }
+
+    let mut out = Vec::with_capacity(raw_candidates.len());
+    for item in raw_candidates {
+        let is_current = same_folder_path(&item.path, workspace_str, is_windows);
+        let rel_from_project =
+            if item.source == "root" || same_folder_path(&item.path, &project.path, is_windows) {
+                None
+            } else {
+                relative_subpath(&project.path, &item.path, is_windows)
+            };
+        let raw_hint =
+            if item.source == "root" || same_folder_path(&item.path, &project.path, is_windows) {
+                compact_display_path(&item.path)
+            } else {
+                rel_from_project.unwrap_or_else(|| compact_display_path(&item.path))
+            };
+        let hint = sanitize_label(&raw_hint, "");
+
+        let inside_current = if !is_current {
+            relative_subpath(workspace_str, &item.path, is_windows)
+        } else {
+            None
+        };
+        let (target_project_path, relative_folder) = if let Some(rel) = inside_current {
+            (workspace_str.to_owned(), Some(rel))
+        } else if item.source == "discovered" {
+            let parent_root = registered_folders.iter().find(|root| {
+                is_existing_dir(root) && is_folder_within(&item.path, root, is_windows)
+            });
+            let rel_from_parent =
+                parent_root.and_then(|root| relative_subpath(root, &item.path, is_windows));
+            if let (Some(parent), Some(rel)) = (parent_root, rel_from_parent) {
+                (parent.clone(), Some(rel))
+            } else {
+                (item.path.clone(), None)
+            }
+        } else {
+            (item.path.clone(), None)
+        };
+
+        out.push(FolderCandidate {
+            key: make_folder_key(item.source, &item.path, is_windows),
+            name: item.name,
+            hint,
+            source: item.source,
+            is_current,
+            target_project_path,
+            relative_folder,
+        });
+    }
+    out
+}
+
+fn discover_project_repositories(project: &ProjectEntry, is_windows: bool) -> Vec<DiscoveredRepo> {
+    let ignored: HashSet<String> = project
+        .ignore_repositories
+        .iter()
+        .map(|rel| relative_key(rel, is_windows))
+        .collect();
+
+    let mut out = Vec::new();
+    let mut seen_paths = HashSet::new();
+    seen_paths.insert(normalize_folder_path_key(&project.path, is_windows));
+
+    let project_root = Path::new(&project.path);
+    if is_existing_dir(&project.path) {
+        let module_roots = resolve_enclosing_module_roots(&project.path, is_windows);
+        let shallow_rels = scan_shallow_subrepos(project_root, &module_roots, &ignored, is_windows);
+        for rel in shallow_rels {
+            let abs = join_relative_path(&project.path, &rel, is_windows);
+            let key = normalize_folder_path_key(&abs, is_windows);
+            if seen_paths.insert(key) {
+                let name = folder_basename(&abs).to_owned();
+                out.push(DiscoveredRepo { path: abs, name });
+            }
+        }
+    }
+
+    for remembered in &project.remembered_repositories {
+        if let Some(norm) = normalize_repository_path(remembered)
+            && ignored.contains(&relative_key(&norm, is_windows))
+        {
+            continue;
+        }
+        let abs = resolve_remembered_path(&project.path, remembered, is_windows);
+        let key = normalize_folder_path_key(&abs, is_windows);
+        if seen_paths.contains(&key) {
+            continue;
+        }
+        let path = Path::new(&abs);
+        if is_existing_dir(&abs) && has_any_git_marker(path) {
+            seen_paths.insert(key);
+            let name = folder_basename(&abs).to_owned();
+            out.push(DiscoveredRepo { path: abs, name });
+        }
+    }
+
+    out
+}
+
+fn scan_shallow_subrepos(
+    project_root: &Path,
+    module_roots: &[String],
+    ignored: &HashSet<String>,
+    is_windows: bool,
+) -> Vec<String> {
+    let Ok(level1) = fs::read_dir(project_root) else {
+        return Vec::new();
+    };
+    let mut probed: usize = 0;
+    let mut found: Vec<String> = Vec::new();
+    let mut plain_dirs: Vec<(String, PathBuf)> = Vec::new();
+
+    for entry_res in level1 {
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        let Some((name, child_path)) = shallow_candidate_dir(&entry) else {
+            continue;
+        };
+        probed += 1;
+        if probed > MAX_SHALLOW_PROBE_DIRS {
+            break;
+        }
+        match classify_shallow_folder(&child_path, module_roots, is_windows) {
+            ShallowKind::Repository => {
+                if !ignored.contains(&relative_key(&name, is_windows)) {
+                    found.push(name);
+                }
+            }
+            ShallowKind::Plain => plain_dirs.push((name, child_path)),
+            ShallowKind::Skipped => {}
+        }
+    }
+
+    for (parent_name, parent_path) in plain_dirs {
+        if probed >= MAX_SHALLOW_PROBE_DIRS {
+            break;
+        }
+        let Ok(level2) = fs::read_dir(&parent_path) else {
+            continue;
+        };
+        for entry_res in level2 {
+            let Ok(entry) = entry_res else {
+                continue;
+            };
+            let Some((child_name, child_path)) = shallow_candidate_dir(&entry) else {
+                continue;
+            };
+            probed += 1;
+            if probed > MAX_SHALLOW_PROBE_DIRS {
+                break;
+            }
+            if classify_shallow_folder(&child_path, module_roots, is_windows)
+                == ShallowKind::Repository
+            {
+                let rel = format!("{parent_name}/{child_name}");
+                if !ignored.contains(&relative_key(&rel, is_windows)) {
+                    found.push(rel);
+                }
+            }
+        }
+    }
+
+    found.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+    found.truncate(MAX_DISCOVERED_REPOSITORIES);
+    found
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShallowKind {
+    Repository,
+    Plain,
+    Skipped,
+}
+
+fn classify_shallow_folder(dir: &Path, module_roots: &[String], is_windows: bool) -> ShallowKind {
+    let git_path = dir.join(".git");
+    let Ok(meta) = fs::symlink_metadata(&git_path) else {
+        return ShallowKind::Plain;
+    };
+    if is_symlink_or_reparse(&meta) {
+        return ShallowKind::Skipped;
+    }
+    if meta.is_dir() {
+        return ShallowKind::Repository;
+    }
+    if meta.is_file() {
+        if !module_roots.is_empty()
+            && let Some(target) = read_gitdir_target(dir, &git_path, is_windows)
+            && module_roots
+                .iter()
+                .any(|root| is_folder_within(&target, root, is_windows))
+        {
+            return ShallowKind::Repository;
+        }
+        return ShallowKind::Skipped;
+    }
+    ShallowKind::Skipped
+}
+
+fn has_any_git_marker(dir: &Path) -> bool {
+    fs::symlink_metadata(dir.join(".git"))
+        .is_ok_and(|meta| !is_symlink_or_reparse(&meta) && (meta.is_dir() || meta.is_file()))
+}
+
+fn resolve_enclosing_module_roots(project_path: &str, is_windows: bool) -> Vec<String> {
+    let mut current = PathBuf::from(project_path);
+    for _ in 0..MAX_ANCESTOR_STEPS {
+        let git_path = current.join(".git");
+        if let Ok(meta) = fs::symlink_metadata(&git_path)
+            && !is_symlink_or_reparse(&meta)
+        {
+            if meta.is_dir() {
+                let mut roots = Vec::new();
+                let modules = git_path.join("modules");
+                if let Some(s) = modules.to_str() {
+                    roots.push(s.to_owned());
+                }
+                if let Some(canon) = canonicalize_clean(&modules, is_windows)
+                    && !roots
+                        .iter()
+                        .any(|r| same_folder_path(r, &canon, is_windows))
+                {
+                    roots.push(canon);
+                }
+                return roots;
+            }
+            if meta.is_file()
+                && let Some(git_dir) = read_gitdir_target(&current, &git_path, is_windows)
+            {
+                let mut roots = Vec::new();
+                let modules = Path::new(&git_dir).join("modules");
+                if let Some(s) = modules.to_str() {
+                    roots.push(s.to_owned());
+                }
+                if let Some(canon) = canonicalize_clean(&modules, is_windows)
+                    && !roots
+                        .iter()
+                        .any(|r| same_folder_path(r, &canon, is_windows))
+                {
+                    roots.push(canon);
+                }
+                let commondir_path = Path::new(&git_dir).join("commondir");
+                if let Some(rel_common) = read_bounded_small_text(&commondir_path) {
+                    let trimmed = rel_common.trim();
+                    if !trimmed.is_empty() {
+                        let common = resolve_relative_or_abs(Path::new(&git_dir), trimmed);
+                        let common_modules = common.join("modules");
+                        if let Some(s) = common_modules.to_str()
+                            && !roots.iter().any(|r| same_folder_path(r, s, is_windows))
+                        {
+                            roots.push(s.to_owned());
+                        }
+                        if let Some(canon) = canonicalize_clean(&common_modules, is_windows)
+                            && !roots
+                                .iter()
+                                .any(|r| same_folder_path(r, &canon, is_windows))
+                        {
+                            roots.push(canon);
+                        }
+                    }
+                }
+                return roots;
+            }
+        }
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        if parent == current {
+            break;
+        }
+        current = parent.to_path_buf();
+    }
+    Vec::new()
+}
+
+fn read_bounded_small_text(path: &Path) -> Option<String> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if is_symlink_or_reparse(&meta) || !meta.is_file() || meta.len() > MAX_GIT_POINTER_BYTES as u64
+    {
+        return None;
+    }
+    let file = File::open(path).ok()?;
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    file.take((MAX_GIT_POINTER_BYTES as u64) + 1)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() > MAX_GIT_POINTER_BYTES {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
+fn read_gitdir_target(base_dir: &Path, git_file: &Path, is_windows: bool) -> Option<String> {
+    let text = read_bounded_small_text(git_file)?;
+    let first_line = text.lines().next()?.trim();
+    let rest = first_line.strip_prefix("gitdir:")?.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    let resolved = resolve_relative_or_abs(base_dir, rest);
+    canonicalize_clean(&resolved, is_windows).or_else(|| resolved.to_str().map(str::to_owned))
+}
+
+fn resolve_relative_or_abs(base_dir: &Path, target: &str) -> PathBuf {
+    let candidate = Path::new(target);
+    let joined = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        base_dir.join(candidate)
+    };
+    let mut normalized = PathBuf::new();
+    for comp in joined.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
+fn shallow_candidate_dir(entry: &fs::DirEntry) -> Option<(String, PathBuf)> {
+    let ft = entry.file_type().ok()?;
+    if !ft.is_dir() || ft.is_symlink() {
+        return None;
+    }
+    let name = entry.file_name().into_string().ok()?;
+    if name.starts_with('.') || name == "node_modules" {
+        return None;
+    }
+    let path = entry.path();
+    #[cfg(windows)]
+    {
+        let meta = fs::symlink_metadata(&path).ok()?;
+        if is_symlink_or_reparse(&meta) || !meta.is_dir() {
+            return None;
+        }
+    }
+    Some((name, path))
 }
 
 // -----------------------------------------------------------------------------
@@ -232,18 +803,32 @@ fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
     meta.file_type().is_symlink()
 }
 
+fn is_existing_dir(path: &str) -> bool {
+    fs::metadata(path).is_ok_and(|meta| meta.is_dir())
+}
+
+fn canonicalize_clean(path: &Path, is_windows: bool) -> Option<String> {
+    let canon = fs::canonicalize(path).ok()?;
+    let raw = canon.to_str()?;
+    if is_windows {
+        Some(strip_windows_prefix(raw).into_owned())
+    } else {
+        Some(raw.to_owned())
+    }
+}
+
 fn validate_trusted_local_path<'a>(
     path: &'a Path,
     is_windows: bool,
 ) -> Result<&'a str, &'static str> {
-    let raw = path.to_str().ok_or(NEEDS_HOST)?;
+    let raw = path.to_str().ok_or(OPERATION_RESTRICTED)?;
     if raw.is_empty()
         || utf16_len(raw) > MAX_PATH_UTF16
         || raw.chars().any(char::is_control)
         || raw == HOME_SIGN_IN_WORKSPACE
         || raw.starts_with(REMOTE_HOST_PREFIX)
     {
-        return Err(NEEDS_HOST);
+        return Err(OPERATION_RESTRICTED);
     }
     let stripped = if is_windows {
         strip_windows_prefix(raw)
@@ -251,34 +836,28 @@ fn validate_trusted_local_path<'a>(
         Cow::Borrowed(raw)
     };
     if !is_absolute_path(&stripped, is_windows) {
-        return Err(NEEDS_HOST);
+        return Err(OPERATION_RESTRICTED);
     }
     if path.components().any(|c| matches!(c, Component::ParentDir)) {
-        return Err(NEEDS_HOST);
-    }
-    match fs::symlink_metadata(path) {
-        Ok(meta) if is_symlink_or_reparse(&meta) => return Err(NEEDS_HOST),
-        Ok(_) => {}
-        Err(err) if err.kind() == ErrorKind::NotFound => {}
-        Err(_) => return Err(NEEDS_HOST),
+        return Err(OPERATION_RESTRICTED);
     }
     Ok(raw)
 }
 
 fn validate_profile_root(profile: &Path) -> Result<bool, &'static str> {
-    let raw = profile.to_str().ok_or(NEEDS_HOST)?;
+    let raw = profile.to_str().ok_or(REQUEST_FAILED)?;
     if raw.is_empty() || utf16_len(raw) > MAX_PATH_UTF16 || raw.chars().any(char::is_control) {
-        return Err(NEEDS_HOST);
+        return Err(REQUEST_FAILED);
     }
     match fs::symlink_metadata(profile) {
         Ok(meta) => {
             if is_symlink_or_reparse(&meta) || !meta.is_dir() {
-                return Err(NEEDS_HOST);
+                return Err(REQUEST_FAILED);
             }
             Ok(true)
         }
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
-        Err(_) => Err(NEEDS_HOST),
+        Err(_) => Err(REQUEST_FAILED),
     }
 }
 
@@ -287,7 +866,7 @@ fn probe_rel_entry(
     segments: &[&str],
 ) -> Result<Option<(PathBuf, fs::Metadata)>, &'static str> {
     if segments.is_empty() {
-        return Err(NEEDS_HOST);
+        return Err(REQUEST_FAILED);
     }
     let mut current = profile.to_path_buf();
     for (idx, seg) in segments.iter().enumerate() {
@@ -298,25 +877,25 @@ fn probe_rel_entry(
             || seg.contains('\\')
             || seg.contains('\0')
         {
-            return Err(NEEDS_HOST);
+            return Err(REQUEST_FAILED);
         }
         current.push(seg);
         let is_last = idx + 1 == segments.len();
         match fs::symlink_metadata(&current) {
             Ok(meta) => {
                 if is_symlink_or_reparse(&meta) {
-                    return Err(NEEDS_HOST);
+                    return Err(REQUEST_FAILED);
                 }
                 if !is_last {
                     if !meta.is_dir() {
-                        return Err(NEEDS_HOST);
+                        return Err(REQUEST_FAILED);
                     }
                 } else {
                     return Ok(Some((current, meta)));
                 }
             }
             Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(_) => return Err(NEEDS_HOST),
+            Err(_) => return Err(REQUEST_FAILED),
         }
     }
     Ok(None)
@@ -324,25 +903,30 @@ fn probe_rel_entry(
 
 fn open_safe_regular_file(path: &Path, lstat_meta: &fs::Metadata) -> Result<File, &'static str> {
     if is_symlink_or_reparse(lstat_meta) || !lstat_meta.is_file() {
-        return Err(NEEDS_HOST);
+        return Err(REQUEST_FAILED);
     }
     let mut opts = OpenOptions::new();
     opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
         opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
-    let file = opts.open(path).map_err(|_| NEEDS_HOST)?;
-    let opened_meta = file.metadata().map_err(|_| NEEDS_HOST)?;
+    let file = opts.open(path).map_err(|_| REQUEST_FAILED)?;
+    let opened_meta = file.metadata().map_err(|_| REQUEST_FAILED)?;
     if is_symlink_or_reparse(&opened_meta) || !opened_meta.is_file() {
-        return Err(NEEDS_HOST);
+        return Err(REQUEST_FAILED);
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         if opened_meta.dev() != lstat_meta.dev() || opened_meta.ino() != lstat_meta.ino() {
-            return Err(NEEDS_HOST);
+            return Err(REQUEST_FAILED);
         }
     }
     Ok(file)
@@ -357,17 +941,17 @@ fn read_safe_json(
         return Ok(None);
     };
     if !meta.is_file() || meta.len() > max_bytes as u64 {
-        return Err(NEEDS_HOST);
+        return Err(REQUEST_FAILED);
     }
     let file = open_safe_regular_file(&path, &meta)?;
     let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes));
     file.take((max_bytes as u64) + 1)
         .read_to_end(&mut buf)
-        .map_err(|_| NEEDS_HOST)?;
+        .map_err(|_| REQUEST_FAILED)?;
     if buf.len() > max_bytes {
-        return Err(NEEDS_HOST);
+        return Err(REQUEST_FAILED);
     }
-    let value: Value = serde_json::from_slice(&buf).map_err(|_| NEEDS_HOST)?;
+    let value: Value = serde_json::from_slice(&buf).map_err(|_| REQUEST_FAILED)?;
     Ok(Some(value))
 }
 
@@ -379,13 +963,7 @@ fn load_projects(profile: &Path, is_windows: bool) -> Result<Vec<ProjectEntry>, 
         return Ok(Vec::new());
     };
     if !state_meta.is_dir() {
-        return Err(NEEDS_HOST);
-    }
-    // Pending project moves require Node settlement before trusting `projects.json`.
-    if probe_rel_entry(profile, &["state", "project-move"])?.is_some()
-        || probe_rel_entry(profile, &["state", "project-move-request.json"])?.is_some()
-    {
-        return Err(NEEDS_HOST);
+        return Err(REQUEST_FAILED);
     }
     let Some(raw) = read_safe_json(
         profile,
@@ -403,71 +981,70 @@ fn load_projects(profile: &Path, is_windows: bool) -> Result<Vec<ProjectEntry>, 
 // -----------------------------------------------------------------------------
 
 fn parse_projects_file(raw: &Value, is_windows: bool) -> Result<Vec<ProjectEntry>, &'static str> {
-    let obj = raw.as_object().ok_or(NEEDS_HOST)?;
+    let obj = raw.as_object().ok_or(REQUEST_FAILED)?;
     if obj.get("version").and_then(json_safe_nonneg_u64) != Some(PROJECTS_VERSION) {
-        return Err(NEEDS_HOST);
+        return Err(REQUEST_FAILED);
     }
     let list = obj
         .get("projects")
         .and_then(Value::as_array)
-        .ok_or(NEEDS_HOST)?;
+        .ok_or(REQUEST_FAILED)?;
     if list.len() > MAX_PROJECTS {
-        return Err(NEEDS_HOST);
+        return Err(REQUEST_FAILED);
     }
 
-    let mut seen_keys = HashSet::with_capacity(list.len());
-    let mut projects = Vec::with_capacity(list.len());
+    let mut index_by_key: HashMap<String, usize> = HashMap::with_capacity(list.len());
+    let mut projects: Vec<ProjectEntry> = Vec::with_capacity(list.len());
 
     for item in list {
-        let rec = item.as_object().ok_or(NEEDS_HOST)?;
-        let path_str = rec.get("path").and_then(Value::as_str).ok_or(NEEDS_HOST)?;
-        let _name = rec.get("name").and_then(Value::as_str).ok_or(NEEDS_HOST)?;
+        let rec = item.as_object().ok_or(REQUEST_FAILED)?;
+        let path_str = rec
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or(REQUEST_FAILED)?;
+        let _name = rec
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or(REQUEST_FAILED)?;
         let _added_at = rec
             .get("addedAt")
             .and_then(json_time_f64)
-            .ok_or(NEEDS_HOST)?;
+            .ok_or(REQUEST_FAILED)?;
         let _last_opened_at = rec
             .get("lastOpenedAt")
             .and_then(json_time_f64)
-            .ok_or(NEEDS_HOST)?;
+            .ok_or(REQUEST_FAILED)?;
 
         if path_str.is_empty()
             || utf16_len(path_str) > MAX_PATH_UTF16
             || path_str.chars().any(char::is_control)
             || !is_absolute_path(path_str, is_windows)
         {
-            return Err(NEEDS_HOST);
+            return Err(REQUEST_FAILED);
         }
 
         let key = normalize_folder_path_key(path_str, is_windows);
-        if !seen_keys.insert(key.clone()) {
-            // Duplicate project entries require Node's merge + backup workflow.
-            return Err(NEEDS_HOST);
-        }
-
         let drive_path = rec
             .get("drivePath")
             .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
             .map(str::to_owned);
         let archived = rec.get("archivedAt").and_then(json_time_f64).is_some();
 
         let mut seen_folders = HashSet::new();
-        seen_folders.insert(key);
+        seen_folders.insert(key.clone());
         let mut extra_folders = Vec::new();
         if let Some(arr) = rec.get("folders").and_then(Value::as_array) {
             for entry in arr {
                 let Some(folder) = entry.as_str() else {
                     continue;
                 };
-                if folder.is_empty() {
-                    continue;
-                }
-                if utf16_len(folder) > MAX_PATH_UTF16
+                if folder.is_empty()
+                    || utf16_len(folder) > MAX_PATH_UTF16
                     || folder.chars().any(char::is_control)
                     || !is_absolute_path(folder, is_windows)
                 {
-                    return Err(NEEDS_HOST);
+                    continue;
                 }
                 let fkey = normalize_folder_path_key(folder, is_windows);
                 if seen_folders.insert(fkey) {
@@ -520,15 +1097,65 @@ fn parse_projects_file(raw: &Value, is_windows: bool) -> Result<Vec<ProjectEntry
 
         let scripts = parse_project_scripts(rec.get("scripts"));
 
-        projects.push(ProjectEntry {
-            path: path_str.to_owned(),
-            drive_path,
-            extra_folders,
-            ignore_repositories,
-            remembered_repositories,
-            scripts,
-            archived,
-        });
+        if let Some(&existing_idx) = index_by_key.get(&key) {
+            // Merge duplicate project records matching `mergeDuplicateProjects`.
+            let existing = &mut projects[existing_idx];
+            existing.archived = existing.archived && archived;
+            if existing.drive_path.is_none() {
+                existing.drive_path = drive_path;
+            }
+            for folder in extra_folders {
+                let fk = normalize_folder_path_key(&folder, is_windows);
+                if !same_folder_path(&existing.path, &folder, is_windows)
+                    && !existing
+                        .extra_folders
+                        .iter()
+                        .any(|f| normalize_folder_path_key(f, is_windows) == fk)
+                {
+                    existing.extra_folders.push(folder);
+                }
+            }
+            for ig in ignore_repositories {
+                let ik = relative_key(&ig, is_windows);
+                if !existing
+                    .ignore_repositories
+                    .iter()
+                    .any(|e| relative_key(e, is_windows) == ik)
+                {
+                    existing.ignore_repositories.push(ig);
+                }
+            }
+            for rem in remembered_repositories {
+                let rk = normalize_folder_path_key(&rem, is_windows);
+                if !existing
+                    .remembered_repositories
+                    .iter()
+                    .any(|e| normalize_folder_path_key(e, is_windows) == rk)
+                {
+                    existing.remembered_repositories.push(rem);
+                }
+            }
+            for script in scripts {
+                if existing.scripts.len() >= MAX_PROJECT_SCRIPTS {
+                    break;
+                }
+                if !existing.scripts.iter().any(|s| s.id == script.id) {
+                    existing.scripts.push(script);
+                }
+            }
+        } else {
+            let idx = projects.len();
+            index_by_key.insert(key, idx);
+            projects.push(ProjectEntry {
+                path: path_str.to_owned(),
+                drive_path,
+                extra_folders,
+                ignore_repositories,
+                remembered_repositories,
+                scripts,
+                archived,
+            });
+        }
     }
 
     Ok(projects)
@@ -606,15 +1233,11 @@ fn validate_project_script(value: &Value) -> Option<ParsedScript> {
     })
 }
 
-fn build_wire_scripts(scripts: &[ParsedScript]) -> Result<Vec<WireProjectScript>, &'static str> {
+fn build_wire_scripts(scripts: &[ParsedScript]) -> Vec<WireProjectScript> {
     let mut out = Vec::with_capacity(scripts.len());
     for script in scripts {
-        if may_contain_secret(&script.command) {
-            return Err(NEEDS_HOST);
-        }
-        let command = slice_utf16_exact(&script.command, WIRE_SCRIPT_COMMAND_MAX)
-            .ok_or(NEEDS_HOST)?
-            .to_owned();
+        let redacted = redact_log_text(&script.command);
+        let command = slice_utf16_floor(&redacted, WIRE_SCRIPT_COMMAND_MAX).to_owned();
         out.push(WireProjectScript {
             id: script.id.clone(),
             name: script.name.clone(),
@@ -622,190 +1245,23 @@ fn build_wire_scripts(scripts: &[ParsedScript]) -> Result<Vec<WireProjectScript>
             icon: script.icon.clone(),
         });
     }
-    Ok(out)
-}
-
-// Conservative superset of `createRedactor()` patterns in `src/shared/log/redact.ts`.
-// Any command that could be transformed by `redactTerminalText` delegates to Node so
-// secrets are never leaked and redaction stays byte-for-byte identical.
-fn may_contain_secret(text: &str) -> bool {
-    if text.contains("PRIVATE KEY")
-        || text.contains("Bearer")
-        || text.contains("Basic")
-        || text.contains("sk-")
-        || text.contains("ghp_")
-        || text.contains("gho_")
-        || text.contains("ghu_")
-        || text.contains("ghs_")
-        || text.contains("ghr_")
-        || text.contains("github_pat_")
-        || text.contains("AKIA")
-        || text.contains("ASIA")
-        || text.contains(".eyJ")
-        || (text.contains("://") && text.contains('@'))
-    {
-        return true;
-    }
-    if text.contains(':') || text.contains('=') {
-        const KEYWORDS: &[&[u8]] = &[
-            b"key",
-            b"secret",
-            b"token",
-            b"pass",
-            b"pwd",
-            b"credential",
-            b"cookie",
-            b"bearer",
-            b"auth",
-            b"session",
-        ];
-        if KEYWORDS.iter().any(|kw| contains_ascii_ci(text, kw)) {
-            return true;
-        }
-    }
-    false
+    out
 }
 
 // -----------------------------------------------------------------------------
-// Shallow repository probe and visible workspace subfolder listing
+// Visible workspace subfolder listing
 // -----------------------------------------------------------------------------
 
-fn has_shallow_subrepo(
-    project_root: &Path,
-    ignore_repositories: &[String],
-    is_windows: bool,
-) -> Result<bool, &'static str> {
-    match fs::symlink_metadata(project_root) {
-        Ok(meta) => {
-            if is_symlink_or_reparse(&meta) {
-                return Err(NEEDS_HOST);
-            }
-            if !meta.is_dir() {
-                return Ok(false);
-            }
-        }
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
-        Err(_) => return Err(NEEDS_HOST),
+fn list_visible_subfolders(workspace: &Path) -> Vec<String> {
+    let Ok(meta) = fs::metadata(workspace) else {
+        return Vec::new();
+    };
+    if !meta.is_dir() {
+        return Vec::new();
     }
 
-    let ignored: HashSet<String> = ignore_repositories
-        .iter()
-        .map(|rel| relative_key(rel, is_windows))
-        .collect();
-
-    let level1 = fs::read_dir(project_root).map_err(|_| NEEDS_HOST)?;
-    let mut probed: usize = 0;
-    let mut plain_dirs: Vec<(String, PathBuf)> = Vec::new();
-
-    for entry_res in level1 {
-        let entry = entry_res.map_err(|_| NEEDS_HOST)?;
-        let Some((name, child_path)) = shallow_candidate_dir(&entry)? else {
-            continue;
-        };
-        probed += 1;
-        if probed > MAX_SHALLOW_PROBE_DIRS {
-            return Err(NEEDS_HOST);
-        }
-        match probe_git_marker(&child_path)? {
-            GitMarker::Present => {
-                if !ignored.contains(&relative_key(&name, is_windows)) {
-                    return Ok(true);
-                }
-            }
-            GitMarker::Absent => plain_dirs.push((name, child_path)),
-        }
-    }
-
-    for (parent_name, parent_path) in plain_dirs {
-        let level2 = fs::read_dir(&parent_path).map_err(|_| NEEDS_HOST)?;
-        for entry_res in level2 {
-            let entry = entry_res.map_err(|_| NEEDS_HOST)?;
-            let Some((child_name, child_path)) = shallow_candidate_dir(&entry)? else {
-                continue;
-            };
-            probed += 1;
-            if probed > MAX_SHALLOW_PROBE_DIRS {
-                return Err(NEEDS_HOST);
-            }
-            if probe_git_marker(&child_path)? == GitMarker::Present {
-                let rel = format!("{parent_name}/{child_name}");
-                if !ignored.contains(&relative_key(&rel, is_windows)) {
-                    return Ok(true);
-                }
-            }
-        }
-    }
-
-    Ok(false)
-}
-
-#[derive(PartialEq, Eq)]
-enum GitMarker {
-    Present,
-    Absent,
-}
-
-fn probe_git_marker(dir: &Path) -> Result<GitMarker, &'static str> {
-    match fs::symlink_metadata(dir.join(".git")) {
-        Ok(meta) => {
-            if is_symlink_or_reparse(&meta) {
-                return Err(NEEDS_HOST);
-            }
-            if meta.is_dir() || meta.is_file() {
-                Ok(GitMarker::Present)
-            } else {
-                Err(NEEDS_HOST)
-            }
-        }
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(GitMarker::Absent),
-        Err(_) => Err(NEEDS_HOST),
-    }
-}
-
-fn shallow_candidate_dir(entry: &fs::DirEntry) -> Result<Option<(String, PathBuf)>, &'static str> {
-    let ft = entry.file_type().map_err(|_| NEEDS_HOST)?;
-    if !ft.is_dir() || ft.is_symlink() {
-        return Ok(None);
-    }
-    let name = entry.file_name().into_string().map_err(|_| NEEDS_HOST)?;
-    if name.starts_with('.') || name == "node_modules" {
-        return Ok(None);
-    }
-    let path = entry.path();
-    #[cfg(windows)]
-    {
-        let meta = fs::symlink_metadata(&path).map_err(|_| NEEDS_HOST)?;
-        if is_symlink_or_reparse(&meta) || !meta.is_dir() {
-            return Ok(None);
-        }
-    }
-    Ok(Some((name, path)))
-}
-
-fn list_visible_subfolders(workspace: &Path) -> Result<Vec<String>, &'static str> {
-    match fs::symlink_metadata(workspace) {
-        Ok(meta) => {
-            if is_symlink_or_reparse(&meta) {
-                return Err(NEEDS_HOST);
-            }
-            if !meta.is_dir() {
-                return Ok(Vec::new());
-            }
-        }
-        Err(err)
-            if matches!(
-                err.kind(),
-                ErrorKind::NotFound | ErrorKind::PermissionDenied
-            ) =>
-        {
-            return Ok(Vec::new());
-        }
-        Err(_) => return Err(NEEDS_HOST),
-    }
-
-    let entries = match fs::read_dir(workspace) {
-        Ok(entries) => entries,
-        Err(_) => return Ok(Vec::new()),
+    let Ok(entries) = fs::read_dir(workspace) else {
+        return Vec::new();
     };
 
     let mut seen: usize = 0;
@@ -813,7 +1269,7 @@ fn list_visible_subfolders(workspace: &Path) -> Result<Vec<String>, &'static str
     for entry_res in entries {
         seen += 1;
         if seen > MAX_WORKSPACE_ENTRIES {
-            return Err(NEEDS_HOST);
+            break;
         }
         let Ok(entry) = entry_res else {
             continue;
@@ -824,19 +1280,22 @@ fn list_visible_subfolders(workspace: &Path) -> Result<Vec<String>, &'static str
         if !ft.is_dir() || ft.is_symlink() {
             continue;
         }
-        let name = entry.file_name().into_string().map_err(|_| NEEDS_HOST)?;
-        if name.is_empty() || name.starts_with('.') || IGNORED_SUBFOLDERS.contains(&name.as_str()) {
+        let Ok(name) = entry.file_name().into_string() else {
             continue;
-        }
-        if name.chars().any(char::is_control) {
-            return Err(NEEDS_HOST);
+        };
+        if name.is_empty()
+            || name.starts_with('.')
+            || IGNORED_SUBFOLDERS.contains(&name.as_str())
+            || name.chars().any(char::is_control)
+        {
+            continue;
         }
         #[cfg(windows)]
         {
-            let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+            let Ok(child_meta) = fs::symlink_metadata(entry.path()) else {
                 continue;
             };
-            if is_symlink_or_reparse(&meta) || !meta.is_dir() {
+            if is_symlink_or_reparse(&child_meta) || !child_meta.is_dir() {
                 continue;
             }
         }
@@ -845,66 +1304,141 @@ fn list_visible_subfolders(workspace: &Path) -> Result<Vec<String>, &'static str
 
     folders.sort_by(|a, b| cmp_locale_like(a, b));
     folders.truncate(MAX_LIST_FOLDERS);
-    Ok(folders)
+    folders
 }
 
 // -----------------------------------------------------------------------------
 // Path matching, string sanitization, and collation helpers
 // -----------------------------------------------------------------------------
 
-fn deepest_containing_project<'a>(
-    projects: &'a [ProjectEntry],
-    workspace: &str,
-    is_windows: bool,
-) -> Option<&'a ProjectEntry> {
-    let mut best: Option<(&'a ProjectEntry, usize)> = None;
-    for project in projects {
-        if project.archived {
-            continue;
-        }
-        if is_folder_within(workspace, &project.path, is_windows) {
-            let len = normalize_folder_path_key(&project.path, is_windows).len();
-            if best.is_none_or(|(_, best_len)| len > best_len) {
-                best = Some((project, len));
+fn make_folder_key(source: &str, folder_path: &str, is_windows: bool) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(source.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(normalize_folder_path_key(folder_path, is_windows).as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(16);
+    for b in &digest[..8] {
+        let _ = write!(hex, "{b:02x}");
+    }
+    hex
+}
+
+fn folder_basename(value: &str) -> &str {
+    let trimmed = value.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return value;
+    }
+    match trimmed.rfind(['/', '\\']) {
+        Some(idx) => &trimmed[idx + 1..],
+        None => trimmed,
+    }
+}
+
+fn compact_display_path(value: &str) -> String {
+    // Unix: /Users/<name>[/...] or /home/<name>[/...]
+    for prefix in ["/Users/", "/home/"] {
+        if let Some(rest) = value.strip_prefix(prefix) {
+            let Some(slash) = rest.find('/') else {
+                if !rest.is_empty() {
+                    return "~".to_owned();
+                }
+                return value.to_owned();
+            };
+            if slash > 0 {
+                return format!("~{}", &rest[slash..]);
             }
         }
     }
-    best.map(|(p, _)| p)
+    // Windows: C:\Users\<name>[\...] or C:/Users/<name>[/...]
+    let b = value.as_bytes();
+    if b.len() >= 9 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        if b[2..9].eq_ignore_ascii_case(b"\\users\\") {
+            let rest = &value[9..];
+            return match rest.find('\\') {
+                None if !rest.is_empty() => "~".to_owned(),
+                Some(slash) if slash > 0 => {
+                    format!("~{}", rest[slash..].replace('\\', "/"))
+                }
+                _ => value.to_owned(),
+            };
+        }
+        if b[2..9].eq_ignore_ascii_case(b"/users/") {
+            let rest = &value[9..];
+            return match rest.find('/') {
+                None if !rest.is_empty() => "~".to_owned(),
+                Some(slash) if slash > 0 => format!("~{}", &rest[slash..]),
+                _ => value.to_owned(),
+            };
+        }
+    }
+    value.to_owned()
 }
 
-fn canonical_matches_any(
-    path: &Path,
-    projects: &[ProjectEntry],
-    is_windows: bool,
-) -> Result<bool, &'static str> {
-    if projects.is_empty() {
-        return Ok(false);
+fn relative_subpath(root: &str, target: &str, is_windows: bool) -> Option<String> {
+    if !is_folder_within(target, root, is_windows) || same_folder_path(target, root, is_windows) {
+        return None;
     }
-    let Ok(canon) = fs::canonicalize(path) else {
-        return Ok(false);
+    let raw_root = root.replace('\\', "/");
+    let raw_root = raw_root.trim_end_matches('/');
+    let raw_target = target.replace('\\', "/");
+    let raw_target = raw_target.trim_end_matches('/');
+    if raw_target.len() <= raw_root.len() || !raw_target.is_char_boundary(raw_root.len()) {
+        return None;
+    }
+    let rel = raw_target[raw_root.len()..].trim_start_matches('/');
+    (!rel.is_empty()).then(|| rel.to_owned())
+}
+
+fn sanitize_label(value: &str, fallback: &str) -> String {
+    let redacted = redact_log_text(value);
+    let mut collapsed = String::with_capacity(redacted.len());
+    let mut prev_space = true;
+    for ch in redacted.chars() {
+        let is_bad = ch.is_control()
+            || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            || ch.is_whitespace();
+        if is_bad {
+            if !prev_space {
+                collapsed.push(' ');
+                prev_space = true;
+            }
+        } else {
+            collapsed.push(ch);
+            prev_space = false;
+        }
+    }
+    let trimmed = collapsed.trim();
+    if trimmed.is_empty() {
+        return fallback.to_owned();
+    }
+    trimmed.chars().take(MAX_LABEL_CHARS).collect()
+}
+
+fn join_relative_path(project_path: &str, rel: &str, is_windows: bool) -> String {
+    let sep = if is_windows || project_path.contains('\\') {
+        '\\'
+    } else {
+        '/'
     };
-    let canon_str = canon.to_str().ok_or(NEEDS_HOST)?;
-    Ok(projects.iter().any(|p| {
-        same_folder_path(&p.path, canon_str, is_windows)
-            || p.drive_path
-                .as_deref()
-                .is_some_and(|d| same_folder_path(d, canon_str, is_windows))
-            || p.extra_folders
-                .iter()
-                .any(|f| same_folder_path(f, canon_str, is_windows))
-    }))
+    let trimmed = project_path.trim_end_matches(['/', '\\']);
+    let rel_norm = if sep == '\\' {
+        rel.replace('/', "\\")
+    } else {
+        rel.to_owned()
+    };
+    if trimmed.is_empty() {
+        format!("{sep}{rel_norm}")
+    } else {
+        format!("{trimmed}{sep}{rel_norm}")
+    }
 }
 
 fn resolve_remembered_path(project_path: &str, repo: &str, is_windows: bool) -> String {
     if is_absolute_path(repo, is_windows) {
         return repo.to_owned();
     }
-    let trimmed = project_path.trim_end_matches(['/', '\\']);
-    if trimmed.is_empty() {
-        format!("/{repo}")
-    } else {
-        format!("{trimmed}/{repo}")
-    }
+    join_relative_path(project_path, repo, is_windows)
 }
 
 fn strip_windows_prefix(value: &str) -> Cow<'_, str> {
@@ -1058,18 +1592,16 @@ fn utf16_len(s: &str) -> usize {
     }
 }
 
-// Returns `None` only when `max_units` splits a non-BMP surrogate pair, in which case
-// the caller delegates rather than differing from JS `String.prototype.slice`.
-fn slice_utf16_exact(s: &str, max_units: usize) -> Option<&str> {
+fn slice_utf16_floor(s: &str, max_units: usize) -> &str {
     let mut units = 0usize;
     for (byte_idx, ch) in s.char_indices() {
         let w = ch.len_utf16();
         if units + w > max_units {
-            return (units == max_units).then_some(&s[..byte_idx]);
+            return &s[..byte_idx];
         }
         units += w;
     }
-    Some(s)
+    s
 }
 
 fn js_trim(s: &str) -> &str {
@@ -1098,13 +1630,6 @@ fn is_invisible_char(c: char) -> bool {
             | '\u{2060}'..='\u{206f}'
             | '\u{feff}'
     )
-}
-
-fn contains_ascii_ci(haystack: &str, needle_lower: &[u8]) -> bool {
-    haystack
-        .as_bytes()
-        .windows(needle_lower.len())
-        .any(|w| w.eq_ignore_ascii_case(needle_lower))
 }
 
 fn char_primary_key(c: char) -> u32 {
@@ -1262,6 +1787,14 @@ mod tests {
                 { "id": "long", "name": "Long", "command": "a".repeat(240) }
             ])
         );
+        assert_eq!(
+            find_project_script(&profile, &workspace, "dev").unwrap(),
+            Some(("Dev".to_owned(), "pnpm dev".to_owned()))
+        );
+        assert_eq!(
+            find_project_script(&profile, &workspace, "missing").unwrap(),
+            None
+        );
     }
 
     #[test]
@@ -1284,17 +1817,23 @@ mod tests {
     }
 
     #[test]
-    fn secret_bearing_script_command_delegates_to_host() {
+    fn secret_bearing_script_commands_are_redacted_natively() {
         let root = TempDir::new("secret-script");
         let profile = root.path().join("profile");
         let workspace = root.path().join("app");
         fs::create_dir_all(&workspace).unwrap();
 
-        for secret_cmd in [
-            "API_KEY=supersecretvalue pnpm dev",
-            "curl -H \"Authorization: Bearer abcdef123456\" http://localhost",
-            "echo sk-1234567890abcdef1234",
-            "curl https://alice:secretpass@example.com/hook",
+        for (secret_cmd, leak) in [
+            ("API_KEY=supersecretvalue pnpm dev", "supersecretvalue"),
+            (
+                "curl -H \"Authorization: Bearer abcdef123456\" http://localhost",
+                "abcdef123456",
+            ),
+            ("echo sk-1234567890abcdef1234", "sk-1234567890abcdef1234"),
+            (
+                "curl https://alice:secretpass@example.com/hook",
+                "secretpass",
+            ),
         ] {
             write_projects_json(
                 &profile,
@@ -1305,45 +1844,68 @@ mod tests {
                     }))]
                 }),
             );
-            assert_eq!(metadata(&profile, &workspace, &workspace), Err(NEEDS_HOST));
+            let res = metadata(&profile, &workspace, &workspace).expect("redacted scripts");
+            let wire_cmd = res["scripts"][0]["command"].as_str().unwrap();
+            assert!(!wire_cmd.contains(leak), "secret leaked in {wire_cmd}");
+            assert!(wire_cmd.contains("<redacted>"));
         }
     }
 
     #[test]
-    fn multi_root_and_remembered_repo_projects_delegate() {
+    fn multi_root_and_remembered_repo_projects_resolve_folder_options_and_keys() {
         let root = TempDir::new("multi-root");
         let profile = root.path().join("profile");
         let main_app = root.path().join("main-app");
         let added_lib = root.path().join("shared-lib");
+        let remembered_api = main_app.join("deep").join("nested").join("api");
         fs::create_dir_all(&main_app).unwrap();
         fs::create_dir_all(&added_lib).unwrap();
+        fs::create_dir_all(remembered_api.join(".git")).unwrap();
 
         write_projects_json(
             &profile,
             &json!({
                 "version": 1,
                 "projects": [project_record(&main_app, json!({
-                    "folders": [added_lib.to_str().unwrap()]
+                    "folders": [added_lib.to_str().unwrap()],
+                    "rememberedRepositories": ["deep/nested/api"]
                 }))]
             }),
         );
-        assert_eq!(metadata(&profile, &main_app, &main_app), Err(NEEDS_HOST));
-        assert_eq!(metadata(&profile, &main_app, &added_lib), Err(NEEDS_HOST));
 
-        write_projects_json(
-            &profile,
-            &json!({
-                "version": 1,
-                "projects": [project_record(&main_app, json!({
-                    "rememberedRepositories": ["packages/api"]
-                }))]
-            }),
+        let res = metadata(&profile, &main_app, &main_app).expect("multi-root metadata");
+        let options = res["folderOptions"].as_array().expect("folderOptions");
+        assert_eq!(options.len(), 3);
+        assert_eq!(options[0]["source"], "root");
+        assert_eq!(options[0]["isCurrent"], true);
+        assert_eq!(options[1]["source"], "discovered");
+        assert_eq!(options[1]["name"], "api");
+        assert_eq!(options[1]["hint"], "deep/nested/api");
+        assert_eq!(options[2]["source"], "added");
+        assert_eq!(options[2]["name"], "shared-lib");
+
+        let api_key = options[1]["key"].as_str().unwrap();
+        let lib_key = options[2]["key"].as_str().unwrap();
+        assert_eq!(api_key.len(), 16);
+        assert_eq!(
+            resolve_folder_key(&profile, &main_app, &main_app, api_key).unwrap(),
+            Some((
+                main_app.to_str().unwrap().to_owned(),
+                Some("deep/nested/api".to_owned()),
+            ))
         );
-        assert_eq!(metadata(&profile, &main_app, &main_app), Err(NEEDS_HOST));
+        assert_eq!(
+            resolve_folder_key(&profile, &main_app, &main_app, lib_key).unwrap(),
+            Some((added_lib.to_str().unwrap().to_owned(), None))
+        );
+        assert_eq!(
+            resolve_folder_key(&profile, &main_app, &main_app, "0000000000000000").unwrap(),
+            None
+        );
     }
 
     #[test]
-    fn shallow_subrepo_delegates_unless_ignored() {
+    fn shallow_subrepo_populates_folder_options_unless_ignored() {
         let root = TempDir::new("subrepo");
         let profile = root.path().join("profile");
         let project = root.path().join("monorepo");
@@ -1357,7 +1919,12 @@ mod tests {
                 "projects": [project_record(&project, json!({}))]
             }),
         );
-        assert_eq!(metadata(&profile, &project, &project), Err(NEEDS_HOST));
+        let res = metadata(&profile, &project, &project).expect("subrepo options");
+        let options = res["folderOptions"].as_array().unwrap();
+        assert_eq!(options.len(), 2);
+        assert_eq!(options[0]["source"], "root");
+        assert_eq!(options[1]["source"], "discovered");
+        assert_eq!(options[1]["hint"], "packages/api");
 
         write_projects_json(
             &profile,
@@ -1402,87 +1969,86 @@ mod tests {
     }
 
     #[test]
-    fn pending_move_archived_and_invalid_inputs_delegate() {
+    fn invalid_inputs_corrupt_store_archived_duplicates_and_drive_aliases() {
         let root = TempDir::new("safety");
         let profile = root.path().join("profile");
         let project = root.path().join("repo");
         fs::create_dir_all(&project).unwrap();
 
-        write_projects_json(
-            &profile,
-            &json!({
-                "version": 1,
-                "projects": [project_record(&project, json!({}))]
-            }),
-        );
-        fs::write(
-            profile.join("state").join("project-move-request.json"),
-            "{}",
-        )
-        .unwrap();
-        assert_eq!(metadata(&profile, &project, &project), Err(NEEDS_HOST));
-        fs::remove_file(profile.join("state").join("project-move-request.json")).unwrap();
-
-        write_projects_json(
-            &profile,
-            &json!({
-                "version": 1,
-                "projects": [project_record(&project, json!({ "archivedAt": 1_700_000_000_001u64 }))]
-            }),
-        );
-        assert_eq!(metadata(&profile, &project, &project), Err(NEEDS_HOST));
-
-        assert_eq!(
-            metadata(&profile, Path::new("relative/path"), &project),
-            Err(NEEDS_HOST)
-        );
-        assert_eq!(
-            metadata(&profile, &project, Path::new(HOME_SIGN_IN_WORKSPACE)),
-            Err(NEEDS_HOST)
-        );
-        assert_eq!(
-            metadata(&profile, &project, Path::new("kettu-host:abc/repo")),
-            Err(NEEDS_HOST)
-        );
-
-        // Corrupt JSON, wrong version, duplicate projects, and drivePath aliases delegate.
-        fs::write(profile.join("state").join("projects.json"), b"{bad json").unwrap();
-        assert_eq!(metadata(&profile, &project, &project), Err(NEEDS_HOST));
-
-        write_projects_json(
-            &profile,
-            &json!({ "version": 2, "projects": [project_record(&project, json!({}))] }),
-        );
-        assert_eq!(metadata(&profile, &project, &project), Err(NEEDS_HOST));
-
-        write_projects_json(
-            &profile,
-            &json!({
-                "version": 1,
-                "projects": [
-                    project_record(&project, json!({})),
-                    project_record(&project, json!({}))
-                ]
-            }),
-        );
-        assert_eq!(metadata(&profile, &project, &project), Err(NEEDS_HOST));
-
-        let alias_drive = root.path().join("mapped-drive");
+        // Archived project is skipped cleanly without error.
         write_projects_json(
             &profile,
             &json!({
                 "version": 1,
                 "projects": [project_record(&project, json!({
-                    "drivePath": alias_drive.to_str().unwrap()
+                    "archivedAt": 1_700_000_000_001u64,
+                    "scripts": [{ "id": "dev", "name": "Dev", "command": "echo hi" }]
                 }))]
             }),
         );
+        let archived_res = metadata(&profile, &project, &project).expect("archived skipped");
+        assert_eq!(archived_res["scripts"], json!([]));
+        assert_eq!(archived_res["folderOptions"], json!([]));
+
+        // Invalid / remote / sign-in paths are restricted.
         assert_eq!(
-            metadata(&profile, &alias_drive, &alias_drive),
-            Err(NEEDS_HOST)
+            metadata(&profile, Path::new("relative/path"), &project),
+            Err(OPERATION_RESTRICTED)
+        );
+        assert_eq!(
+            metadata(&profile, &project, Path::new(HOME_SIGN_IN_WORKSPACE)),
+            Err(OPERATION_RESTRICTED)
+        );
+        assert_eq!(
+            metadata(&profile, &project, Path::new("kettu-host:abc/repo")),
+            Err(OPERATION_RESTRICTED)
         );
 
-        // Non-existent workspace degrades cleanly to empty `folders` when project is simple.
+        // Corrupt JSON and wrong version fail closed with request_failed.
+        fs::write(profile.join("state").join("projects.json"), b"{bad json").unwrap();
+        assert_eq!(metadata(&profile, &project, &project), Err(REQUEST_FAILED));
+
+        write_projects_json(
+            &profile,
+            &json!({ "version": 2, "projects": [project_record(&project, json!({}))] }),
+        );
+        assert_eq!(metadata(&profile, &project, &project), Err(REQUEST_FAILED));
+
+        // Duplicate project records merge cleanly in memory.
+        write_projects_json(
+            &profile,
+            &json!({
+                "version": 1,
+                "projects": [
+                    project_record(&project, json!({
+                        "scripts": [{ "id": "s1", "name": "One", "command": "echo 1" }]
+                    })),
+                    project_record(&project, json!({
+                        "scripts": [{ "id": "s2", "name": "Two", "command": "echo 2" }]
+                    }))
+                ]
+            }),
+        );
+        let merged = metadata(&profile, &project, &project).expect("merged duplicates");
+        assert_eq!(merged["scripts"].as_array().unwrap().len(), 2);
+
+        // drivePath alias resolves its project scripts natively.
+        let alias_drive = root.path().join("mapped-drive");
+        fs::create_dir_all(&alias_drive).unwrap();
+        write_projects_json(
+            &profile,
+            &json!({
+                "version": 1,
+                "projects": [project_record(&project, json!({
+                    "drivePath": alias_drive.to_str().unwrap(),
+                    "scripts": [{ "id": "run", "name": "Run", "command": "echo ok" }]
+                }))]
+            }),
+        );
+        let aliased = metadata(&profile, &alias_drive, &alias_drive).expect("drive alias");
+        assert_eq!(aliased["scripts"][0]["id"], "run");
+
+        // Non-existent workspace degrades cleanly to empty folders.
         let missing_ws = root.path().join("virtual-ws");
         write_projects_json(&profile, &json!({ "version": 1, "projects": [] }));
         let virtual_res = metadata(&profile, &missing_ws, &missing_ws).expect("virtual workspace");
@@ -1492,7 +2058,7 @@ mod tests {
     }
 
     #[test]
-    fn path_normalization_and_locale_ordering_match_js_helpers() {
+    fn path_normalization_utf16_floor_and_locale_ordering_match_js_helpers() {
         assert_eq!(
             strip_windows_prefix("\\\\?\\\u{1f600}abc").as_ref(),
             "\u{1f600}abc"
@@ -1517,17 +2083,19 @@ mod tests {
             true
         ));
         assert!(!same_folder_path("/Users/Alice", "/users/alice", false));
+        assert_eq!(compact_display_path("/Users/alice/dev/app"), "~/dev/app");
+        assert_eq!(compact_display_path(r"C:\Users\Alice\dev\app"), "~/dev/app");
 
-        // Splitting a non-BMP character across UTF-16 offset 240 returns None (delegates).
+        // Floor truncation never splits a non-BMP character across UTF-16 offset 240.
         let boundary_cmd = format!("{}\u{1f680}", "x".repeat(239));
         assert_eq!(
-            slice_utf16_exact(&boundary_cmd, WIRE_SCRIPT_COMMAND_MAX),
-            None
+            slice_utf16_floor(&boundary_cmd, WIRE_SCRIPT_COMMAND_MAX),
+            "x".repeat(239)
         );
         let fit_cmd = format!("{}\u{1f680}", "x".repeat(238));
         assert_eq!(
-            slice_utf16_exact(&fit_cmd, WIRE_SCRIPT_COMMAND_MAX),
-            Some(fit_cmd.as_str())
+            slice_utf16_floor(&fit_cmd, WIRE_SCRIPT_COMMAND_MAX),
+            fit_cmd.as_str()
         );
 
         let mut names = vec!["Beta", "alpha", "Alpha", "_lib", "10-tools", "aa", "Ab"];

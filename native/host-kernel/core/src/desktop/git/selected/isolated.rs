@@ -3,7 +3,9 @@
 //! then synchronize only those exact index entries after a successful commit.
 
 use super::super::{WritePlan, is_oid};
-use super::{ExecutionPlan, HOST, PorcelainState, SelectedNonDeleted, is_regular_mode};
+use super::{
+    ExecutionPlan, OPERATION_RESTRICTED, PorcelainState, SelectedNonDeleted, is_regular_mode,
+};
 
 fn step(args: &[&str]) -> WritePlan {
     WritePlan {
@@ -24,7 +26,7 @@ pub(super) fn plan(
         .filter(|path| !selected.exact.contains(path))
         .collect();
     if removed.is_empty() {
-        return Err(HOST);
+        return Err(OPERATION_RESTRICTED);
     }
     let mut seed = vec![step(&["read-tree", "HEAD"])];
     let mut sync = Vec::new();
@@ -52,7 +54,7 @@ pub(super) fn plan(
                 });
             if let Some((mode, oid)) = known {
                 if !is_regular_mode(mode) || !is_oid(oid) {
-                    return Err(HOST);
+                    return Err(OPERATION_RESTRICTED);
                 }
                 add.extend(["--cacheinfo", mode, oid, path]);
             }

@@ -2,8 +2,7 @@
 //!
 //! Mirrors the wire payload of `native/desktop/preview/live-git.ts` (`status` action) backed by
 //! `src/agent-host/git/status.ts` and `src/agent-host/git/details.ts`. Runs synchronously on a
-//! dedicated non-UI host thread. Ambiguous, unsupported, malformed, or redaction-sensitive cases
-//! return `Err("needs_host")` so the broker delegates them to the Node.js host service.
+//! dedicated non-UI host thread.
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -12,6 +11,10 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
+
+const OPERATION_RESTRICTED: &str = "operation_restricted";
+const PROJECT_UNAVAILABLE: &str = "project_unavailable";
+const REQUEST_FAILED: &str = "request_failed";
 
 const GIT_CHANGES_LIMIT: usize = 500;
 const GIT_STATUS_COMMIT_LIMIT: usize = 20;
@@ -79,11 +82,11 @@ impl PushTarget {
                 set_upstream,
             } => {
                 if remote.is_empty() || branch.is_empty() {
-                    return Err("needs_host");
+                    return Err(REQUEST_FAILED);
                 }
                 if let Some(redact) = redact {
                     if !has_no_unsafe_control(remote) || !has_no_unsafe_control(branch) {
-                        return Err("needs_host");
+                        return Err(REQUEST_FAILED);
                     }
                     let shown_remote = redact(remote);
                     let shown_branch = redact(branch);
@@ -100,7 +103,7 @@ impl PushTarget {
                     }))
                 } else {
                     if !safe(remote) || !safe(branch) {
-                        return Err("needs_host");
+                        return Err(REQUEST_FAILED);
                     }
                     Ok(json!({
                         "kind": "remote",
@@ -114,12 +117,12 @@ impl PushTarget {
             Self::OtherName { upstream } => {
                 if let Some(redact) = redact {
                     if !has_no_unsafe_control(upstream) {
-                        return Err("needs_host");
+                        return Err(REQUEST_FAILED);
                     }
                     Ok(json!({ "kind": "otherName", "upstream": redact(upstream) }))
                 } else {
                     if !safe(upstream) {
-                        return Err("needs_host");
+                        return Err(REQUEST_FAILED);
                     }
                     Ok(json!({ "kind": "otherName", "upstream": upstream }))
                 }
@@ -144,13 +147,13 @@ fn display_text(
 ) -> Result<String, &'static str> {
     if let Some(redact) = redact {
         if !has_no_unsafe_control(text) {
-            return Err("needs_host");
+            return Err(REQUEST_FAILED);
         }
         Ok(redact(text))
     } else if safe(text) {
         Ok(text.to_owned())
     } else {
-        Err("needs_host")
+        Err(REQUEST_FAILED)
     }
 }
 
@@ -165,8 +168,8 @@ struct RepoPaths {
 /// Computes the wire `DATA` payload for a standard local single-repository Git `status` request.
 ///
 /// Returns `{ "kind": "empty" }` when `root` is verified outside any Git repository,
-/// `{ "kind": "repo", ... }` for a standard repository or subfolder, or `Err("needs_host")`
-/// whenever Git fails, paths are ambiguous, or safety checks require host-side handling.
+/// `{ "kind": "repo", ... }` for a standard repository or subfolder, or a domain error code
+/// when Git fails or repository safety checks reject the workspace.
 pub fn status(root: &Path) -> Result<Value, &'static str> {
     snapshot(root).map(|(data, _)| data)
 }
@@ -208,14 +211,10 @@ pub(super) fn snapshot_with_root(
         .iter()
         .any(|k| std::env::var_os(k).is_some())
     {
-        return Err("needs_host");
+        return Err(OPERATION_RESTRICTED);
     }
-    let has_env_glab = ["GITLAB_HOST", "GITLAB_URI", "GLAB_CONFIG_DIR"]
-        .iter()
-        .any(|k| std::env::var_os(k).is_some());
     status_with_redactor(
         root,
-        has_env_glab,
         &mut |dir: &Path, args: &[&str]| super::run(dir, args),
         &|text: &str| super::safe_text(text),
         Some(&|text: &str| super::redact(text)),
@@ -225,19 +224,17 @@ pub(super) fn snapshot_with_root(
 #[cfg(test)]
 fn status_with<F>(
     root: &Path,
-    has_env_glab: bool,
     run_git: &mut F,
     safe: &dyn Fn(&str) -> bool,
 ) -> Result<(Value, RemoteConfig), &'static str>
 where
     F: FnMut(&Path, &[&str]) -> Result<String, &'static str>,
 {
-    status_with_redactor(root, has_env_glab, run_git, safe, None).map(|(data, cfg, _)| (data, cfg))
+    status_with_redactor(root, run_git, safe, None).map(|(data, cfg, _)| (data, cfg))
 }
 
 fn status_with_redactor<F>(
     root: &Path,
-    has_env_glab: bool,
     run_git: &mut F,
     safe: &dyn Fn(&str) -> bool,
     redact: Option<&dyn Fn(&str) -> String>,
@@ -245,16 +242,18 @@ fn status_with_redactor<F>(
 where
     F: FnMut(&Path, &[&str]) -> Result<String, &'static str>,
 {
-    let root_str = root.to_str().ok_or("needs_host")?;
+    let root_str = root.to_str().ok_or(OPERATION_RESTRICTED)?;
     if root_str.is_empty()
         || root_str.contains('\0')
         || !root.is_absolute()
         || root_str.starts_with(r"\\")
-        || !fs::metadata(root).is_ok_and(|m| m.is_dir())
     {
-        return Err("needs_host");
+        return Err(OPERATION_RESTRICTED);
     }
-    let canon_root = fs::canonicalize(root).map_err(|_| "needs_host")?;
+    if !fs::metadata(root).is_ok_and(|m| m.is_dir()) {
+        return Err(PROJECT_UNAVAILABLE);
+    }
+    let canon_root = fs::canonicalize(root).map_err(|_| PROJECT_UNAVAILABLE)?;
 
     let Some(repo) = resolve_repo(root, root_str, &canon_root, run_git, safe)? else {
         return Ok((
@@ -277,7 +276,7 @@ where
     let snap = crate::git::parse_status_snapshot(&porcelain, Some(FINGERPRINT_FILES));
     let oid = snap.status.oid;
     if oid.as_deref().is_some_and(|v| !is_oid(v)) {
-        return Err("needs_host");
+        return Err(REQUEST_FAILED);
     }
     let unborn = oid.is_none();
     let branch = snap.status.branch;
@@ -298,11 +297,10 @@ where
     let config_raw = run_git(root, &["config", "-z", "--list"])?;
     let config = parse_filtered_config(&config_raw);
 
-    let has_custom_glab = has_env_glab
-        || fs::symlink_metadata(repo.common_dir.join("glab-cli").join("config.yml")).is_ok();
+    let known_gitlab = super::pr::remote::collect_known_gitlab_hosts(Some(&repo.common_dir));
     let remote_info = pick_remote(&config, branch.as_deref());
     let remote_json = match remote_info {
-        Some((name, url)) => build_remote_json(name, url, has_custom_glab, safe, redact)?,
+        Some((name, url)) => build_remote_json(name, url, &known_gitlab, safe, redact)?,
         None => Value::Null,
     };
 
@@ -314,7 +312,7 @@ where
     let mut upstream = match (snap.status.upstream.as_deref(), snap.status.ahead) {
         (Some(name), Some(ahead)) => {
             if ahead < 0 || snap.status.behind < 0 {
-                return Err("needs_host");
+                return Err(REQUEST_FAILED);
             }
             Some(BranchCounts {
                 name: name.to_owned(),
@@ -393,7 +391,7 @@ where
         let base = match compared_base {
             Some(bref) => {
                 if bref.starts_with('-') {
-                    return Err("needs_host");
+                    return Err(REQUEST_FAILED);
                 }
                 let shown_bref = display_text(bref, safe, redact)?;
                 let range = format!("{bref}...HEAD");
@@ -513,7 +511,7 @@ where
             continue;
         }
         if !safe(&file.path) || file.old_path.as_deref().is_some_and(|old| !safe(old)) {
-            return Err("needs_host");
+            return Err(REQUEST_FAILED);
         }
         budget -=
             (utf16_len(&file.path) + file.old_path.as_deref().map_or(0, utf16_len) + 100) as isize;
@@ -594,10 +592,10 @@ where
     let (Some(repo_raw), Some(git_raw), Some(common_raw), None) =
         (lines.next(), lines.next(), lines.next(), lines.next())
     else {
-        return Err("needs_host");
+        return Err(REQUEST_FAILED);
     };
     if repo_raw.is_empty() || git_raw.is_empty() || common_raw.is_empty() {
-        return Err("needs_host");
+        return Err(REQUEST_FAILED);
     }
 
     let repo_path = PathBuf::from(repo_raw);
@@ -612,13 +610,13 @@ where
         || !fs::metadata(&git_dir).is_ok_and(|m| m.is_dir())
         || !fs::metadata(&common_dir).is_ok_and(|m| m.is_dir())
     {
-        return Err("needs_host");
+        return Err(REQUEST_FAILED);
     }
-    let canon_repo = fs::canonicalize(&repo_path).map_err(|_| "needs_host")?;
+    let canon_repo = fs::canonicalize(&repo_path).map_err(|_| REQUEST_FAILED)?;
     let norm_repo = normalize_fs_path(repo_raw);
     let norm_root = normalize_fs_path(root_str);
     if norm_repo.is_empty() || norm_root.is_empty() {
-        return Err("needs_host");
+        return Err(REQUEST_FAILED);
     }
     let is_win = |p: &str| {
         let b = p.as_bytes();
@@ -635,7 +633,7 @@ where
     };
     let workspace_prefix = if same {
         if canon_root != canon_repo {
-            return Err("needs_host");
+            return Err(OPERATION_RESTRICTED);
         }
         None
     } else {
@@ -644,14 +642,14 @@ where
         } else {
             format!("{norm_repo}/")
         };
-        let rel = strip_fs_prefix(&norm_root, &base, ignore_case).ok_or("needs_host")?;
+        let rel = strip_fs_prefix(&norm_root, &base, ignore_case).ok_or(OPERATION_RESTRICTED)?;
         if rel.is_empty()
             || canon_root == canon_repo
             || !canon_root.starts_with(&canon_repo)
             || !valid_path_structural(rel)
             || !safe(rel)
         {
-            return Err("needs_host");
+            return Err(OPERATION_RESTRICTED);
         }
         Some(rel.to_owned())
     };
@@ -672,18 +670,18 @@ fn ensure_no_git_markers(start: &Path) -> Result<(), &'static str> {
             return Ok(());
         };
         match fs::symlink_metadata(dir.join(".git")) {
-            Ok(_) => return Err("needs_host"),
+            Ok(_) => return Err(REQUEST_FAILED),
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(_) => return Err("needs_host"),
+            Err(_) => return Err(REQUEST_FAILED),
         }
         if fs::symlink_metadata(dir.join("HEAD")).is_ok()
             && fs::symlink_metadata(dir.join("objects")).is_ok()
         {
-            return Err("needs_host");
+            return Err(REQUEST_FAILED);
         }
         cur = dir.parent();
     }
-    Err("needs_host")
+    Err(REQUEST_FAILED)
 }
 
 fn normalize_fs_path(value: &str) -> String {
@@ -854,62 +852,44 @@ fn resolve_push_target(
 fn build_remote_json(
     name: &str,
     url: &str,
-    has_custom_glab: bool,
+    known_gitlab: &[super::pr::remote::KnownGitlabHost],
     safe: &dyn Fn(&str) -> bool,
     redact: Option<&dyn Fn(&str) -> String>,
 ) -> Result<Value, &'static str> {
     if name.is_empty() {
-        return Err("needs_host");
+        return Err(REQUEST_FAILED);
     }
     let shown_name = display_text(name, safe, redact)?;
-    let Some((host, path, scheme)) = split_remote_host_path(url) else {
-        return Ok(json!({ "name": shown_name, "provider": Value::Null }));
-    };
-    let lower_host = host.to_ascii_lowercase();
-    if matches!(
-        lower_host.as_str(),
-        "github.com" | "www.github.com" | "ssh.github.com"
-    ) && let Some((owner, repo)) = parse_github_path(path)
-    {
-        if !safe(owner) || !safe(repo) {
-            return Err("needs_host");
-        }
-        let mut obj = serde_json::Map::new();
-        obj.insert("name".into(), json!(shown_name));
-        obj.insert("provider".into(), json!("github"));
-        if is_github_login(owner) && is_repository_name(repo) {
-            let web_url = format!("https://github.com/{owner}/{repo}");
-            if !safe(&web_url) {
-                return Err("needs_host");
+    if let Some((host, path, _scheme)) = split_remote_host_path(url) {
+        let lower_host = host.to_ascii_lowercase();
+        if matches!(
+            lower_host.as_str(),
+            "github.com" | "www.github.com" | "ssh.github.com"
+        ) && let Some((owner, repo)) = parse_github_path(path)
+        {
+            let mut obj = serde_json::Map::new();
+            obj.insert("name".into(), json!(shown_name));
+            obj.insert("provider".into(), json!("github"));
+            if safe(owner) && safe(repo) && is_github_login(owner) && is_repository_name(repo) {
+                let web_url = format!("https://github.com/{owner}/{repo}");
+                if safe(&web_url) {
+                    obj.insert("webUrl".into(), json!(web_url));
+                    obj.insert("github".into(), json!({ "owner": owner, "repo": repo }));
+                }
             }
-            obj.insert("webUrl".into(), json!(web_url));
-            obj.insert("github".into(), json!({ "owner": owner, "repo": repo }));
+            return Ok(Value::Object(obj));
         }
-        return Ok(Value::Object(obj));
     }
 
-    if has_custom_glab {
-        return Err("needs_host");
-    }
-    if matches!(
-        lower_host.as_str(),
-        "gitlab.com" | "www.gitlab.com" | "altssh.gitlab.com"
-    ) {
-        let Some(full_path) = parse_standard_gitlab_path(path, scheme) else {
-            return Err("needs_host");
-        };
-        let web_url = format!("https://gitlab.com/{full_path}");
-        if !safe(&web_url) {
-            return Err("needs_host");
+    if let Some(gl) = super::pr::remote::parse_gitlab_remote(url, known_gitlab) {
+        let web_url = gl.web_url();
+        let mut obj = serde_json::Map::new();
+        obj.insert("name".into(), json!(shown_name));
+        obj.insert("provider".into(), json!("gitlab"));
+        if safe(&web_url) {
+            obj.insert("webUrl".into(), json!(web_url));
         }
-        return Ok(json!({ "name": shown_name, "provider": "gitlab", "webUrl": web_url }));
-    }
-    if lower_host
-        .split(['.', '-'])
-        .any(|part| part.eq_ignore_ascii_case("gitlab"))
-    {
-        // Delegate self-hosted GitLab instances to the host's full GitLab resolver.
-        return Err("needs_host");
+        return Ok(Value::Object(obj));
     }
     Ok(json!({ "name": shown_name, "provider": Value::Null }))
 }
@@ -991,47 +971,6 @@ fn is_repository_name(name: &str) -> bool {
         && b[1..]
             .iter()
             .all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-'))
-}
-
-fn parse_standard_gitlab_path(path: &str, scheme: Option<&str>) -> Option<String> {
-    if scheme.is_some_and(|s| !s.eq_ignore_ascii_case("https") && !s.eq_ignore_ascii_case("ssh"))
-        || path.contains('?')
-        || path.contains('#')
-        || path.contains("//")
-    {
-        return None;
-    }
-    let s = path.strip_prefix('/').unwrap_or(path);
-    let s = s.strip_suffix('/').unwrap_or(s);
-    let segs: Vec<&str> = s.split('/').collect();
-    if !(2..=21).contains(&segs.len()) {
-        return None;
-    }
-    let mut out = Vec::with_capacity(segs.len());
-    for (idx, &raw) in segs.iter().enumerate() {
-        let is_last = idx + 1 == segs.len();
-        let has_git_ext =
-            |v: &str| v.len() >= 4 && v.as_bytes()[v.len() - 4..].eq_ignore_ascii_case(b".git");
-        let seg = if is_last && has_git_ext(raw) {
-            &raw[..raw.len() - 4]
-        } else {
-            raw
-        };
-        let b = seg.as_bytes();
-        if seg.is_empty()
-            || matches!(seg, "." | ".." | "-")
-            || seg.ends_with('.')
-            || (!is_last && has_git_ext(seg))
-            || !(b[0].is_ascii_alphanumeric() || b[0] == b'_')
-            || !b[1..]
-                .iter()
-                .all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-'))
-        {
-            return None;
-        }
-        out.push(seg);
-    }
-    Some(out.join("/"))
 }
 
 fn read_remote_branch_upstream<F>(
@@ -1118,7 +1057,7 @@ where
     let mut remote_head = None;
     if let Some(r) = remote {
         if r.is_empty() || r.starts_with('-') {
-            return Err("needs_host");
+            return Err(REQUEST_FAILED);
         }
         let head = format!("refs/remotes/{r}/HEAD");
         patterns.extend([
@@ -1149,7 +1088,7 @@ where
             return Ok(Some(short_name(&dref)));
         }
         if dref.starts_with('-') || !dref.starts_with("refs/") {
-            return Err("needs_host");
+            return Err(REQUEST_FAILED);
         }
         let check = run_git(
             root,
@@ -1195,7 +1134,7 @@ where
     if compared_base.is_some_and(|b| b.starts_with('-'))
         || upstream_ref.is_some_and(|u| u.starts_with('-'))
     {
-        return Err("needs_host");
+        return Err(REQUEST_FAILED);
     }
     let range = match (compared_base, upstream_ref) {
         (Some(base), _) => format!("{base}..HEAD"),
@@ -1244,16 +1183,16 @@ where
             continue;
         }
         if !is_oid(oid) {
-            return Err("needs_host");
+            return Err(REQUEST_FAILED);
         }
         let subject = subject_raw.strip_suffix('\r').unwrap_or(subject_raw);
         let subject = display_text(subject, safe, redact)?;
         let authored_at = time_raw
             .trim()
             .parse::<i64>()
-            .map_err(|_| "needs_host")?
+            .map_err(|_| REQUEST_FAILED)?
             .checked_mul(1000)
-            .ok_or("needs_host")?;
+            .ok_or(REQUEST_FAILED)?;
         commits.push(json!({
             "subject": subject,
             "oid": oid,
@@ -1266,18 +1205,18 @@ where
 
 fn parse_left_right_count(output: &str) -> Result<(u64, u64), &'static str> {
     if output.starts_with(char::is_whitespace) {
-        return Err("needs_host");
+        return Err(REQUEST_FAILED);
     }
     let mut parts = output.split_ascii_whitespace();
     let (Some(left), Some(right), None) = (parts.next(), parts.next(), parts.next()) else {
-        return Err("needs_host");
+        return Err(REQUEST_FAILED);
     };
     if !left.bytes().all(|b| b.is_ascii_digit()) || !right.bytes().all(|b| b.is_ascii_digit()) {
-        return Err("needs_host");
+        return Err(REQUEST_FAILED);
     }
     Ok((
-        left.parse::<u64>().map_err(|_| "needs_host")?,
-        right.parse::<u64>().map_err(|_| "needs_host")?,
+        left.parse::<u64>().map_err(|_| REQUEST_FAILED)?,
+        right.parse::<u64>().map_err(|_| REQUEST_FAILED)?,
     ))
 }
 
@@ -1304,7 +1243,7 @@ pub(super) fn read_operation(
     git_dir: &Path,
     head: Option<&str>,
 ) -> Result<Option<&'static str>, &'static str> {
-    use super::{HOST, command::read_bounded_utf8};
+    use super::command::read_bounded_utf8;
     let exists = |name: &str, dir: bool| match fs::symlink_metadata(git_dir.join(name)) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Ok(meta)
@@ -1313,7 +1252,7 @@ pub(super) fn read_operation(
         {
             Ok(true)
         }
-        _ => Err(HOST),
+        _ => Err(OPERATION_RESTRICTED),
     };
     if exists("rebase-merge", true)?
         || (exists("rebase-apply", true)? && !exists("rebase-apply/applying", false)?)
@@ -1346,14 +1285,14 @@ pub(super) fn read_operation(
         let step = match parts.next() {
             Some("pick") => "cherry-pick",
             Some("revert") => "revert",
-            _ => return Err(HOST),
+            _ => return Err(REQUEST_FAILED),
         };
         if kind.is_some_and(|k| k != step)
             || !parts.next().is_some_and(|s| {
                 (4..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
             })
         {
-            return Err(HOST);
+            return Err(REQUEST_FAILED);
         }
         kind = Some(step);
         count += 1;
@@ -1361,11 +1300,12 @@ pub(super) fn read_operation(
     if count == 0 {
         return Ok(None);
     }
-    let safety = read_bounded_utf8(&git_dir.join("sequencer/abort-safety"), 128)?.ok_or(HOST)?;
+    let safety =
+        read_bounded_utf8(&git_dir.join("sequencer/abort-safety"), 128)?.ok_or(REQUEST_FAILED)?;
     let old = safety.trim();
-    let current = head.filter(|s| is_oid(s)).ok_or(HOST)?;
+    let current = head.filter(|s| is_oid(s)).ok_or(REQUEST_FAILED)?;
     if !is_oid(old) {
-        return Err(HOST);
+        return Err(REQUEST_FAILED);
     }
     // After manual conflict resolution Git leaves the just-committed step
     // at the top of the todo list until the next --continue.
@@ -1661,15 +1601,14 @@ mod tests {
     }
 
     #[test]
-    fn returns_empty_for_verified_non_repo_and_delegates_when_ambiguous() {
+    fn returns_empty_for_verified_non_repo_and_fails_when_ambiguous() {
         let dir = TempDir::new("non-repo");
         let work = dir.mkdir("plain/nested");
 
         let (res, _) = status_with(
             &work,
-            false,
             &mut |_, args| match args[0] {
-                "rev-parse" => Err("needs_host"),
+                "rev-parse" => Err(REQUEST_FAILED),
                 "--version" => Ok("git version 2.47.0\n".to_owned()),
                 _ => panic!("unexpected git call: {args:?}"),
             },
@@ -1679,23 +1618,22 @@ mod tests {
         assert_eq!(res, json!({ "kind": "empty" }));
 
         assert_eq!(
-            status_with(&work, false, &mut |_, _| Err("needs_host"), &always_safe).unwrap_err(),
-            "needs_host"
+            status_with(&work, &mut |_, _| Err(REQUEST_FAILED), &always_safe).unwrap_err(),
+            REQUEST_FAILED
         );
 
         dir.mkdir("plain/.git");
         let err = status_with(
             &work,
-            false,
             &mut |_, args| match args[0] {
-                "rev-parse" => Err("needs_host"),
+                "rev-parse" => Err(REQUEST_FAILED),
                 "--version" => Ok("git version 2.47.0\n".to_owned()),
-                _ => Err("needs_host"),
+                _ => Err(REQUEST_FAILED),
             },
             &always_safe,
         )
-        .expect_err("ancestor .git with rev-parse failure delegates");
-        assert_eq!(err, "needs_host");
+        .expect_err("ancestor .git with rev-parse failure fails");
+        assert_eq!(err, REQUEST_FAILED);
     }
 
     #[test]
@@ -1743,7 +1681,6 @@ mod tests {
         let rev_out = rev_parse_output(&repo, &git_dir, &git_dir);
         let (res, _) = status_with(
             &sub,
-            false,
             &mut |_, args| match args[0] {
                 "rev-parse" => Ok(rev_out.clone()),
                 "status" => Ok(porcelain.clone()),
@@ -1845,7 +1782,6 @@ mod tests {
 
         let (res, _) = status_with(
             &repo,
-            false,
             &mut |_, args| match args[0] {
                 "rev-parse" => Ok(rev_out.clone()),
                 "status" => Ok(porcelain.clone()),
@@ -1886,7 +1822,6 @@ mod tests {
 
         let (res, _) = status_with(
             &repo,
-            false,
             &mut |_, args| match args[0] {
                 "rev-parse" => Ok(rev_out.clone()),
                 "status" => Ok(porcelain.clone()),
@@ -1921,7 +1856,7 @@ mod tests {
     }
 
     #[test]
-    fn detects_operations_and_delegates_pending_sequencer_and_unsafe_or_ambiguous_inputs() {
+    fn detects_operations_and_rejects_corrupt_sequencer_or_mismatched_roots() {
         let dir = TempDir::new("ops-and-safety");
         let repo = dir.mkdir("repo");
         let other = dir.mkdir("other");
@@ -1935,7 +1870,7 @@ mod tests {
         fs::remove_dir_all(git_dir.join("rebase-apply")).unwrap();
 
         dir.write("repo/.git/sequencer/todo", b"pick 1234567 msg\n");
-        assert_eq!(read_operation(&git_dir, None).unwrap_err(), "needs_host");
+        assert_eq!(read_operation(&git_dir, None).unwrap_err(), REQUEST_FAILED);
         dir.write("repo/.git/MERGE_HEAD", H3.as_bytes());
         assert_eq!(read_operation(&git_dir, None).unwrap(), Some("merge"));
 
@@ -1944,29 +1879,58 @@ mod tests {
         assert_eq!(
             status_with(
                 &repo,
-                false,
                 &mut |_, args| match args[0] {
                     "rev-parse" => Ok(rev_out.clone()),
                     "status" => Ok(porcelain.clone()),
-                    _ => Err("needs_host"),
+                    _ => Err(REQUEST_FAILED),
                 },
                 &|text| !text.contains("secret-token"),
             )
             .unwrap_err(),
-            "needs_host"
+            REQUEST_FAILED
         );
         assert_eq!(
             status_with(
                 &other,
-                false,
                 &mut |_, args| match args[0] {
                     "rev-parse" => Ok(rev_out.clone()),
-                    _ => Err("needs_host"),
+                    _ => Err(REQUEST_FAILED),
                 },
                 &always_safe,
             )
             .unwrap_err(),
-            "needs_host"
+            OPERATION_RESTRICTED
+        );
+    }
+
+    #[test]
+    fn resolves_self_hosted_gitlab_remote() {
+        let dir = TempDir::new("self-gitlab");
+        let repo = dir.mkdir("repo");
+        let git_dir = dir.mkdir("repo/.git");
+        let rev_out = rev_parse_output(&repo, &git_dir, &git_dir);
+        let porcelain = format!("# branch.oid {H1}\0# branch.head main\0");
+        let config = "remote.origin.url\nhttps://gitlab.corp.example:8443/team/sub/app.git\0";
+        let (res, _) = status_with(
+            &repo,
+            &mut |_, args| match args[0] {
+                "rev-parse" => Ok(rev_out.clone()),
+                "status" => Ok(porcelain.clone()),
+                "config" => Ok(config.to_owned()),
+                "for-each-ref" => Ok("refs/heads/main\0\n".to_owned()),
+                "log" => Ok(format!("{H1}\0init\01700000000\n")),
+                _ => Err(REQUEST_FAILED),
+            },
+            &always_safe,
+        )
+        .expect("self-hosted gitlab remote resolves natively");
+        assert_eq!(
+            res["remote"],
+            json!({
+                "name": "origin",
+                "provider": "gitlab",
+                "webUrl": "https://gitlab.corp.example:8443/team/sub/app"
+            })
         );
     }
 

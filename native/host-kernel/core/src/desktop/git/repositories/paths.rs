@@ -52,39 +52,39 @@ pub(super) fn read_bounded_utf8_nofollow(
         Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
             return Ok(None);
         }
-        Err(_) => return Err(super::super::HOST),
+        Err(_) => return Err("request_failed"),
     };
     if is_symlink_or_reparse(&lmeta) || !lmeta.is_file() || lmeta.len() > max_bytes as u64 {
-        return Err(super::super::HOST);
+        return Err("operation_restricted");
     }
     let file = match open_readonly_nofollow(path) {
         Ok(f) => f,
         Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
             return Ok(None);
         }
-        Err(_) => return Err(super::super::HOST),
+        Err(_) => return Err("request_failed"),
     };
-    let fmeta = file.metadata().map_err(|_| super::super::HOST)?;
+    let fmeta = file.metadata().map_err(|_| "request_failed")?;
     if is_symlink_or_reparse(&fmeta) || !fmeta.is_file() || fmeta.len() > max_bytes as u64 {
-        return Err(super::super::HOST);
+        return Err("operation_restricted");
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         if fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() {
-            return Err(super::super::HOST);
+            return Err("operation_restricted");
         }
     }
     let mut bytes = Vec::with_capacity((fmeta.len() as usize).min(16 * 1024));
     file.take(max_bytes as u64 + 1)
         .read_to_end(&mut bytes)
-        .map_err(|_| super::super::HOST)?;
+        .map_err(|_| "request_failed")?;
     if bytes.len() > max_bytes {
-        return Err(super::super::HOST);
+        return Err("operation_restricted");
     }
     String::from_utf8(bytes)
         .map(Some)
-        .map_err(|_| super::super::HOST)
+        .map_err(|_| "request_failed")
 }
 
 pub(super) fn read_bounded_git_file(path: &Path, max_bytes: usize) -> Option<String> {

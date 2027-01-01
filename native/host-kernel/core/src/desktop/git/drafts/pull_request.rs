@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use std::path::Path;
 
 use super::{
-    HOST, INVALID_REQUEST, REQUEST_FAILED, has_workspace_prefix, is_valid_tag_name, trim_js,
+    INVALID_REQUEST, OPERATION_RESTRICTED, REQUEST_FAILED, is_valid_tag_name, trim_js,
     validate_repo_root,
 };
 
@@ -45,47 +45,48 @@ where
         .filter(|b| is_valid_tag_name(b) && safe_text(b))
         .ok_or(INVALID_REQUEST)?;
 
-    let st = status.as_object().ok_or(HOST)?;
+    let st = status.as_object().ok_or(REQUEST_FAILED)?;
     match st.get("kind").and_then(Value::as_str) {
         Some("repo") => {}
         Some("empty") => return Err(REQUEST_FAILED),
-        _ => return Err(HOST),
-    }
-    if has_workspace_prefix(st)? {
-        return Err(HOST);
+        _ => return Err(REQUEST_FAILED),
     }
 
     let oid = match st.get("oid") {
         Some(Value::Null) => return Err(REQUEST_FAILED),
         Some(Value::String(s)) if is_oid(s) => s.as_str(),
-        _ => return Err(HOST),
+        _ => return Err(REQUEST_FAILED),
     };
     let branch = match st.get("branch") {
         Some(Value::String(name)) if !name.is_empty() => {
             if !safe_text(name) {
-                return Err(HOST);
+                return Err(OPERATION_RESTRICTED);
             }
             name.as_str()
         }
         Some(Value::Null) => &oid[..7],
-        _ => return Err(HOST),
+        _ => return Err(REQUEST_FAILED),
     };
     let default_branch = match st.get("defaultBranch") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) => Some(s.as_str()),
-        Some(_) => return Err(HOST),
+        Some(_) => return Err(REQUEST_FAILED),
     };
     let remote_base = match st.get("base") {
         None | Some(Value::Null) => None,
-        Some(Value::Object(map)) => Some(map.get("name").and_then(Value::as_str).ok_or(HOST)?),
-        Some(_) => return Err(HOST),
+        Some(Value::Object(map)) => Some(
+            map.get("name")
+                .and_then(Value::as_str)
+                .ok_or(REQUEST_FAILED)?,
+        ),
+        Some(_) => return Err(REQUEST_FAILED),
     };
 
     let _canon_root = validate_repo_root(root)?;
 
     let base_ref = resolve_base_ref(base, default_branch, remote_base);
     if !is_valid_tag_name(base_ref) || !safe_text(base_ref) {
-        return Err(HOST);
+        return Err(OPERATION_RESTRICTED);
     }
 
     let limit = COMMITS.to_string();
@@ -301,11 +302,11 @@ mod tests {
                 .env("GIT_COMMITTER_EMAIL", "me@example.com")
                 .env("LC_ALL", "C")
                 .output()
-                .map_err(|_| HOST)?;
+                .map_err(|_| REQUEST_FAILED)?;
             if !out.status.success() {
-                return Err(HOST);
+                return Err(REQUEST_FAILED);
             }
-            String::from_utf8(out.stdout).map_err(|_| HOST)
+            String::from_utf8(out.stdout).map_err(|_| REQUEST_FAILED)
         }
 
         fn git_ok(&self, args: &[&str]) -> String {
@@ -410,7 +411,7 @@ mod tests {
                     &repo.dir,
                     &status,
                     &req,
-                    &|_, _| Err(HOST),
+                    &|_, _| Err(REQUEST_FAILED),
                     &safe_ok,
                     &test_fields,
                     &test_is_oid
@@ -428,7 +429,7 @@ mod tests {
                 &repo.dir,
                 &unborn,
                 &req,
-                &|_, _| Err(HOST),
+                &|_, _| Err(REQUEST_FAILED),
                 &safe_ok,
                 &test_fields,
                 &test_is_oid
@@ -454,7 +455,7 @@ mod tests {
                     assert!(args.contains(&"origin/main...HEAD"));
                     Ok("7\t0\tfeat.ts\0".to_owned())
                 }
-                _ => Err(HOST),
+                _ => Err(REQUEST_FAILED),
             },
             &safe_ok,
             &test_fields,

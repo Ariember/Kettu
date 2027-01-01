@@ -1,11 +1,10 @@
-//! Native cold-state `agentFolder` and `readAgentFile` handlers mirroring
+//! Native `agentFolder` and `readAgentFile` handlers mirroring
 //! `src/agent-host/agent-files.ts`, `src/agent-host/acp/agy-store.ts`, and
 //! `native/desktop/preview/live-files.ts`.
 //!
-//! Only operates when the caller supplies an explicit `SessionScope::Bound(session)`
-//! and the profile is in a verified cold state (`running-sessions.json` absent or empty,
-//! `sessions-unreadable.json` absent, and `sessions.json` valid v1). Never simulates an
-//! agent or grants implicit cross-session access.
+//! Operates whenever the caller supplies an explicit `SessionScope::Bound(session)`
+//! and `sessions.json` is readable v1 state (`sessions-unreadable.json` absent).
+//! Never simulates an agent or grants implicit cross-session access.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -23,7 +22,6 @@ use super::{
 };
 
 const MAX_SESSIONS_JSON_BYTES: usize = 32 * 1024 * 1024;
-const MAX_AUX_JSON_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SESSIONS: usize = 20_000;
 
 const DEFAULT_AGY_APP_DATA_DIR: &str = "antigravity-cli";
@@ -100,25 +98,9 @@ fn is_absolute_for_host(value: &str) -> bool {
     }
 }
 
-fn verify_cold_session_stores(profile: &Path) -> Result<(), &'static str> {
+fn verify_session_store_readable(profile: &Path) -> Result<(), &'static str> {
     if roots::state_entry_exists(profile, "sessions-unreadable.json")? {
-        return Err("needs_host");
-    }
-    if let Some(running) =
-        roots::read_safe_state_json_bounded(profile, "running-sessions.json", MAX_AUX_JSON_BYTES)?
-    {
-        let obj = running.as_object().ok_or("needs_host")?;
-        if obj.get("version").and_then(Value::as_u64) != Some(1) {
-            return Err("needs_host");
-        }
-        let sessions = obj
-            .get("sessions")
-            .and_then(Value::as_array)
-            .ok_or("needs_host")?;
-        if !sessions.is_empty() {
-            // Active or interrupted sessions require Node reconciliation.
-            return Err("needs_host");
-        }
+        return Err("request_failed");
     }
     Ok(())
 }
@@ -127,58 +109,62 @@ fn lookup_persisted_session(
     profile: &Path,
     session_id: &str,
 ) -> Result<Option<SessionLookup>, &'static str> {
-    verify_cold_session_stores(profile)?;
+    verify_session_store_readable(profile)?;
     let Some(raw) =
         roots::read_safe_state_json_bounded(profile, "sessions.json", MAX_SESSIONS_JSON_BYTES)?
     else {
-        // Broker passed a bound session id, so missing sessions.json cannot be verified locally.
-        return Err("needs_host");
+        return Ok(None);
     };
-    let obj = raw.as_object().ok_or("needs_host")?;
-    if obj.get("version").and_then(Value::as_u64) != Some(1) {
-        return Err("needs_host");
+    let obj = raw.as_object().ok_or("request_failed")?;
+    match obj.get("version").and_then(Value::as_u64) {
+        Some(1) => {}
+        Some(v) if v > 1 => return Err("unsupported_version"),
+        _ => return Err("request_failed"),
     }
     let list = obj
         .get("sessions")
         .and_then(Value::as_array)
-        .ok_or("needs_host")?;
+        .ok_or("request_failed")?;
     if list.len() > MAX_SESSIONS {
-        return Err("needs_host");
+        return Err("request_failed");
     }
 
     let mut found: Option<SessionLookup> = None;
     for item in list {
-        let rec = item.as_object().ok_or("needs_host")?;
-        let id = rec.get("id").and_then(Value::as_str).ok_or("needs_host")?;
+        let rec = item.as_object().ok_or("request_failed")?;
+        let id = rec
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or("request_failed")?;
         if id != session_id {
             continue;
         }
         if found.is_some() {
-            return Err("needs_host");
+            return Err("request_failed");
         }
         let agent_id = rec
             .get("agentId")
             .and_then(Value::as_str)
             .filter(|s| is_valid_agent_id_shape(s))
-            .ok_or("needs_host")?;
+            .ok_or("request_failed")?;
         let acp_session_id = rec
             .get("acpSessionId")
             .and_then(Value::as_str)
-            .ok_or("needs_host")?;
+            .ok_or("request_failed")?;
         let project_path = rec
             .get("projectPath")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
-            .ok_or("needs_host")?;
+            .ok_or("request_failed")?;
         let config_dir = match rec.get("configDir") {
             None | Some(Value::Null) => None,
             Some(Value::String(s)) if !s.is_empty() && !s.contains('\0') => Some(s.clone()),
-            _ => return Err("needs_host"),
+            _ => return Err("request_failed"),
         };
         let archived = match rec.get("archivedAt") {
             None | Some(Value::Null) => false,
             Some(v) if v.is_number() => true,
-            _ => return Err("needs_host"),
+            _ => return Err("request_failed"),
         };
         let workspace_path = match rec.get("worktree") {
             None | Some(Value::Null) => project_path.to_owned(),
@@ -197,7 +183,7 @@ fn lookup_persisted_session(
                     _ => return Err("operation_restricted"),
                 }
             }
-            _ => return Err("needs_host"),
+            _ => return Err("request_failed"),
         };
         found = Some(SessionLookup {
             agent_id: agent_id.to_owned(),
@@ -251,7 +237,7 @@ fn compute_agent_folder(
         Some(dir) => PathBuf::from(dir),
         None => match home_override {
             Some(h) if !h.is_empty() => PathBuf::from(h),
-            _ => PathBuf::from(os_home_dir().ok_or("needs_host")?),
+            _ => PathBuf::from(os_home_dir().ok_or("request_failed")?),
         },
     };
     let app_data_dir = resolve_agy_app_data_dir_sync(&record.acp_session_id, &base_home);
@@ -307,10 +293,10 @@ pub(super) fn handle_agent_folder_with_home(
 ) -> Result<Value, &'static str> {
     check_optional_fields(body, &[], &[])?;
     let SessionScope::Bound(session) = session_scope else {
-        return Err("needs_host");
+        return Err("operation_restricted");
     };
     let Some(profile) = profile else {
-        return Err("needs_host");
+        return Err("operation_restricted");
     };
     let Some(session_id) = session.filter(|s| !s.is_empty()) else {
         return Ok(json!({ "folder": Value::Null }));
@@ -395,10 +381,10 @@ pub(super) fn handle_read_agent_file_with_home(
         return Err("invalid_path");
     }
     let SessionScope::Bound(session) = session_scope else {
-        return Err("needs_host");
+        return Err("operation_restricted");
     };
     let Some(profile) = profile else {
-        return Err("needs_host");
+        return Err("operation_restricted");
     };
     let Some(session_id) = session.filter(|s| !s.is_empty()) else {
         return Err("operation_restricted");

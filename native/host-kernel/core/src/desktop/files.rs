@@ -4,15 +4,17 @@
 //! disk version checks, multi-root/worktree scoping, and size limits of
 //! `native/desktop/preview/live-files.ts` and `src/agent-host/files.ts`.
 //! All filesystem work runs synchronously on a dedicated non-UI host thread.
-//! Unsupported or host-dependent actions return `Err("needs_host")` strictly before any
-//! side effects; mutating failures always return a terminal `SafeErrorCode` and are never retried.
+//! Validation, scope, state, and I/O failures always return a terminal `SafeErrorCode`.
 
 mod actions;
 mod agent_files;
 mod diff;
+mod editors;
 mod encoding;
 mod git_list;
 mod git_read;
+mod html_preview;
+mod media_open;
 mod mutate;
 mod outside;
 mod platform;
@@ -97,6 +99,8 @@ const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 pub struct Files {
     viewer: viewer::ViewerStore,
     delete_confirmations: actions::DeleteConfirmationStore,
+    editors: editors::EditorsStore,
+    html_preview: html_preview::HtmlPreviewServer,
 }
 
 impl Files {
@@ -105,19 +109,22 @@ impl Files {
         Self::default()
     }
 
-    /// Clears ephemeral `files` state (any active `viewerPart` stream and pending delete
-    /// confirmation nonces) owned by `row_id`. Call from `Workspace::detach(id)` whenever a row
-    /// detaches or rebinds sessions.
+    /// Clears ephemeral `files` state (any active `viewerPart` stream, HTML preview tokens, and
+    /// pending delete confirmation nonces) owned by `row_id`. Call from `Workspace::detach(id)`
+    /// whenever a row detaches or rebinds sessions.
     pub fn detach(&mut self, row_id: usize) {
         self.viewer.detach(row_id);
         self.delete_confirmations.detach(row_id);
+        self.html_preview.detach(row_id);
     }
 
     /// Clears all ephemeral `files` state (for example when the workspace directory/catalog is
-    /// invalidated or before handing off to the Node.js sidecar).
+    /// invalidated).
     pub fn clear(&mut self) {
         self.viewer.clear();
         self.delete_confirmations.clear();
+        self.editors.clear();
+        self.html_preview.clear();
     }
 
     /// Move the open viewer's continuation metadata to a private sidecar handshake.
@@ -134,9 +141,9 @@ impl Files {
     /// workspace/worktree scope, row id, and authoritative bound session id (`None` when the row
     /// has no active session binding).
     ///
-    /// Supports stateful `viewerPart` chunked streaming, legacy `prepareDelete` + nonce `delete`,
-    /// local OS `reveal`/`open` actions, and all stateless `files` actions (including `diff`,
-    /// `preview`, `setEncoding`, and `fileHistory`).
+    /// Supports stateful `viewerPart` chunked streaming, loopback `htmlPreview`, local
+    /// `editorsList`/`editorsOpen`/`editorsChoose`, `mediaOpen`, legacy `prepareDelete` + nonce
+    /// `delete`, local OS `reveal`/`open` actions, and all stateless `files` actions.
     pub fn handle_scoped_with_session(
         &mut self,
         profile: &Path,
@@ -155,6 +162,8 @@ impl Files {
                 row_id,
                 viewer: &mut self.viewer,
                 delete_confirmations: &mut self.delete_confirmations,
+                editors: &mut self.editors,
+                html_preview: &mut self.html_preview,
             }),
             data,
         )
@@ -165,15 +174,16 @@ struct LocalRow<'a> {
     row_id: usize,
     viewer: &'a mut viewer::ViewerStore,
     delete_confirmations: &'a mut actions::DeleteConfirmationStore,
+    editors: &'a mut editors::EditorsStore,
+    html_preview: &'a mut html_preview::HtmlPreviewServer,
 }
 
 /// Dispatches local `files` service requests against an already-authorized `root`.
 ///
 /// The caller must verify that `root` is an approved local project/worktree directory (or an
 /// approved multi-root folder of `data["project"]` when `data["root"]` is supplied) before
-/// calling this function. Returns wire-faithful service `DATA` on success, `Err("needs_host")`
-/// to delegate unsupported or git/host-dependent cases before any side effects, or a static
-/// `SafeErrorCode` string on validation/restriction/write failures. Never includes real
+/// calling this function. Returns wire-faithful service `DATA` on success, or a static
+/// `SafeErrorCode` string on validation, scope, state, or I/O failures. Never includes real
 /// filesystem paths or secrets in errors.
 pub fn files(root: &Path, data: &Value) -> Result<Value, &'static str> {
     dispatch(
@@ -255,7 +265,7 @@ fn dispatch(
         return Err("invalid_request");
     }
     if project.starts_with("kettu-host:") {
-        return Err("needs_host");
+        return Err("operation_restricted");
     }
     if profile.is_some() {
         let ws_str = workspace_root.to_str().ok_or("operation_restricted")?;
@@ -287,7 +297,7 @@ fn dispatch(
                 session,
                 body,
             ),
-            _ => Err("needs_host"),
+            _ => Err("operation_restricted"),
         },
         "search" => handle_search(profile, base, workspace_root, project, body),
         "changes" => git_read::handle_changes(profile, base, workspace_root, project, body),
@@ -312,6 +322,53 @@ fn dispatch(
         "move" => mutate::handle_move(profile, base, workspace_root, project, body),
         "copy" => mutate::handle_copy(profile, base, workspace_root, project, body),
         "upload" => write::handle_upload(profile, base, workspace_root, project, body),
+        "editorsList" => match local_row {
+            Some(row) => editors::handle_editors_list(row.editors, profile, body, true),
+            None => {
+                check_optional_fields(body, &[], &[])?;
+                Err("operation_restricted")
+            }
+        },
+        "editorsOpen" => match local_row {
+            Some(row) => editors::handle_editors_open(
+                row.editors,
+                profile,
+                base,
+                workspace_root,
+                project,
+                body,
+                true,
+            ),
+            None => {
+                check_optional_fields(body, &["editorId", "path"], &["root"])?;
+                Err("operation_restricted")
+            }
+        },
+        "editorsChoose" => match local_row {
+            Some(row) => editors::handle_editors_choose(
+                row.editors,
+                profile,
+                base,
+                workspace_root,
+                project,
+                body,
+                true,
+            ),
+            None => {
+                check_optional_fields(body, &["programPath", "path"], &["root"])?;
+                Err("operation_restricted")
+            }
+        },
+        "htmlPreview" => match (local_row, session_scope) {
+            (Some(row), agent_files::SessionScope::Bound(session)) => row
+                .html_preview
+                .handle_html_preview(workspace_root, row.row_id, session, body),
+            _ => {
+                check_optional_fields(body, &["path"], &[])?;
+                Err("operation_restricted")
+            }
+        },
+        "mediaOpen" => media_open::handle_media_open(profile, workspace_root, session_scope, body),
         "reveal" => actions::handle_reveal(
             profile,
             base,
@@ -356,7 +413,7 @@ fn dispatch(
             }
             None => mutate::handle_delete(profile, base, workspace_root, project, body),
         },
-        _ => Err("needs_host"),
+        _ => Err("invalid_request"),
     }
 }
 
@@ -790,6 +847,7 @@ fn is_absolute_root_path(root: &Path) -> bool {
     }
 }
 
+#[derive(Clone)]
 struct CanonicalRoot {
     path: PathBuf,
     key: String,
@@ -1607,15 +1665,14 @@ fn collect_partial_folders(
     sorted
 }
 
-fn walk_non_git_project(
+fn walk_project_at_depth(
     canonical_root: &CanonicalRoot,
     limit: usize,
     folder_limit: usize,
     max_depth: usize,
+    nested_depth: usize,
 ) -> Result<WalkFileList, &'static str> {
-    if has_git_context(&canonical_root.path) {
-        return Err("needs_host");
-    }
+    const MAX_NESTED_REPO_DEPTH: usize = 4;
 
     let mut depth = 0usize;
     let mut level: Vec<String> = vec![String::new()];
@@ -1632,6 +1689,7 @@ fn walk_non_git_project(
     let mut folders: Vec<String> = Vec::new();
     let mut external_symlinks: Vec<String> = Vec::new();
     let mut partial_folders: Vec<String> = Vec::new();
+    let mut nested_repos: Vec<String> = Vec::new();
 
     while !level.is_empty() && depth <= max_depth {
         level.sort_by(|a, b| cmp_utf16(a, b));
@@ -1689,8 +1747,11 @@ fn walk_non_git_project(
                 truncated = true;
             }
             if !directory.is_empty() && snapshot.has_git {
-                // Nested git repositories need git ls-files for exact ignore parity.
-                return Err("needs_host");
+                // Nested git repositories are listed via git_list for exact ignore parity.
+                if nested_depth < MAX_NESTED_REPO_DEPTH {
+                    nested_repos.push(directory.clone());
+                    continue;
+                }
             }
 
             snapshot.entries.sort_by(|(a, _), (b, _)| cmp_utf16(a, b));
@@ -1776,13 +1837,97 @@ fn walk_non_git_project(
         depth += 1;
     }
 
-    let mut groups = Vec::with_capacity(dir_order.len());
+    let mut groups = Vec::with_capacity(dir_order.len() + nested_repos.len());
     for key in dir_order {
         if let Some(bucket) = dir_groups.remove(&key) {
             groups.push(bucket);
         }
     }
-    let own_folders = sorted_unique(folders);
+
+    let mut nested_ignored: Vec<String> = Vec::new();
+    let mut nested_ignored_folders: Vec<String> = Vec::new();
+    let sub_limit = limit.min(current_cap(limit, overflow_count));
+    for prefix in sorted_unique(nested_repos) {
+        let mut sub_dir = canonical_root.path.clone();
+        for seg in prefix.split('/') {
+            sub_dir.push(seg);
+        }
+        let Ok(sub_canon) = validate_root(&sub_dir) else {
+            continue;
+        };
+        let remaining_depth = max_depth.saturating_sub(path_depth(&prefix) + 1);
+        let sub_opt = git_list::list_git_project_at_depth(
+            &sub_canon,
+            sub_limit,
+            folder_limit,
+            remaining_depth,
+            nested_depth + 1,
+        )
+        .ok()
+        .flatten()
+        .or_else(|| {
+            walk_project_at_depth(
+                &sub_canon,
+                sub_limit,
+                folder_limit,
+                remaining_depth,
+                nested_depth + 1,
+            )
+            .ok()
+        });
+        let Some(sub) = sub_opt else {
+            continue;
+        };
+        let has_paths = !sub.paths.is_empty();
+        let has_folders = !sub.folders.is_empty();
+        let has_ign = sub.ignored.as_ref().is_some_and(|v| !v.is_empty());
+        let has_ign_f = sub.ignored_folders.as_ref().is_some_and(|v| !v.is_empty());
+        let has_part = sub.partial_folders.as_ref().is_some_and(|v| !v.is_empty());
+        let has_ext = sub
+            .external_symlinks
+            .as_ref()
+            .is_some_and(|v| !v.is_empty());
+        if has_paths {
+            groups.push(
+                sub.paths
+                    .into_iter()
+                    .map(|p| format!("{prefix}/{p}"))
+                    .collect(),
+            );
+        }
+        for f in sub.folders {
+            folders.push(format!("{prefix}/{f}"));
+        }
+        if let Some(ign) = sub.ignored {
+            for p in ign {
+                nested_ignored.push(format!("{prefix}/{p}"));
+            }
+        }
+        if let Some(ign_f) = sub.ignored_folders {
+            for f in ign_f {
+                nested_ignored_folders.push(format!("{prefix}/{f}"));
+            }
+        }
+        if let Some(part) = sub.partial_folders {
+            for f in part {
+                partial_folders.push(format!("{prefix}/{f}"));
+            }
+        }
+        if let Some(links) = sub.external_symlinks {
+            for link in links {
+                external_symlinks.push(format!("{prefix}/{link}"));
+            }
+        }
+        if !has_paths && !has_folders && !has_ign && !has_ign_f && !has_part && !has_ext {
+            folders.push(prefix);
+        }
+        if sub.truncated {
+            truncated = true;
+        }
+    }
+
+    let mut own_folders = sorted_unique(folders);
+    own_folders.truncate(folder_limit);
     let selected = select_fair_paths(groups, limit);
     let partial = collect_partial_folders(
         &selected.paths,
@@ -1799,12 +1944,22 @@ fn walk_non_git_project(
     } else {
         None
     };
+    let ignored_opt = if nested_ignored.is_empty() {
+        None
+    } else {
+        Some(sorted_unique(nested_ignored))
+    };
+    let ignored_folders_opt = if nested_ignored_folders.is_empty() {
+        None
+    } else {
+        Some(sorted_unique(nested_ignored_folders))
+    };
 
     Ok(WalkFileList {
         paths: selected.paths,
         folders: own_folders,
-        ignored: None,
-        ignored_folders: None,
+        ignored: ignored_opt,
+        ignored_folders: ignored_folders_opt,
         partial_folders: partial_opt,
         external_symlinks: ext_opt,
         truncated: truncated || selected.truncated,
@@ -1817,11 +1972,13 @@ fn list_project_tree(
     folder_limit: usize,
     max_depth: usize,
 ) -> Result<WalkFileList, &'static str> {
-    if has_git_context(&canonical_root.path) {
-        git_list::list_git_project(canonical_root, limit, folder_limit, max_depth)
-    } else {
-        walk_non_git_project(canonical_root, limit, folder_limit, max_depth)
+    if has_git_context(&canonical_root.path)
+        && let Some(list) =
+            git_list::list_git_project(canonical_root, limit, folder_limit, max_depth)?
+    {
+        return Ok(list);
     }
+    walk_project_at_depth(canonical_root, limit, folder_limit, max_depth, 0)
 }
 
 fn handle_list(
@@ -2363,15 +2520,18 @@ fn handle_search(
     let query = check_search_query(body.get("query").ok_or("invalid_request")?)?;
     let canonical_root = validate_root(&target_root)?;
 
-    if has_git_context(&canonical_root.path) {
-        return git_list::search_git_project(&canonical_root, &query);
+    if has_git_context(&canonical_root.path)
+        && let Some(found) = git_list::search_git_project(&canonical_root, &query)?
+    {
+        return Ok(found);
     }
 
-    let walked = walk_non_git_project(
+    let walked = walk_project_at_depth(
         &canonical_root,
         SEARCH_SCAN_FILES,
         FOLDER_LIMIT,
         MAX_WALK_DEPTH,
+        0,
     )?;
     let lower_query = query.to_lowercase();
     let lower_query_ascii = lower_query.is_ascii();
@@ -2499,8 +2659,9 @@ fn handle_link_target(
     let rel = require_safe_path(body, "path")?;
     let canonical_root = validate_root(&target_root)?;
 
+    let segments: Vec<&str> = rel.split('/').collect();
     let mut current = canonical_root.path.clone();
-    for seg in rel.split('/') {
+    for (idx, seg) in segments.iter().enumerate() {
         let next = current.join(seg);
         let real = match fs::canonicalize(&next) {
             Ok(p) => p,
@@ -2522,8 +2683,18 @@ fn handle_link_target(
         if !meta.is_dir() {
             return Ok(json!({ "kind": "file" }));
         }
-        // Outside folder requires project catalog lookup for `add` state.
-        return Err("needs_host");
+        let link_path = segments[..=idx].join("/");
+        let target = outside::canonical_display(&real);
+        if outside::safe_display_text(&target, MAX_PATH_U16).is_none() {
+            return Err("request_failed");
+        }
+        let add = roots::link_folder_add(profile, &target_root, &target)?;
+        return Ok(json!({
+            "kind": "outside",
+            "path": link_path,
+            "target": target,
+            "add": add,
+        }));
     }
 
     Ok(json!({ "kind": "inside" }))
@@ -2607,7 +2778,7 @@ fn handle_attachment_read(
 ) -> Result<Value, &'static str> {
     check_optional_fields(body, &["id"], &[])?;
     let Some(profile) = profile else {
-        return Err("needs_host");
+        return Err("operation_restricted");
     };
     crate::desktop::attachments::handle_read(
         profile,
@@ -2622,7 +2793,7 @@ fn handle_attachment_update(
 ) -> Result<Value, &'static str> {
     check_optional_fields(body, &["id", "thumb"], &["scaled"])?;
     let Some(profile) = profile else {
-        return Err("needs_host");
+        return Err("operation_restricted");
     };
     crate::desktop::attachments::handle_update(
         profile,
@@ -2639,7 +2810,7 @@ fn handle_attachment_held(
 ) -> Result<Value, &'static str> {
     check_optional_fields(body, &["ids"], &[])?;
     let Some(profile) = profile else {
-        return Err("needs_host");
+        return Err("operation_restricted");
     };
     crate::desktop::attachments::handle_held(
         profile,
@@ -4321,7 +4492,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_invalid_envelopes_and_delegates_unsupported_actions() {
+    fn rejects_invalid_envelopes_and_restricted_stateless_actions() {
         let ws = TempWorkspace::new("envelope");
         let p = ws.project_str();
 
@@ -4343,30 +4514,40 @@ mod tests {
                 &ws.path,
                 &json!({"action": "stat", "project": "kettu-host:0123456789abcdef0123456789abcdef:/repo", "path": "a.txt"})
             ),
-            Err("needs_host")
+            Err("operation_restricted")
         );
-        for delegated in [
-            "roots",
-            "viewerPart",
-            "editorsList",
-            "htmlPreview",
-            "agentFolder",
-            "mediaOpen",
-            "futureOp",
-        ] {
+        assert_eq!(
+            files(&ws.path, &json!({"action": "futureOp", "project": p})),
+            Err("invalid_request")
+        );
+        for restricted in ["roots", "viewerPart", "editorsList", "agentFolder"] {
             assert_eq!(
-                files(&ws.path, &json!({"action": delegated, "project": p})),
-                Err("needs_host"),
-                "action {delegated} should delegate"
+                files(&ws.path, &json!({"action": restricted, "project": p})),
+                Err("operation_restricted"),
+                "stateless action {restricted} should be restricted"
             );
         }
         assert_eq!(
             files(
                 &ws.path,
+                &json!({"action": "htmlPreview", "project": p, "path": "index.html"})
+            ),
+            Err("operation_restricted")
+        );
+        assert_eq!(
+            files(
+                &ws.path,
+                &json!({"action": "mediaOpen", "project": p, "path": "shot.png"})
+            ),
+            Err("operation_restricted")
+        );
+        assert_eq!(
+            files(
+                &ws.path,
                 &json!({"action": "setEncoding", "project": p, "path": "a.txt", "encoding": "gb18030"})
             ),
-            Err("needs_host"),
-            "setEncoding without profile should delegate"
+            Err("operation_restricted"),
+            "setEncoding without profile should be restricted"
         );
         for local_only in ["reveal", "open"] {
             assert_eq!(
@@ -4374,8 +4555,8 @@ mod tests {
                     &ws.path,
                     &json!({"action": local_only, "project": p, "path": "a.txt"})
                 ),
-                Err("needs_host"),
-                "stateless {local_only} should delegate"
+                Err("operation_restricted"),
+                "stateless {local_only} should be restricted"
             );
         }
         for local_outside in ["revealOutside", "openOutside"] {
@@ -4384,8 +4565,8 @@ mod tests {
                     &ws.path,
                     &json!({"action": local_outside, "project": p, "path": "/tmp/a.txt"})
                 ),
-                Err("needs_host"),
-                "stateless {local_outside} should delegate"
+                Err("operation_restricted"),
+                "stateless {local_outside} should be restricted"
             );
         }
         assert_eq!(
@@ -4393,8 +4574,8 @@ mod tests {
                 &ws.path,
                 &json!({"action": "readAgentFile", "project": p, "path": "/tmp/plan.md"})
             ),
-            Err("needs_host"),
-            "readAgentFile without explicit session scope should delegate"
+            Err("operation_restricted"),
+            "readAgentFile without explicit session scope should be restricted"
         );
         for native_missing_fields in [
             "diff",
@@ -4566,19 +4747,17 @@ mod tests {
         assert_eq!(unchanged["paths"], json!([]));
         assert_eq!(unchanged["digest"], json!(digest));
 
-        // Adding a `.git` folder delegates `list` and `search` to host for exact gitignore parity.
+        // Adding a stub (non-repository) `.git` folder falls back to bounded walk/scan
+        // natively while keeping `.git` paths blocked.
         fs::create_dir_all(ws.path.join(".git")).unwrap();
-        assert_eq!(
-            files(&ws.path, &json!({"action": "list", "project": p})),
-            Err("needs_host")
-        );
-        assert_eq!(
-            files(
-                &ws.path,
-                &json!({"action": "search", "project": p, "query": "Hello"})
-            ),
-            Err("needs_host")
-        );
+        let fallback_list = files(&ws.path, &json!({"action": "list", "project": p})).unwrap();
+        assert_eq!(fallback_list["paths"], json!(["README.md", "src/a.rs"]));
+        let fallback_search = files(
+            &ws.path,
+            &json!({"action": "search", "project": p, "query": "Hello"}),
+        )
+        .unwrap();
+        assert_eq!(fallback_search["matches"][0]["path"], "README.md");
         // `stat` and `read` still work inside git repos while blocking `.git` paths.
         assert_eq!(
             files(

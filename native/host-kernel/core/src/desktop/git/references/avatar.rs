@@ -41,7 +41,6 @@ impl AvatarStore {
         root: &Path,
         data: &Value,
         now_ms: u64,
-        host_code: &'static str,
         forge: &mut F,
         fetch_avatar: &mut A,
     ) -> Result<Value, &'static str>
@@ -63,7 +62,6 @@ impl AvatarStore {
             let args = ["api", "--hostname", "github.com", endpoint.as_str()];
             let stdout = match forge(root, "gh", &args, None) {
                 Ok(out) => out,
-                Err(err) if err == host_code => return Err(host_code),
                 Err("auth_required") => return Err("auth_required"),
                 Err(_) => return Err("request_failed"),
             };
@@ -77,7 +75,7 @@ impl AvatarStore {
         let Some(url) = resolved_url else {
             return Ok(json!({ "login": login, "avatar": Value::Null }));
         };
-        let avatar = self.load_normalized(root, &url, now_ms, host_code, fetch_avatar)?;
+        let avatar = self.load_normalized(root, &url, now_ms, fetch_avatar)?;
         Ok(json!({ "login": login, "avatar": avatar }))
     }
 
@@ -87,7 +85,6 @@ impl AvatarStore {
         data: &Value,
         avatars: Option<&HashMap<String, String>>,
         now_ms: u64,
-        host_code: &'static str,
         fetch_avatar: &mut A,
     ) -> Result<Value, &'static str>
     where
@@ -104,7 +101,7 @@ impl AvatarStore {
         let Some(url) = avatar_request_url(raw_url) else {
             return Ok(json!({ "key": key, "avatar": Value::Null }));
         };
-        let avatar = self.load_normalized(root, &url, now_ms, host_code, fetch_avatar)?;
+        let avatar = self.load_normalized(root, &url, now_ms, fetch_avatar)?;
         Ok(json!({ "key": key, "avatar": avatar }))
     }
 
@@ -113,7 +110,6 @@ impl AvatarStore {
         root: &Path,
         normalized_url: &str,
         now_ms: u64,
-        host_code: &'static str,
         fetch_avatar: &mut A,
     ) -> Result<Option<String>, &'static str>
     where
@@ -132,7 +128,6 @@ impl AvatarStore {
 
         let bytes = match fetch_avatar(root, normalized_url) {
             Ok(bytes) => bytes,
-            Err(err) if err == host_code => return Err(host_code),
             Err("not_found") => {
                 self.remember_failure(key, now_ms.saturating_add(AVATAR_MISS_TTL_MS));
                 return Ok(None);
@@ -456,7 +451,6 @@ mod tests {
                 &root,
                 &bad,
                 1_000,
-                "needs_host",
                 &mut |_, _, _, _| unreachable!("gh must not run on invalid input"),
                 &mut |_, _| unreachable!("avatar fetch must not run on invalid input"),
             );
@@ -470,7 +464,6 @@ mod tests {
                 &root,
                 &req,
                 1_000,
-                "needs_host",
                 &mut |_, tool, args, input| {
                     gh_calls += 1;
                     assert_eq!(tool, "gh");
@@ -504,7 +497,6 @@ mod tests {
                 &root,
                 &req,
                 2_000,
-                "needs_host",
                 &mut |_, _, _, _| unreachable!("gh cache should serve second call"),
                 &mut |_, _| unreachable!("picture cache should serve second call"),
             )
@@ -518,7 +510,6 @@ mod tests {
                 &root,
                 &evil_req,
                 3_000,
-                "needs_host",
                 &mut |_, _, _, _| {
                     Ok(r#"{"avatar_url":"https://evil.example.test/avatar.png"}"#.to_owned())
                 },
@@ -534,7 +525,6 @@ mod tests {
                 &root,
                 &ghost_req,
                 4_000,
-                "needs_host",
                 &mut |_, _, _, _| Ok(r#"{"avatar_url":null}"#.to_owned()),
                 &mut |_, _| unreachable!("must not fetch null avatar"),
             )
@@ -547,7 +537,6 @@ mod tests {
             &root,
             &err_req,
             5_000,
-            "needs_host",
             &mut |_, _, _, _| Err("auth_required"),
             &mut |_, _| unreachable!(),
         );
@@ -556,7 +545,6 @@ mod tests {
             &root,
             &err_req,
             6_000,
-            "needs_host",
             &mut |_, _, _, _| Err("tool_missing"),
             &mut |_, _| unreachable!(),
         );
@@ -590,7 +578,6 @@ mod tests {
             &json!({"action": "commitAvatar", "project": "/repo", "version": 1, "key": "not-hex"}),
             Some(&map),
             1_000,
-            "needs_host",
             &mut |_, _| unreachable!(),
         );
         assert_eq!(bad, Err("invalid_request"));
@@ -602,7 +589,6 @@ mod tests {
                 &json!({"action": "commitAvatar", "project": "/repo", "version": 1, "key": "0000000000000000"}),
                 Some(&map),
                 1_000,
-                "needs_host",
                     &mut |_, _| unreachable!(),
             )
             .expect("unknown key");
@@ -615,7 +601,6 @@ mod tests {
                 &json!({"action": "commitAvatar", "project": "/repo", "version": 1, "key": key_evil}),
                 Some(&map),
                 1_000,
-                "needs_host",
                     &mut |_, _| unreachable!(),
             )
             .expect("evil url");
@@ -626,20 +611,13 @@ mod tests {
             json!({"action": "commitAvatar", "project": "/repo", "version": 1, "key": key_ok});
         let mut calls = 0usize;
         let over = store
-            .handle_commit_avatar(
-                &root,
-                &req_ok,
-                Some(&map),
-                10_000,
-                "needs_host",
-                &mut |_, url| {
-                    calls += 1;
-                    assert_eq!(url, "https://avatars.githubusercontent.com/u/12345?s=64");
-                    let mut buf = vec![0u8; MAX_AVATAR_BYTES + 1];
-                    buf[..PNG_BYTES.len()].copy_from_slice(PNG_BYTES);
-                    Ok(buf)
-                },
-            )
+            .handle_commit_avatar(&root, &req_ok, Some(&map), 10_000, &mut |_, url| {
+                calls += 1;
+                assert_eq!(url, "https://avatars.githubusercontent.com/u/12345?s=64");
+                let mut buf = vec![0u8; MAX_AVATAR_BYTES + 1];
+                buf[..PNG_BYTES.len()].copy_from_slice(PNG_BYTES);
+                Ok(buf)
+            })
             .expect("oversized");
         assert_eq!(over, json!({"key": key_ok, "avatar": null}));
         assert_eq!(calls, 1);
@@ -651,7 +629,6 @@ mod tests {
                 &req_ok,
                 Some(&map),
                 10_000 + AVATAR_FAILURE_TTL_MS - 1,
-                "needs_host",
                 &mut |_, _| unreachable!("should respect 30s backoff"),
             )
             .expect("backoff");
@@ -664,7 +641,6 @@ mod tests {
                 &req_ok,
                 Some(&map),
                 10_000 + AVATAR_FAILURE_TTL_MS,
-                "needs_host",
                 &mut |_, _| {
                     calls += 1;
                     let mut buf = vec![0u8; MAX_AVATAR_BYTES];
@@ -688,17 +664,10 @@ mod tests {
             "key": key_bad_type,
         });
         let svg_res = store
-            .handle_commit_avatar(
-                &root,
-                &req_bad_type,
-                Some(&map),
-                20_000,
-                "needs_host",
-                &mut |_, url| {
-                    assert_eq!(url, "https://github.com/octocat.png?size=64");
-                    Ok(b"<svg></svg>".to_vec())
-                },
-            )
+            .handle_commit_avatar(&root, &req_bad_type, Some(&map), 20_000, &mut |_, url| {
+                assert_eq!(url, "https://github.com/octocat.png?size=64");
+                Ok(b"<svg></svg>".to_vec())
+            })
             .expect("svg rejected");
         assert_eq!(svg_res, json!({"key": key_bad_type, "avatar": null}));
 
@@ -708,7 +677,6 @@ mod tests {
                 &req_bad_type,
                 Some(&map),
                 20_000 + AVATAR_FAILURE_TTL_MS,
-                "needs_host",
                 &mut |_, _| Ok(WEBP_BYTES.to_vec()),
             )
             .expect("webp ok");
@@ -720,7 +688,7 @@ mod tests {
             })
         );
 
-        // 404 miss uses the longer 10-minute backoff TTL, and needs_host propagates directly.
+        // 404 miss uses the longer 10-minute backoff TTL.
         let key_miss = "1111111111111111";
         let hex64 = "a".repeat(64);
         map.insert(
@@ -730,20 +698,13 @@ mod tests {
         let req_miss =
             json!({"action": "commitAvatar", "project": "/repo", "version": 1, "key": key_miss});
         let miss = store
-            .handle_commit_avatar(
-                &root,
-                &req_miss,
-                Some(&map),
-                30_000,
-                "needs_host",
-                &mut |_, url| {
-                    assert_eq!(
-                        url,
-                        format!("https://www.gravatar.com/avatar/{hex64}?s=64&d=404")
-                    );
-                    Err("not_found")
-                },
-            )
+            .handle_commit_avatar(&root, &req_miss, Some(&map), 30_000, &mut |_, url| {
+                assert_eq!(
+                    url,
+                    format!("https://www.gravatar.com/avatar/{hex64}?s=64&d=404")
+                );
+                Err("not_found")
+            })
             .expect("404 miss");
         assert_eq!(miss, json!({"key": key_miss, "avatar": null}));
 
@@ -754,21 +715,21 @@ mod tests {
                 &req_miss,
                 Some(&map),
                 30_000 + AVATAR_MISS_TTL_MS - 1,
-                "needs_host",
                 &mut |_, _| unreachable!("should respect 10m 404 miss backoff"),
             )
             .expect("still missed");
         assert_eq!(still_missed, json!({"key": key_miss, "avatar": null}));
 
-        // After 10m miss TTL, needs_host propagates untouched to caller.
-        let host_fallback = store.handle_commit_avatar(
-            &root,
-            &req_miss,
-            Some(&map),
-            30_000 + AVATAR_MISS_TTL_MS,
-            "needs_host",
-            &mut |_, _| Err("needs_host"),
-        );
-        assert_eq!(host_fallback, Err("needs_host"));
+        // After 10m miss TTL, a transport failure falls back to null and backs off for 30s.
+        let retry_fail = store
+            .handle_commit_avatar(
+                &root,
+                &req_miss,
+                Some(&map),
+                30_000 + AVATAR_MISS_TTL_MS,
+                &mut |_, _| Err("request_failed"),
+            )
+            .expect("retry failure returns null");
+        assert_eq!(retry_fail, json!({"key": key_miss, "avatar": null}));
     }
 }

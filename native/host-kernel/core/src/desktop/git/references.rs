@@ -174,7 +174,6 @@ impl References {
             data,
             authorized,
             now_ms,
-            super::HOST,
             &mut |dir, tool, args, input| super::command::forge(dir, tool, args, input),
             &super::redact,
         )
@@ -192,7 +191,6 @@ impl References {
             data,
             avatars,
             now_ms,
-            super::HOST,
             &mut |dir, tool, args, input| super::command::forge(dir, tool, args, input),
             &mut |dir, url| super::command::avatar(dir, url),
         )
@@ -205,7 +203,6 @@ impl References {
         data: &Value,
         authorized: &[Value],
         now_ms: u64,
-        host_code: &'static str,
         forge: &mut F,
         redact: &R,
     ) -> Result<Value, &'static str>
@@ -243,8 +240,7 @@ impl References {
         let mut first_unavailable: Option<&'static str> = None;
 
         for target in &targets {
-            let outcome =
-                self.search_one_repo(root, target, normalized, now_ms, host_code, forge, redact)?;
+            let outcome = self.search_one_repo(root, target, normalized, now_ms, forge, redact)?;
             match outcome {
                 RepoSearchOutcome::Ok(items) => {
                     ok_count += 1;
@@ -296,7 +292,6 @@ impl References {
         target: &GitHubRepo,
         normalized_query: &str,
         now_ms: u64,
-        host_code: &'static str,
         forge: &mut F,
         redact: &R,
     ) -> Result<RepoSearchOutcome, &'static str>
@@ -323,8 +318,7 @@ impl References {
             }
         }
 
-        let outcome =
-            query_github_references(root, target, normalized_query, host_code, forge, redact)?;
+        let outcome = query_github_references(root, target, normalized_query, forge, redact)?;
         self.search_cache.insert(
             cache_key,
             CachedSearch {
@@ -343,7 +337,6 @@ impl References {
         data: &Value,
         avatars: Option<&HashMap<String, String>>,
         now_ms: u64,
-        host_code: &'static str,
         forge: &mut F,
         fetch_avatar: &mut A,
     ) -> Result<Value, &'static str>
@@ -354,16 +347,12 @@ impl References {
         match data.get("action").and_then(Value::as_str) {
             Some("avatarUrl") => {
                 self.avatars
-                    .handle_avatar_url(root, data, now_ms, host_code, forge, fetch_avatar)
+                    .handle_avatar_url(root, data, now_ms, forge, fetch_avatar)
             }
-            Some("commitAvatar") => self.avatars.handle_commit_avatar(
-                root,
-                data,
-                avatars,
-                now_ms,
-                host_code,
-                fetch_avatar,
-            ),
+            Some("commitAvatar") => {
+                self.avatars
+                    .handle_commit_avatar(root, data, avatars, now_ms, fetch_avatar)
+            }
             _ => Err("invalid_request"),
         }
     }
@@ -548,7 +537,6 @@ fn query_github_references<F, R>(
     root: &Path,
     target: &GitHubRepo,
     normalized_query: &str,
-    host_code: &'static str,
     forge: &mut F,
     redact: &R,
 ) -> Result<RepoSearchOutcome, &'static str>
@@ -562,7 +550,6 @@ where
             let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
             match forge(root, "gh", &arg_refs, None) {
                 Ok(out) => out,
-                Err(err) if err == host_code => return Err(host_code),
                 Err(err) => return Ok(RepoSearchOutcome::Unavailable(map_forge_unavailable(err))),
             }
         }
@@ -573,7 +560,6 @@ where
             let exact_refs: Vec<&str> = exact_and_search.iter().map(String::as_str).collect();
             match forge(root, "gh", &exact_refs, None) {
                 Ok(out) => out,
-                Err(err) if err == host_code => return Err(host_code),
                 Err("tool_missing") => return Ok(RepoSearchOutcome::Unavailable("gh-missing")),
                 Err("auth_required") => return Ok(RepoSearchOutcome::Unavailable("gh-signed-out")),
                 Err("timeout") => return Ok(RepoSearchOutcome::Unavailable("timeout")),
@@ -584,7 +570,6 @@ where
                         text_fallback.iter().map(String::as_str).collect();
                     match forge(root, "gh", &fallback_refs, None) {
                         Ok(out) => out,
-                        Err(err) if err == host_code => return Err(host_code),
                         Err(err) => {
                             return Ok(RepoSearchOutcome::Unavailable(map_forge_unavailable(err)));
                         }
@@ -1106,7 +1091,6 @@ mod tests {
                 &bad,
                 &auth,
                 1_000,
-                "needs_host",
                 &mut |_, _, _, _| unreachable!("gh must not run on invalid input"),
                 &test_redact,
             );
@@ -1119,7 +1103,6 @@ mod tests {
             &json!({"action": "searchReferences", "project": "/repo", "query": "", "owner": "other", "repo": "unauthorized"}),
             &auth,
             1_000,
-            "needs_host",
             &mut |_, _, _, _| unreachable!("gh must not run for unauthorized repo"),
             &test_redact,
         );
@@ -1132,7 +1115,6 @@ mod tests {
                 &json!({"action": "searchReferences", "project": "/repo", "query": ""}),
                 &[],
                 1_000,
-                "needs_host",
                 &mut |_, _, _, _| unreachable!(),
                 &test_redact,
             )
@@ -1232,7 +1214,6 @@ mod tests {
                 &json!({"action": "searchReferences", "project": "/repo", "query": ""}),
                 &auth,
                 10_000,
-                "needs_host",
                 &mut |_, tool, args, input| {
                     calls += 1;
                     assert_eq!(tool, "gh");
@@ -1299,7 +1280,6 @@ mod tests {
                 &json!({"action": "searchReferences", "project": "/repo", "query": "   "}),
                 &auth,
                 10_000 + REF_RECENT_CACHE_MS - 1,
-                "needs_host",
                 &mut |_, _, _, _| unreachable!("must hit 60s recent cache"),
                 &test_redact,
             )
@@ -1313,7 +1293,6 @@ mod tests {
                 &json!({"action": "searchReferences", "project": "/repo", "query": ""}),
                 &auth,
                 10_000 + REF_RECENT_CACHE_MS,
-                "needs_host",
                 &mut |_, _, _, _| {
                     calls += 1;
                     Ok(payload.to_string())
@@ -1338,7 +1317,6 @@ mod tests {
                 &json!({"action": "searchReferences", "project": "/repo", "query": "99999"}),
                 &auth,
                 1_000,
-                "needs_host",
                 &mut |_, _, args, _| {
                     seen_queries.push(args.iter().map(|s| (*s).to_owned()).collect());
                     if seen_queries.len() == 1 {
@@ -1429,7 +1407,6 @@ mod tests {
                 &json!({"action": "searchReferences", "project": "/repo", "query": "bug"}),
                 &auth,
                 1_000,
-                "needs_host",
                 &mut |_, _, args, _| {
                     let sq = args
                         .iter()
@@ -1476,7 +1453,6 @@ mod tests {
                 &json!({"action": "searchReferences", "project": "/repo", "query": "offline"}),
                 &[json!({"owner": "octo", "repo": "repo-1"})],
                 2_000,
-                "needs_host",
                 &mut |_, _, _, _| Err("auth_required"),
                 &test_redact,
             )
@@ -1493,7 +1469,6 @@ mod tests {
                 &json!({"action": "searchReferences", "project": "/repo", "query": "offline"}),
                 &[json!({"owner": "octo", "repo": "repo-1"})],
                 2_000 + REF_FAILURE_CACHE_MS - 1,
-                "needs_host",
                 &mut |_, _, _, _| unreachable!("must hit 10s unavailable backoff"),
                 &test_redact,
             )
@@ -1515,7 +1490,6 @@ mod tests {
                 }),
                 &auth,
                 20_000,
-                "needs_host",
                 &mut |_, _, args, _| {
                     assert!(
                         args.iter()
@@ -1555,24 +1529,24 @@ mod tests {
                 }),
                 &auth,
                 20_000 + REF_SEARCH_CACHE_MS - 1,
-                "needs_host",
                 &mut |_, _, _, _| unreachable!("must hit 5m search cache"),
                 &test_redact,
             )
             .expect("cached 7th repo");
         assert_eq!(cached_7, explicit_7);
 
-        // needs_host from forge propagates cleanly.
-        let host_err = refs.search_with(
-            &root,
-            &json!({"action": "searchReferences", "project": "/repo", "query": "fallback"}),
-            &[json!({"owner": "octo", "repo": "repo-1"})],
-            30_000,
-            "needs_host",
-            &mut |_, _, _, _| Err("needs_host"),
-            &test_redact,
-        );
-        assert_eq!(host_err, Err("needs_host"));
+        // Generic forge failure maps cleanly to unavailable(failed).
+        let failed = refs
+            .search_with(
+                &root,
+                &json!({"action": "searchReferences", "project": "/repo", "query": "fallback"}),
+                &[json!({"owner": "octo", "repo": "repo-1"})],
+                30_000,
+                &mut |_, _, _, _| Err("request_failed"),
+                &test_redact,
+            )
+            .expect("unavailable failed");
+        assert_eq!(failed, json!({"kind": "unavailable", "reason": "failed"}));
     }
 
     #[test]
@@ -1596,7 +1570,6 @@ mod tests {
             &json!({"action": "other", "project": "/repo"}),
             None,
             0,
-            "needs_host",
             &mut |_, _, _, _| unreachable!(),
             &mut |_, _| unreachable!(),
         );

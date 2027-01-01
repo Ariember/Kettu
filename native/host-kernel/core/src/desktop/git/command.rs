@@ -20,7 +20,10 @@ use std::sync::{
 use std::thread;
 use std::time::{Duration, Instant};
 
-const NEEDS_HOST: &str = "needs_host";
+const INVALID_REQUEST: &str = "invalid_request";
+const OPERATION_RESTRICTED: &str = "operation_restricted";
+const PROJECT_UNAVAILABLE: &str = "project_unavailable";
+const REQUEST_FAILED: &str = "request_failed";
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_STDOUT_BYTES: usize = 32 * 1024 * 1024;
 const READ_CHUNK_BYTES: usize = 16 * 1024;
@@ -119,9 +122,10 @@ const BASE_CONFIG_OVERRIDES: &[&str] = &[
 
 /// Runs a trusted read-only Git command against `root` via fixed `git -C <root>`.
 ///
-/// Returns raw UTF-8 stdout (including NUL bytes, without trimming). Any unsafe,
-/// unsupported, timed-out, oversized, non-UTF-8, or non-zero outcome returns
-/// `Err("needs_host")` so the caller delegates to the normal host service.
+/// Returns raw UTF-8 stdout (including NUL bytes, without trimming). Invalid
+/// arguments return `Err("invalid_request")`, repository or environment policy
+/// violations return `Err("operation_restricted")`, missing roots return
+/// `Err("project_unavailable")`, and runtime failures return `Err("request_failed")`.
 pub(super) fn run(root: &Path, args: &[&str]) -> Result<String, &'static str> {
     if let ["check-ignore", "--", paths @ ..] = args {
         if paths.is_empty()
@@ -129,7 +133,7 @@ pub(super) fn run(root: &Path, args: &[&str]) -> Result<String, &'static str> {
                 .iter()
                 .any(|p| p.is_empty() || p.starts_with(':') || p.contains('\0'))
         {
-            return Err(NEEDS_HOST);
+            return Err(INVALID_REQUEST);
         }
         let mut cmd = build_command(
             root,
@@ -142,8 +146,8 @@ pub(super) fn run(root: &Path, args: &[&str]) -> Result<String, &'static str> {
         let input = paths.iter().flat_map(|s| s.bytes().chain([0])).collect();
         let output = capture(&mut cmd, Some(input), COMMAND_TIMEOUT, MAX_STDOUT_BYTES)?;
         return match output.status.code() {
-            Some(0 | 1) => String::from_utf8(output.stdout).map_err(|_| NEEDS_HOST),
-            _ => Err(NEEDS_HOST),
+            Some(0 | 1) => String::from_utf8(output.stdout).map_err(|_| REQUEST_FAILED),
+            _ => Err(REQUEST_FAILED),
         };
     }
     let timeout = match args.first() {
@@ -167,7 +171,8 @@ fn run_with_limits(
     max_stdout_bytes: usize,
 ) -> Result<String, &'static str> {
     let mut cmd = build_command(root, validate_and_plan_args(args)?, None)?;
-    String::from_utf8(execute_bounded(&mut cmd, timeout, max_stdout_bytes)?).map_err(|_| NEEDS_HOST)
+    String::from_utf8(execute_bounded(&mut cmd, timeout, max_stdout_bytes)?)
+        .map_err(|_| REQUEST_FAILED)
 }
 
 fn build_command(
@@ -179,12 +184,12 @@ fn build_command(
         .iter()
         .any(|k| std::env::var_os(k).is_some())
     {
-        return Err(NEEDS_HOST);
+        return Err(OPERATION_RESTRICTED);
     }
     let is_windows = cfg!(windows);
     let effective_root = validate_and_normalize_root(root, is_windows)?;
     if !fs::metadata(&effective_root).is_ok_and(|m| m.is_dir()) {
-        return Err(NEEDS_HOST);
+        return Err(PROJECT_UNAVAILABLE);
     }
 
     let (verb, next_arg) = parse_plan_verb(&plan.final_args);
@@ -230,19 +235,19 @@ fn build_command(
     }
 
     let excluded = collect_excluded_keys(&effective_root, repo_dirs.as_ref(), is_windows);
-    let path_env = std::env::var("PATH").map_err(|_| NEEDS_HOST)?;
+    let path_env = std::env::var("PATH").map_err(|_| REQUEST_FAILED)?;
     let pathext_env = match std::env::var("PATHEXT") {
         Ok(val) => Some(val),
         Err(std::env::VarError::NotPresent) => None,
-        Err(std::env::VarError::NotUnicode(_)) => return Err(NEEDS_HOST),
+        Err(std::env::VarError::NotUnicode(_)) => return Err(REQUEST_FAILED),
     };
 
     let git_exe = resolve_git_executable(&path_env, pathext_env.as_deref(), &excluded, is_windows)
-        .ok_or(NEEDS_HOST)?;
+        .ok_or(REQUEST_FAILED)?;
     let safe_cwd = git_exe
         .parent()
         .filter(|dir| fs::metadata(dir).is_ok_and(|m| m.is_dir()))
-        .ok_or(NEEDS_HOST)?;
+        .ok_or(REQUEST_FAILED)?;
     let safe_path = sanitize_path_env(&path_env, &excluded, is_windows);
 
     let mut cmd = Command::new(&git_exe);
@@ -317,8 +322,7 @@ fn parse_plan_verb(args: &[String]) -> (Option<&str>, Option<&str>) {
     (None, None)
 }
 
-// Keep delegation on the preparation side. A failed spawn can already have
-// started Git (for example, if assigning the Windows job object failed).
+// Fail closed during preparation before any write process is spawned.
 pub(super) struct PreparedWrite {
     command: Command,
     input: Option<Vec<u8>>,
@@ -328,22 +332,27 @@ pub(super) struct PreparedWrite {
 fn check_write_target(root: &Path, verb: &str) -> Result<(), &'static str> {
     let repo = resolve_repo_dirs(root)?;
     if verb == "init" {
-        return if repo.is_none() && !root.join(".git").try_exists().map_err(|_| NEEDS_HOST)? {
+        return if repo.is_none()
+            && !root
+                .join(".git")
+                .try_exists()
+                .map_err(|_| OPERATION_RESTRICTED)?
+        {
             Ok(())
         } else {
-            Err("operation_restricted")
+            Err(OPERATION_RESTRICTED)
         };
     }
-    let dirs = repo.ok_or(NEEDS_HOST)?;
+    let dirs = repo.ok_or(OPERATION_RESTRICTED)?;
     if dirs.work_tree.as_deref() != Some(root) {
-        return Err(NEEDS_HOST);
+        return Err(OPERATION_RESTRICTED);
     }
     safe_config::verify_repo_config_files(&dirs)?;
     for name in ["index", "HEAD"] {
         match fs::symlink_metadata(dirs.git_dir.join(name)) {
             Ok(meta) if meta.is_file() && !is_symlink_or_reparse(&meta) => {}
             Err(e) if e.kind() == ErrorKind::NotFound && name == "index" => {}
-            _ => return Err(NEEDS_HOST),
+            _ => return Err(OPERATION_RESTRICTED),
         }
     }
     let config = run(root, &["config", "--null", "--list"])?;
@@ -351,9 +360,11 @@ fn check_write_target(root: &Path, verb: &str) -> Result<(), &'static str> {
         let key = line.split_once('\n').map_or(line, |(key, _)| key);
         match key {
             "core.worktree" | "core.sparsecheckout" | "extensions.partialclone" => {
-                return Err(NEEDS_HOST);
+                return Err(OPERATION_RESTRICTED);
             }
-            _ if key.starts_with("merge.") && key.ends_with(".driver") => return Err(NEEDS_HOST),
+            _ if key.starts_with("merge.") && key.ends_with(".driver") => {
+                return Err(OPERATION_RESTRICTED);
+            }
             _ => {}
         }
     }
@@ -486,14 +497,14 @@ struct ArgPlan {
 }
 
 fn validate_and_normalize_root(root: &Path, is_windows: bool) -> Result<PathBuf, &'static str> {
-    let raw = root.to_str().ok_or(NEEDS_HOST)?;
+    let raw = root.to_str().ok_or(OPERATION_RESTRICTED)?;
     if raw.is_empty() || raw.chars().any(char::is_control) {
-        return Err(NEEDS_HOST);
+        return Err(OPERATION_RESTRICTED);
     }
     let normalized = if is_windows {
         let stripped = match raw.strip_prefix(r"\\?\") {
             Some(rest) if is_windows_drive_abs(rest) && rest.len() < 248 => rest,
-            Some(_) => return Err(NEEDS_HOST),
+            Some(_) => return Err(OPERATION_RESTRICTED),
             None => raw,
         };
         if stripped.contains('"')
@@ -502,23 +513,23 @@ fn validate_and_normalize_root(root: &Path, is_windows: bool) -> Result<PathBuf,
             || stripped.starts_with(r"\??\")
             || !is_windows_drive_abs(stripped)
         {
-            return Err(NEEDS_HOST);
+            return Err(OPERATION_RESTRICTED);
         }
         stripped
     } else if raw.starts_with('/') {
         raw
     } else {
-        return Err(NEEDS_HOST);
+        return Err(OPERATION_RESTRICTED);
     };
     if normalized.split(['/', '\\']).any(|seg| seg == "..") {
-        return Err(NEEDS_HOST);
+        return Err(OPERATION_RESTRICTED);
     }
     Ok(PathBuf::from(normalized))
 }
 
 fn validate_and_plan_args(args: &[&str]) -> Result<ArgPlan, &'static str> {
     if args.is_empty() || args.iter().any(|a| a.contains('\0')) {
-        return Err(NEEDS_HOST);
+        return Err(INVALID_REQUEST);
     }
     if args == ["--version"] {
         return Ok(ArgPlan {
@@ -531,10 +542,10 @@ fn validate_and_plan_args(args: &[&str]) -> Result<ArgPlan, &'static str> {
     while idx < args.len() && args[idx].starts_with('-') {
         match args[idx] {
             "--literal-pathspecs" | "--no-optional-locks" => idx += 1,
-            _ => return Err(NEEDS_HOST),
+            _ => return Err(INVALID_REQUEST),
         }
     }
-    let sub = *args.get(idx).ok_or(NEEDS_HOST)?;
+    let sub = *args.get(idx).ok_or(INVALID_REQUEST)?;
     let rest = &args[idx + 1..];
     let owned = || args.iter().map(|s| (*s).to_owned()).collect();
 
@@ -561,7 +572,7 @@ fn validate_and_plan_args(args: &[&str]) -> Result<ArgPlan, &'static str> {
                     "--ext-diff" | "--textconv" | "--no-index" | "--output" | "--show-signature"
                 ) || tok.starts_with("--output=")
                 {
-                    return Err(NEEDS_HOST);
+                    return Err(INVALID_REQUEST);
                 }
                 has_no_ext |= tok == "--no-ext-diff";
                 has_no_tc |= tok == "--no-textconv";
@@ -586,7 +597,7 @@ fn validate_and_plan_args(args: &[&str]) -> Result<ArgPlan, &'static str> {
                 .take_while(|&&t| t != "--")
                 .any(|&t| t == "--textconv")
             {
-                return Err(NEEDS_HOST);
+                return Err(INVALID_REQUEST);
             }
             Ok(ArgPlan {
                 skip_config_overrides: false,
@@ -599,7 +610,7 @@ fn validate_and_plan_args(args: &[&str]) -> Result<ArgPlan, &'static str> {
                 .take_while(|&&t| t != "--")
                 .any(|&t| t == "--show-signature")
             {
-                return Err(NEEDS_HOST);
+                return Err(INVALID_REQUEST);
             }
             Ok(ArgPlan {
                 skip_config_overrides: false,
@@ -632,7 +643,7 @@ fn validate_and_plan_args(args: &[&str]) -> Result<ArgPlan, &'static str> {
             skip_config_overrides: false,
             final_args: owned(),
         }),
-        _ => Err(NEEDS_HOST),
+        _ => Err(INVALID_REQUEST),
     }
 }
 
@@ -653,7 +664,7 @@ fn validate_read_only_config(rest: &[&str]) -> Result<(), &'static str> {
                 "-z" | "--null" | "--includes" | "--no-includes" | "--local" | "--global"
                 | "--system" | "--worktree" | "--show-origin" | "--show-scope" | "--name-only"
                 | "--bool" | "--int" | "--bool-or-int" | "--path" => {}
-                _ => return Err(NEEDS_HOST),
+                _ => return Err(INVALID_REQUEST),
             }
         } else {
             positional += 1;
@@ -661,7 +672,7 @@ fn validate_read_only_config(rest: &[&str]) -> Result<(), &'static str> {
     }
     if !has_mode || (is_list && positional != 0) || (!is_list && positional != 1 && positional != 2)
     {
-        return Err(NEEDS_HOST);
+        return Err(INVALID_REQUEST);
     }
     Ok(())
 }
@@ -676,13 +687,13 @@ fn validate_read_only_symbolic_ref(rest: &[&str]) -> Result<(), &'static str> {
         if !after_sep && tok.starts_with('-') {
             match tok {
                 "-q" | "--quiet" | "--short" | "--recurse" | "--no-recurse" => {}
-                _ => return Err(NEEDS_HOST),
+                _ => return Err(INVALID_REQUEST),
             }
         } else {
             positional += 1;
         }
     }
-    (positional == 1).then_some(()).ok_or(NEEDS_HOST)
+    (positional == 1).then_some(()).ok_or(INVALID_REQUEST)
 }
 
 // ---------------------------------------------------------------------------
@@ -710,7 +721,7 @@ fn resolve_repo_dirs(root: &Path) -> Result<Option<RepoDirs>, &'static str> {
                 }));
             }
             Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
-            Err(_) => return Err(NEEDS_HOST),
+            Err(_) => return Err(OPERATION_RESTRICTED),
         }
         current = dir.parent().filter(|p| *p != dir);
     }
@@ -738,26 +749,26 @@ fn resolve_git_marker(
     meta: &Metadata,
 ) -> Result<(PathBuf, PathBuf), &'static str> {
     if is_symlink_or_reparse(meta) {
-        return Err(NEEDS_HOST);
+        return Err(OPERATION_RESTRICTED);
     }
     let git_dir = if meta.is_dir() {
         marker.to_path_buf()
     } else if meta.is_file() {
-        let raw = read_bounded_utf8(marker, MAX_GITDIR_FILE_BYTES)?.ok_or(NEEDS_HOST)?;
+        let raw = read_bounded_utf8(marker, MAX_GITDIR_FILE_BYTES)?.ok_or(OPERATION_RESTRICTED)?;
         let trimmed = raw.trim_end_matches(['\r', '\n']);
         if trimmed.contains(['\0', '\r', '\n']) {
-            return Err(NEEDS_HOST);
+            return Err(OPERATION_RESTRICTED);
         }
         let target = trimmed
             .strip_prefix("gitdir:")
-            .ok_or(NEEDS_HOST)?
+            .ok_or(OPERATION_RESTRICTED)?
             .trim_start_matches([' ', '\t']);
         if target.is_empty() || target.chars().any(char::is_control) {
-            return Err(NEEDS_HOST);
+            return Err(OPERATION_RESTRICTED);
         }
         resolve_dir_target(parent_dir, target)?
     } else {
-        return Err(NEEDS_HOST);
+        return Err(OPERATION_RESTRICTED);
     };
     let common_dir = resolve_commondir(&git_dir)?;
     Ok((git_dir, common_dir))
@@ -769,18 +780,18 @@ fn resolve_commondir(git_dir: &Path) -> Result<PathBuf, &'static str> {
     };
     let rel = raw.trim();
     if rel.is_empty() || rel.chars().any(char::is_control) {
-        return Err(NEEDS_HOST);
+        return Err(OPERATION_RESTRICTED);
     }
     resolve_dir_target(git_dir, rel)
 }
 
 fn resolve_dir_target(base: &Path, target: &str) -> Result<PathBuf, &'static str> {
     let resolved = base.join(target);
-    let meta = fs::symlink_metadata(&resolved).map_err(|_| NEEDS_HOST)?;
+    let meta = fs::symlink_metadata(&resolved).map_err(|_| OPERATION_RESTRICTED)?;
     if is_symlink_or_reparse(&meta) || !meta.is_dir() {
-        return Err(NEEDS_HOST);
+        return Err(OPERATION_RESTRICTED);
     }
-    fs::canonicalize(&resolved).map_err(|_| NEEDS_HOST)
+    fs::canonicalize(&resolved).map_err(|_| OPERATION_RESTRICTED)
 }
 
 // (filter/include/submodule inspection lives in `command::safe_config`)
@@ -794,30 +805,32 @@ pub(super) fn read_bounded_utf8(
         Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
             return Ok(None);
         }
-        Err(_) => return Err(NEEDS_HOST),
+        Err(_) => return Err(OPERATION_RESTRICTED),
     };
     if is_symlink_or_reparse(&lmeta) || !lmeta.is_file() || lmeta.len() > max_bytes {
-        return Err(NEEDS_HOST);
+        return Err(OPERATION_RESTRICTED);
     }
     let file = match File::open(path) {
         Ok(f) => f,
         Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
             return Ok(None);
         }
-        Err(_) => return Err(NEEDS_HOST),
+        Err(_) => return Err(REQUEST_FAILED),
     };
-    let fmeta = file.metadata().map_err(|_| NEEDS_HOST)?;
+    let fmeta = file.metadata().map_err(|_| REQUEST_FAILED)?;
     if is_symlink_or_reparse(&fmeta) || !fmeta.is_file() || fmeta.len() > max_bytes {
-        return Err(NEEDS_HOST);
+        return Err(OPERATION_RESTRICTED);
     }
     let mut bytes = Vec::with_capacity((fmeta.len() as usize).min(16 * 1024));
     file.take(max_bytes + 1)
         .read_to_end(&mut bytes)
-        .map_err(|_| NEEDS_HOST)?;
+        .map_err(|_| REQUEST_FAILED)?;
     if bytes.len() as u64 > max_bytes {
-        return Err(NEEDS_HOST);
+        return Err(OPERATION_RESTRICTED);
     }
-    String::from_utf8(bytes).map(Some).map_err(|_| NEEDS_HOST)
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|_| REQUEST_FAILED)
 }
 
 // ---------------------------------------------------------------------------
@@ -1158,7 +1171,7 @@ struct ChildGuard {
 impl ChildGuard {
     fn spawn(cmd: &mut Command) -> Result<Self, &'static str> {
         #[allow(unused_mut)]
-        let mut child = cmd.spawn().map_err(|_| NEEDS_HOST)?;
+        let mut child = cmd.spawn().map_err(|_| REQUEST_FAILED)?;
         #[allow(unused_mut)]
         let (mut cached_status, mut reaped) = (None, false);
 
@@ -1170,7 +1183,7 @@ impl ChildGuard {
                 Err(_) => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err(NEEDS_HOST);
+                    return Err(REQUEST_FAILED);
                 }
             };
             match job.assign_process(child.as_raw_handle()) {
@@ -1184,7 +1197,7 @@ impl ChildGuard {
                     _ => {
                         let _ = child.kill();
                         let _ = child.wait();
-                        return Err(NEEDS_HOST);
+                        return Err(REQUEST_FAILED);
                     }
                 },
             }
@@ -1278,7 +1291,7 @@ fn execute_bounded(
 ) -> Result<Vec<u8>, &'static str> {
     let output = capture(cmd, None, timeout, max_stdout_bytes)?;
     if !output.status.success() {
-        return Err(NEEDS_HOST);
+        return Err(REQUEST_FAILED);
     }
     Ok(output.stdout)
 }
@@ -1299,14 +1312,14 @@ fn reader(
         .spawn(move || {
             let _ = tx.send(read_bounded_stream(pipe, limit));
         })
-        .map_err(|_| NEEDS_HOST)?;
+        .map_err(|_| REQUEST_FAILED)?;
     Ok(rx)
 }
 
 fn collect(rx: &Receiver<ReadOutcome>, deadline: Instant) -> Result<Vec<u8>, &'static str> {
     match wait_reader_outcome(rx, deadline) {
         Some(ReadOutcome::Done(bytes)) => Ok(bytes),
-        _ => Err(NEEDS_HOST),
+        _ => Err(REQUEST_FAILED),
     }
 }
 
@@ -1325,7 +1338,7 @@ fn capture(
         cmd.stdin(Stdio::piped());
     }
     let mut guard = ChildGuard::spawn(cmd)?;
-    let stdout = reader(guard.child.stdout.take().ok_or(NEEDS_HOST)?, limit)?;
+    let stdout = reader(guard.child.stdout.take().ok_or(REQUEST_FAILED)?, limit)?;
     let stderr = guard
         .child
         .stderr
@@ -1333,14 +1346,14 @@ fn capture(
         .map(|pipe| reader(pipe, 1024 * 1024))
         .transpose()?;
     let writer = if let Some(input) = input {
-        let mut pipe = guard.child.stdin.take().ok_or(NEEDS_HOST)?;
+        let mut pipe = guard.child.stdin.take().ok_or(REQUEST_FAILED)?;
         let (tx, rx) = mpsc::sync_channel(1);
         thread::Builder::new()
             .name("kettu-git-stdin".into())
             .spawn(move || {
                 let _ = tx.send(pipe.write_all(&input));
             })
-            .map_err(|_| NEEDS_HOST)?;
+            .map_err(|_| REQUEST_FAILED)?;
         Some(rx)
     } else {
         None
@@ -1351,14 +1364,14 @@ fn capture(
         .map(|rx| collect(rx, deadline))
         .transpose()?
         .unwrap_or_default();
-    let status = guard.wait_until(deadline).ok_or(NEEDS_HOST)?;
+    let status = guard.wait_until(deadline).ok_or(REQUEST_FAILED)?;
     if status.success()
         && let Some(writer) = writer
     {
         writer
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .map_err(|_| NEEDS_HOST)?
-            .map_err(|_| NEEDS_HOST)?;
+            .map_err(|_| REQUEST_FAILED)?
+            .map_err(|_| REQUEST_FAILED)?;
     }
     Ok(Captured {
         status,
@@ -1475,7 +1488,7 @@ mod tests {
         ] {
             assert_eq!(
                 validate_and_plan_args(bad).err(),
-                Some(NEEDS_HOST),
+                Some(INVALID_REQUEST),
                 "bad: {bad:?}"
             );
         }
@@ -1493,19 +1506,19 @@ mod tests {
         );
         assert_eq!(
             validate_and_normalize_root(Path::new(r"\\server\share\repo"), true),
-            Err(NEEDS_HOST)
+            Err(OPERATION_RESTRICTED)
         );
         assert_eq!(
             validate_and_normalize_root(Path::new(r"\\.\pipe\git"), true),
-            Err(NEEDS_HOST)
+            Err(OPERATION_RESTRICTED)
         );
         assert_eq!(
             validate_and_normalize_root(Path::new(r"C:\repo\..\other"), true),
-            Err(NEEDS_HOST)
+            Err(OPERATION_RESTRICTED)
         );
         assert_eq!(
             validate_and_normalize_root(Path::new("relative"), true),
-            Err(NEEDS_HOST)
+            Err(OPERATION_RESTRICTED)
         );
         assert_eq!(
             validate_and_normalize_root(Path::new("/tmp/repo"), false),
@@ -1513,7 +1526,7 @@ mod tests {
         );
         assert_eq!(
             validate_and_normalize_root(Path::new("/tmp/bad\0repo"), false),
-            Err(NEEDS_HOST)
+            Err(OPERATION_RESTRICTED)
         );
     }
 
@@ -1582,7 +1595,7 @@ mod tests {
         let plan = |verb| build_command(&repo, validate_and_plan_args(&[verb]).unwrap(), None);
         assert!(plan("for-each-ref").is_ok());
         assert!(plan("rev-parse").is_ok());
-        assert!(matches!(plan("status"), Err(NEEDS_HOST)));
+        assert!(matches!(plan("status"), Err(OPERATION_RESTRICTED)));
     }
 
     #[test]
@@ -1864,11 +1877,11 @@ mod tests {
                 &repo,
                 &["rev-parse", "--verify", "refs/heads/no-such-branch"]
             ),
-            Err(NEEDS_HOST)
+            Err(REQUEST_FAILED)
         );
         assert_eq!(
             run_with_limits(&repo, &["--version"], COMMAND_TIMEOUT, 4),
-            Err(NEEDS_HOST)
+            Err(REQUEST_FAILED)
         );
     }
 }

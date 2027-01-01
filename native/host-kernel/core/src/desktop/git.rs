@@ -76,7 +76,9 @@ fn exact_fields(
 
 const INVALID: &str = "invalid_request";
 const RESTRICTED: &str = "operation_restricted";
-const HOST: &str = "needs_host";
+const UNAVAILABLE: &str = "project_unavailable";
+const FAILED: &str = "request_failed";
+const WATCH_FAILED: &str = "watch_failed";
 type Emit = Arc<dyn Fn(usize, Value) + Send + Sync>;
 
 struct Watch {
@@ -123,7 +125,7 @@ impl Watch {
         workspace: bool,
         emit: Emit,
     ) -> Result<Self, &'static str> {
-        let project = root.to_str().ok_or(HOST)?.to_owned();
+        let project = root.to_str().ok_or(RESTRICTED)?.to_owned();
         let base = root.to_owned();
         let (tx, rx) = mpsc::sync_channel(1);
         let mut watcher = RecommendedWatcher::new(
@@ -140,20 +142,20 @@ impl Watch {
             },
             Config::default(),
         )
-        .map_err(|_| HOST)?;
+        .map_err(|_| WATCH_FAILED)?;
         watcher
             .watch(root, RecursiveMode::Recursive)
-            .map_err(|_| HOST)?;
+            .map_err(|_| WATCH_FAILED)?;
         let dot_git = root.join(".git");
         if dot_git.is_file() {
             let dir = run(root, &["rev-parse", "--absolute-git-dir"])?;
             let git = Path::new(dir.trim_end());
             if !git.is_absolute() {
-                return Err(HOST);
+                return Err(RESTRICTED);
             }
             watcher
                 .watch(git, RecursiveMode::Recursive)
-                .map_err(|_| HOST)?;
+                .map_err(|_| WATCH_FAILED)?;
         } else if !dot_git.is_dir()
             && has_ancestor_git_marker(root)
             && let Ok(dir) = run(root, &["rev-parse", "--absolute-git-dir"])
@@ -180,7 +182,7 @@ impl Watch {
                     }
                 }
             })
-            .map_err(|_| HOST)?;
+            .map_err(|_| WATCH_FAILED)?;
         Ok(Self {
             _watcher: watcher,
             id,
@@ -198,7 +200,6 @@ struct WritePlan {
 
 fn writable(status: &Value, allow_blocked: bool) -> bool {
     status["kind"] == "repo"
-        && status["workspacePrefix"].is_null()
         && (allow_blocked || (status["operation"].is_null() && status["conflicts"] == 0))
 }
 
@@ -208,7 +209,6 @@ pub struct Git {
     workspace: Option<Watch>,
     failure: Option<Failure>,
     references: references::References,
-    draft: Option<Value>,
 }
 
 impl Git {
@@ -219,14 +219,12 @@ impl Git {
             workspace: None,
             failure: None,
             references: references::References::default(),
-            draft: None,
         }
     }
 
     pub fn detach(&mut self, id: usize) {
         if self.view.as_ref().is_some_and(|v| v.watch.id == id) {
             self.view = None;
-            self.draft = None;
         }
         if self.failure.as_ref().is_some_and(|log| log.id == id) {
             self.failure = None;
@@ -244,9 +242,6 @@ impl Git {
         if let Some(watch) = &self.workspace {
             seed["workspace"] = json!({"id":watch.id,"project":watch.project});
         }
-        if let Some(draft) = &self.draft {
-            seed["draft"] = draft.clone();
-        }
         (self.workspace.is_some() || self.view.is_some()).then_some(seed)
     }
 
@@ -263,12 +258,35 @@ impl Git {
     fn workspace_switch(&mut self, root: &Path, data: &Value) -> Result<Value, &'static str> {
         switch::validate_workspace_switch_request(data)?;
         let failed = || json!({"ok":false,"kind":"failed","suggestWorktree":false});
-        let fresh = status::status(root)?;
+        let (fresh, _, repo_root) = status::snapshot_with_root(root)?;
         if !writable(&fresh, false) {
             return Ok(failed());
         }
-        let plan = switch::prepare(root, data, &fresh, None)?;
-        let write = command::prepare_write(root, plan)?;
+        let uncommitted_of = |s: &Value| {
+            s["tracked"]
+                .as_u64()
+                .unwrap_or(0)
+                .saturating_add(s["untracked"].as_u64().unwrap_or(0))
+                .saturating_add(s["conflicts"].as_u64().unwrap_or(0))
+        };
+        let dirty = uncommitted_of(&fresh) > 0;
+        let plan = match switch::prepare(&repo_root, data, &fresh, None) {
+            Ok(plan) => plan,
+            Err("conflict") => {
+                return Ok(json!({"ok":false,"kind":"exists","suggestWorktree":dirty}));
+            }
+            Err(RESTRICTED) => {
+                if data["create"] == false && fresh["branch"] == data["branch"] {
+                    return Ok(
+                        json!({"ok":true,"branch":fresh["branch"],"oid":fresh["oid"],
+                        "detached":fresh["detached"],"uncommitted":uncommitted_of(&fresh)}),
+                    );
+                }
+                return Ok(failed());
+            }
+            Err(err) => return Err(err),
+        };
+        let write = command::prepare_write(&repo_root, plan)?;
         let affected = self
             .view
             .as_ref()
@@ -287,24 +305,16 @@ impl Git {
             } else {
                 "failed"
             };
-            let dirty = ["tracked", "untracked", "conflicts"]
-                .into_iter()
-                .any(|k| fresh[k].as_u64().is_some_and(|n| n > 0));
             return Ok(json!({"ok":false,"kind":kind,"suggestWorktree":local||dirty}));
         }
         // The switch may have landed even if reading its result fails. Never replay it.
-        let after = status::status(root).map_err(|_| "request_failed")?;
+        let after = status::status(root).map_err(|_| FAILED)?;
         if after["kind"] != "repo" {
-            return Err("request_failed");
+            return Err(FAILED);
         }
-        let uncommitted = after["tracked"]
-            .as_u64()
-            .unwrap_or(0)
-            .saturating_add(after["untracked"].as_u64().unwrap_or(0))
-            .saturating_add(after["conflicts"].as_u64().unwrap_or(0));
         Ok(
             json!({"ok":true,"branch":after["branch"],"oid":after["oid"],
-            "detached":after["detached"],"uncommitted":uncommitted}),
+            "detached":after["detached"],"uncommitted":uncommitted_of(&after)}),
         )
     }
 
@@ -336,7 +346,6 @@ impl Git {
         {
             return Err(INVALID);
         }
-        self.draft = None;
         let base_fields = &["action", "project"];
         match action {
             "workspace" => {
@@ -351,9 +360,9 @@ impl Git {
                 if let Some(repo) = data.get("repo") {
                     let repo_str = repo.as_str().ok_or(INVALID)?;
                     repositories::authorize_workspace_repo(profile, root, repo_str)?;
-                    return workspace::branches(Path::new(repo_str));
+                    return workspace::branches_for_profile(Path::new(repo_str), Some(profile));
                 }
-                return workspace::branches(root);
+                return workspace::branches_for_profile(root, Some(profile));
             }
             "workspaceSwitch" => return self.workspace_switch(root, data),
             "workspaceTemplate" => {
@@ -466,10 +475,9 @@ impl Git {
         };
         let path = &repo.root;
         let repo_root = &repo.repo_root;
-        let is_subfolder = !repo.status["workspacePrefix"].is_null();
 
         let result = match action {
-            "branches" | "stashes" => return repo.list(action, data),
+            "branches" | "stashes" => return repo.list(profile, action, data),
             "details" | "subrepoDetails" | "graph" | "incoming" => {
                 if repo.status["kind"] != "repo" {
                     return Err(INVALID);
@@ -526,42 +534,31 @@ impl Git {
                 return sync::push_tags(repo_root, data, &repo.status, repo.branches.as_ref());
             }
             "commitMessage" | "prDraft" => {
-                if is_subfolder {
-                    return Err(HOST);
-                }
                 if action == "prDraft"
                     && !repo.pr.allows_base(data["base"].as_str().ok_or(INVALID)?)
                 {
                     return Err(RESTRICTED);
                 }
-                let mut context = drafts::context(path, &repo.status, data)?;
+                let mut context = drafts::context(repo_root, &repo.status, data)?;
                 drafts::sanitize(&mut context);
-                // Only generation belongs to the configured agent. This private
-                // seed is bound to the exact request and never sent to the UI.
-                let draft = json!({"action":action,"token":token,"root":path,"paths":data["paths"],"base":data["base"],"context":context});
-                if serde_json::to_vec(&draft).is_ok_and(|buf| buf.len() <= 1024 * 1024) {
-                    self.draft = Some(draft);
-                }
-                return Err(HOST);
+                return if action == "commitMessage" {
+                    drafts::generate_commit_message(profile, &context)
+                } else {
+                    drafts::generate_pr_draft(profile, &context)
+                };
             }
             "pr" | "mergeOptions" => return repo.pr.handle(repo_root, &repo.status, data),
             "prDiscussions" | "replyPrDiscussion" | "resolvePrDiscussion" | "prFiles" => {
                 if matches!(action, "replyPrDiscussion" | "resolvePrDiscussion") {
-                    if is_subfolder {
-                        return Err(HOST);
-                    }
                     repo.verify_discussion_target()?;
                 }
                 return discussions::handle(repo_root, &repo.status, repo.pr.url(), data);
             }
             "mergePr" | "createPr" | "publishRepo" => {
-                if is_subfolder {
-                    return Err(HOST);
-                }
                 self.failure = None;
                 repo.remote_config
-                    .verify(path)
-                    .and_then(|()| repo.pr.handle(path, &repo.status, data))
+                    .verify(repo_root)
+                    .and_then(|()| repo.pr.handle(repo_root, &repo.status, data))
             }
             "commit" | "discard" | "switch" | "stashPush" | "stashApply" | "stashPop"
             | "stashDrop" | "fetch" | "pull" | "push" | "publishBranch" | "init" | "amend"
@@ -576,9 +573,9 @@ impl Git {
                         {
                             Ok(conflict)
                         } else if matches!(action, "cherryPick" | "revert" | "continueOperation") {
-                            advanced::finish_failed(path, data, &log)
+                            advanced::finish_failed(repo_root, data, &log)
                         } else {
-                            Err("request_failed")
+                            Err(FAILED)
                         }
                     }
                 },
@@ -588,7 +585,7 @@ impl Git {
         };
         // There is no other writer on this worker. Retire the exact capability
         // on both success and failure, before the next queued request runs.
-        if matches!(result, Err(HOST | INVALID)) {
+        if result == Err(INVALID) {
             return result;
         }
         if result.is_ok() {
