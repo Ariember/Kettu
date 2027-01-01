@@ -1,9 +1,6 @@
 //! First-use grants and master key installation under the locked desktop profile.
 use super::*;
-use base64::{
-    Engine,
-    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
-};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use std::io::Write;
 
 pub(super) fn create_private(file: &Path, bytes: &[u8]) -> ResultOf<()> {
@@ -16,18 +13,7 @@ pub(super) fn create_private(file: &Path, bytes: &[u8]) -> ResultOf<()> {
 }
 
 pub(super) fn device(profile: &Path) -> ResultOf<String> {
-    if let Some(id) = store::read_device_id(profile)? {
-        return Ok(id);
-    }
-    let mut random = [0; 24];
-    getrandom::fill(&mut random).map_err(|_| "storage")?;
-    let id = URL_SAFE_NO_PAD.encode(random);
-    ensure_private_dir(profile, &profile.join("remote")).map_err(|_| "storage")?;
-    create_private(
-        &store::device_id_file(profile),
-        &serde_json::to_vec(&json!({"version":1,"deviceId":id})).map_err(|_| "storage")?,
-    )?;
-    Ok(id)
+    store::load_or_create_device_id(profile).map_err(|_| "storage")
 }
 
 pub(super) fn install(

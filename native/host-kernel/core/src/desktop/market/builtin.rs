@@ -13,7 +13,7 @@ use serde_json::{Map, Value, json};
 use crate::desktop::agents::catalog::harness_of;
 
 use super::storage::{
-    MarketSettings, NEEDS_HOST, SkillFileEntry, SkillTree, has_configured_ssh_servers,
+    MarketSettings, SkillFileEntry, SkillTree, has_configured_ssh_servers,
     prepare_settings_for_write, read_latest_kettu_skill_tree, write_settings_json,
 };
 use super::text::{
@@ -2382,11 +2382,11 @@ pub(crate) fn apply_builtin_mcp_edit(
     let mcp = next_raw
         .entry("mcp".to_owned())
         .or_insert_with(|| json!({ "kettu": {} }));
-    let mcp_obj = mcp.as_object_mut().ok_or(NEEDS_HOST)?;
+    let mcp_obj = mcp.as_object_mut().ok_or("request_failed")?;
     let kettu = mcp_obj
         .entry("kettu".to_owned())
         .or_insert_with(|| json!({}));
-    let kettu_obj = kettu.as_object_mut().ok_or(NEEDS_HOST)?;
+    let kettu_obj = kettu.as_object_mut().ok_or("request_failed")?;
     kettu_obj.insert("disabledGroups".to_owned(), json!(next_groups));
     kettu_obj.insert("disabledTools".to_owned(), json!(next_tools));
 

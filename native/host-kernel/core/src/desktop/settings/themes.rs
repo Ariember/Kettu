@@ -2,19 +2,11 @@
 //!
 //! Supports cold profiles, persisted custom standalone JSON themes, format 2
 //! theme packages (raster images, fonts, audio, code JSON), per-theme tweaks
-//! (`theme-tweaks/<id>/tweak.json`), `theme-sources.json`, resource paging,
-//! preview projection, declarative editing (`themeEdit`, `themeOptions`),
-//! theme selection/mixing (`themeChoose`, `themeMix`), reset, removal, and
-//! standalone JSON export.
-//!
-//! Delegates to the Node host (`Err("needs_host")`) BEFORE any mutation for:
-//! - safe-mode requests (`safeMode` / `themeExitSafeMode`),
-//! - packages or tweaks containing `theme.css`, `components/`, `.svg` assets,
-//!   `minKettuVersion`, symlinks, staging/recovery directories, or corrupt files,
-//! - host-only actions (`themeInstall`, `themeReplace`, `themeInspectGithub`,
-//!   `themeInspectLocal`, `themeReveal`, `themeCssOpen`, `themeCssSave`,
-//!   `themePicture`, `themeEdit` with `field == "darken"`, and
-//!   `themePackage*`).
+//! (`theme-tweaks/<id>/tweak.json`), `theme-sources.json`, safe-mode sessions
+//! (`safeMode` / `themeExitSafeMode`), resource paging, preview projection,
+//! declarative editing (`themeEdit`, `themeOptions`), theme selection/mixing
+//! (`themeChoose`, `themeMix`), reset, removal, OS reveal (`themeReveal`),
+//! and standalone JSON export.
 
 mod colors;
 mod edit;
@@ -23,7 +15,9 @@ mod store;
 pub(crate) use store::sync_theme_manifest;
 
 use std::collections::HashMap;
+use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 
 use serde_json::{Map, Value, json};
@@ -33,8 +27,8 @@ use self::project::{ThemeAssets, export_theme_file, project_native_themes};
 use self::store::{
     BUILTIN_THEME_ID, LoadedThemeStore, clear_tweak, load_theme_store, remove_theme,
 };
-use super::persist::{prepare_raw_for_write, write_settings_json};
-use super::{NEEDS_HOST, is_theme_id, json_i64_opt};
+use super::persist::{REQUEST_FAILED, prepare_raw_for_write, write_settings_json};
+use super::{is_symlink_or_reparse, is_theme_id, json_i64_opt};
 
 const MAX_ICONS: usize = 4096;
 const MAX_ICON_NAME_LEN: usize = 96;
@@ -58,6 +52,7 @@ struct ThemeSession {
     initialized: bool,
     icon_names: Vec<String>,
     chosen_id: String,
+    safe_mode: Option<String>,
     store: LoadedThemeStore,
     active_assets: ThemeAssets,
     preview: Option<(String, ThemeAssets)>,
@@ -261,6 +256,50 @@ fn projected_mix(
     Ok(next)
 }
 
+fn reveal_theme_path(target: &Path) -> Result<(), &'static str> {
+    let meta = fs::symlink_metadata(target).map_err(|_| REQUEST_FAILED)?;
+    if is_symlink_or_reparse(&meta) || (!meta.is_dir() && !meta.is_file()) {
+        return Err("operation_restricted");
+    }
+    #[cfg(windows)]
+    {
+        let mut arg = std::ffi::OsString::from("/select,");
+        arg.push(target.as_os_str());
+        Command::new("explorer.exe")
+            .arg(arg)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| REQUEST_FAILED)?;
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg("-R")
+            .arg(target)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| REQUEST_FAILED)?;
+        Ok(())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let dir = target.parent().unwrap_or(target);
+        Command::new("xdg-open")
+            .arg(dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| REQUEST_FAILED)?;
+        Ok(())
+    }
+}
+
 pub(super) fn handle_theme_action(
     profile: &Path,
     raw: &Value,
@@ -270,36 +309,15 @@ pub(super) fn handle_theme_action(
     system_zh: bool,
     launch_zh: Option<bool>,
 ) -> Result<(Value, Option<(Value, Value)>), &'static str> {
-    // Actions requiring native file pickers, GitHub downloads, CSS/SVG/ZIP
-    // processing, shell reveal, or safe-mode recovery always delegate BEFORE
-    // any side effect.
-    match action {
-        "themeInstall"
-        | "themeReplace"
-        | "themeInspectGithub"
-        | "themeInspectLocal"
-        | "themeReveal"
-        | "themeExitSafeMode"
-        | "themeCssOpen"
-        | "themeCssSave"
-        | "themePicture"
-        | "themePackagePrepare"
-        | "themePackagePage"
-        | "themePackageRelease" => return Err(NEEDS_HOST),
-        "themeEdit" if data.get("field").and_then(Value::as_str) == Some("darken") => {
-            return Err(NEEDS_HOST);
-        }
-        _ => {}
-    }
-
     let locale = resolve_locale(snapshot, system_zh, launch_zh);
     let color_theme = current_color_theme(snapshot);
 
     if action == "themeState" {
         let icons = validate_theme_state_request(data)?;
-        if data.contains_key("safeMode") {
-            return Err(NEEDS_HOST);
-        }
+        let safe_mode = data
+            .get("safeMode")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
         let store = load_theme_store(profile)?;
         let mut guard = sessions().lock().unwrap_or_else(|e| e.into_inner());
         let icon_names = match icons {
@@ -309,6 +327,8 @@ pub(super) fn handle_theme_action(
                 .map(|s| s.icon_names.clone())
                 .unwrap_or_default(),
         };
+        let effective_safe_mode =
+            safe_mode.or_else(|| guard.get(profile).and_then(|s| s.safe_mode.clone()));
         let (manifest, active_assets) = project_native_themes(
             profile,
             &store,
@@ -316,6 +336,7 @@ pub(super) fn handle_theme_action(
             locale,
             &icon_names,
             None,
+            effective_safe_mode.as_deref(),
         )?;
         guard.insert(
             profile.to_path_buf(),
@@ -323,6 +344,7 @@ pub(super) fn handle_theme_action(
                 initialized: true,
                 icon_names,
                 chosen_id: color_theme.to_owned(),
+                safe_mode: effective_safe_mode,
                 store,
                 active_assets,
                 preview: None,
@@ -340,7 +362,78 @@ pub(super) fn handle_theme_action(
     }
     check_generation(data)?;
 
+    if action != "themeAssets" && session.safe_mode.is_some() != (action == "themeExitSafeMode") {
+        return Err("operation_restricted");
+    }
+
     match action {
+        "themeInstall"
+        | "themeReplace"
+        | "themeInspectGithub"
+        | "themeInspectLocal"
+        | "themeCssOpen"
+        | "themeCssSave"
+        | "themePicture"
+        | "themePackagePrepare"
+        | "themePackagePage"
+        | "themePackageRelease" => Err("unsupported_op"),
+        "themeExitSafeMode" => {
+            only_keys(data, &["generation", "keepBuiltin"])?;
+            let keep_builtin = data
+                .get("keepBuiltin")
+                .and_then(Value::as_bool)
+                .ok_or("invalid_request")?;
+            let mut next_state = None;
+            let mut next_snap_appearance = snapshot.get("appearance").cloned();
+            if keep_builtin {
+                let (mut next_raw, mut next_snap) = prepare_raw_for_write(profile, raw, snapshot)?;
+                set_appearance_field(
+                    &mut next_raw,
+                    &mut next_snap,
+                    "colorTheme",
+                    Value::String(BUILTIN_THEME_ID.to_owned()),
+                );
+                let next_raw_val = Value::Object(next_raw);
+                let next_snap_val = Value::Object(next_snap);
+                if write_settings_json(profile, &next_raw_val).is_err() {
+                    return Ok((json!({ "issue": "preference" }), None));
+                }
+                session.chosen_id = BUILTIN_THEME_ID.to_owned();
+                next_snap_appearance = next_snap_val.get("appearance").cloned();
+                next_state = Some((next_raw_val, next_snap_val));
+            }
+            session.safe_mode = None;
+            let (manifest, active_assets) = project_native_themes(
+                profile,
+                &session.store,
+                next_snap_appearance.as_ref(),
+                locale,
+                &session.icon_names,
+                None,
+                None,
+            )?;
+            session.active_assets = active_assets;
+            session.preview = None;
+            Ok((json!({ "manifest": manifest }), next_state))
+        }
+        "themeReveal" => {
+            only_keys(data, &["generation", "id", "confirmed"])?;
+            let id = installed_id(&session.store, data.get("id"))?.to_owned();
+            if data.get("confirmed") != Some(&Value::Bool(true)) || id == BUILTIN_THEME_ID {
+                return Err("operation_restricted");
+            }
+            let target = if session
+                .store
+                .theme_by_id(&id)
+                .is_some_and(|item| item.is_package)
+            {
+                profile.join("themes").join(&id)
+            } else {
+                profile.join("themes").join(format!("{id}.json"))
+            };
+            reveal_theme_path(&target)?;
+            Ok((json!({ "revealed": true }), None))
+        }
         "themeAssets" => {
             only_keys(data, &["generation", "offset"])?;
             let offset = data
@@ -366,6 +459,7 @@ pub(super) fn handle_theme_action(
                 locale,
                 &[],
                 Some(&id),
+                None,
             )?;
             session.preview = Some((id, assets));
             Ok((json!({ "preview": manifest }), None))
@@ -419,6 +513,7 @@ pub(super) fn handle_theme_action(
                         locale,
                         &session.icon_names,
                         None,
+                        None,
                     )?;
                     session.active_assets = active_assets;
                     session.preview = None;
@@ -434,6 +529,7 @@ pub(super) fn handle_theme_action(
                         snapshot.get("appearance"),
                         locale,
                         &session.icon_names,
+                        None,
                         None,
                     )?;
                     session.active_assets = active_assets;
@@ -471,6 +567,7 @@ pub(super) fn handle_theme_action(
                 locale,
                 &session.icon_names,
                 None,
+                None,
             )?;
             session.active_assets = active_assets;
             session.preview = None;
@@ -489,6 +586,7 @@ pub(super) fn handle_theme_action(
                 snapshot.get("appearance"),
                 locale,
                 &session.icon_names,
+                None,
                 None,
             )?;
             session.active_assets = active_assets;
@@ -509,6 +607,7 @@ pub(super) fn handle_theme_action(
                 locale,
                 &session.icon_names,
                 None,
+                None,
             )?;
             session.active_assets = active_assets;
             session.preview = None;
@@ -528,6 +627,7 @@ pub(super) fn handle_theme_action(
                 locale,
                 &session.icon_names,
                 None,
+                None,
             )?;
             session.active_assets = active_assets;
             session.preview = None;
@@ -540,8 +640,7 @@ pub(super) fn handle_theme_action(
                 return Err("operation_restricted");
             }
             let was_chosen = id == session.chosen_id;
-            // Validate write eligibility BEFORE deleting theme files on disk so
-            // we never return `needs_host` after a side effect.
+            // Validate write eligibility BEFORE deleting theme files on disk.
             let prepared = if was_chosen {
                 Some(prepare_raw_for_write(profile, raw, snapshot)?)
             } else {
@@ -568,6 +667,7 @@ pub(super) fn handle_theme_action(
                             locale,
                             &session.icon_names,
                             None,
+                            None,
                         )?;
                         session.active_assets = active_assets;
                         session.preview = None;
@@ -584,6 +684,7 @@ pub(super) fn handle_theme_action(
                             locale,
                             &session.icon_names,
                             None,
+                            None,
                         )?;
                         session.active_assets = active_assets;
                         session.preview = None;
@@ -597,6 +698,7 @@ pub(super) fn handle_theme_action(
                     snapshot.get("appearance"),
                     locale,
                     &session.icon_names,
+                    None,
                     None,
                 )?;
                 session.active_assets = active_assets;

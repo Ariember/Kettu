@@ -9,10 +9,10 @@ use std::path::{Component, Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 
-use super::persist::{prepare_raw_for_write, write_settings_json};
+use super::persist::{REQUEST_FAILED, prepare_raw_for_write, write_settings_json};
 use super::service::read_state_json;
 use super::{
-    NEEDS_HOST, has_ascii_control, has_control_char, has_parent_segment, is_absolute_stored_path,
+    has_ascii_control, has_control_char, has_parent_segment, is_absolute_stored_path,
     is_symlink_or_reparse, json_i64_opt, utf16_len,
 };
 
@@ -26,7 +26,8 @@ const MAX_DEV_PATH_CHARS: usize = 4_096;
 /// Returns:
 /// - `Ok(())` when safe
 /// - `Err("invalid_request")` when the path violates scratch safety rules
-/// - `Err("needs_host")` only when `state/projects.json` is unreadable/corrupt
+/// - `Err("operation_restricted")` or `Err("request_failed")` when
+///   `state/projects.json` is unsafe or unreadable/corrupt
 pub(super) fn assert_safe_scratch_root_on_disk(
     profile: &Path,
     dir: &str,
@@ -118,7 +119,7 @@ pub(super) fn handle_set_scratch_root(
     let Some(path_val) = data.get("path") else {
         return Err("invalid_request");
     };
-    let profile_str = profile.to_str().ok_or(NEEDS_HOST)?;
+    let profile_str = profile.to_str().ok_or(REQUEST_FAILED)?;
     let current_subdirs = snapshot
         .pointer("/general/scratchSessionSubdirs")
         .and_then(Value::as_bool)
@@ -321,20 +322,241 @@ fn validate_shell_executable(path: &Path) -> Result<(), &'static str> {
                 return Err("invalid_request");
             }
         }
-        // On POSIX, macOS `.app` bundle / Linux ELF GUI detection inspects Info.plist
-        // and DT_NEEDED / `.desktop` entries; delegate non-script binaries to Node.
-        let s = path.to_string_lossy();
-        if s.contains(".app/Contents/MacOS/") {
-            return Err(NEEDS_HOST);
-        }
-        if let Ok(mut f) = File::open(path) {
-            let mut magic = [0u8; 4];
-            if f.read(&mut magic).unwrap_or(0) == 4 && magic == [0x7f, b'E', b'L', b'F'] {
-                return Err(NEEDS_HOST);
-            }
+        if is_posix_desktop_gui_binary(path) {
+            return Err("invalid_request");
         }
         Ok(())
     }
+}
+
+#[cfg(not(windows))]
+fn is_posix_desktop_gui_binary(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    if let Some(pos) = s.to_ascii_lowercase().rfind(".app/contents/macos/") {
+        let bundle_root = Path::new(&s[..pos + 4]);
+        let plist_path = bundle_root.join("Contents").join("Info.plist");
+        if let Ok(bytes) = fs::read(&plist_path)
+            && bytes.len() <= 256 * 1024
+            && let Ok(text) = std::str::from_utf8(&bytes)
+        {
+            let has_bg_only =
+                text.contains("<key>LSBackgroundOnly</key>") && text.contains("<true/>");
+            let is_known_cli = text.contains("com.openai.codex.cli");
+            let has_gui_key = [
+                "NSPrincipalClass",
+                "NSMainNibFile",
+                "NSMainStoryboardFile",
+                "CFBundleIconFile",
+                "CFBundleIconName",
+                "CFBundleIcons",
+                "UIApplicationSceneManifest",
+            ]
+            .iter()
+            .any(|k| text.contains(k));
+            if (has_bg_only || is_known_cli) && !has_gui_key {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    if let Some(dir) = path.parent() {
+        for asar in [
+            "resources/app.asar",
+            "resources/default_app.asar",
+            "resources/electron.asar",
+        ] {
+            if dir.join(asar).is_file() {
+                return true;
+            }
+        }
+        let has_pak =
+            dir.join("chrome_100_percent.pak").is_file() || dir.join("resources.pak").is_file();
+        if has_pak
+            && [
+                "chrome-sandbox",
+                "chrome_crashpad_handler",
+                "icudtl.dat",
+                "v8_context_snapshot.bin",
+                "snapshot_blob.bin",
+                "libffmpeg.so",
+                "libvk_swiftshader.so",
+                "libelectron.so",
+            ]
+            .iter()
+            .any(|m| dir.join(m).is_file())
+        {
+            return true;
+        }
+    }
+
+    is_linux_elf_gui_binary(path)
+}
+
+#[cfg(not(windows))]
+fn is_linux_elf_gui_binary(path: &Path) -> bool {
+    const MAX_ELF_SECTIONS: usize = 4_096;
+    const MAX_ELF_DYN_BYTES: usize = 256 * 1024;
+    const MAX_ELF_STR_BYTES: usize = 2 * 1024 * 1024;
+
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let mut ehdr = [0u8; 64];
+    let n = file.read(&mut ehdr).unwrap_or(0);
+    if n < 52 || &ehdr[0..4] != b"\x7fELF" {
+        return false;
+    }
+    let is_64 = ehdr[4] == 2;
+    if !is_64 && ehdr[4] != 1 {
+        return false;
+    }
+    let le = ehdr[5] == 1;
+    if !le && ehdr[5] != 2 {
+        return false;
+    }
+    let r16 = |b: &[u8]| {
+        if le {
+            u16::from_le_bytes([b[0], b[1]])
+        } else {
+            u16::from_be_bytes([b[0], b[1]])
+        }
+    };
+    let r32 = |b: &[u8]| {
+        if le {
+            u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+        } else {
+            u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+        }
+    };
+    let r64 = |b: &[u8]| {
+        if le {
+            u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+        } else {
+            u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+        }
+    };
+
+    let (shoff, shentsize, shnum) = if is_64 {
+        if n < 64 {
+            return false;
+        }
+        (
+            r64(&ehdr[40..48]),
+            usize::from(r16(&ehdr[58..60])),
+            usize::from(r16(&ehdr[60..62])),
+        )
+    } else {
+        (
+            u64::from(r32(&ehdr[32..36])),
+            usize::from(r16(&ehdr[46..48])),
+            usize::from(r16(&ehdr[48..50])),
+        )
+    };
+    let min_sh = if is_64 { 64 } else { 40 };
+    if shoff == 0 || shentsize < min_sh || shnum == 0 || shnum > MAX_ELF_SECTIONS {
+        return false;
+    }
+    let total_sh = match shentsize.checked_mul(shnum) {
+        Some(v) if v <= 4 * 1024 * 1024 => v,
+        _ => return false,
+    };
+    if file.seek(SeekFrom::Start(shoff)).is_err() {
+        return false;
+    }
+    let mut sh_buf = vec![0u8; total_sh];
+    if file.read_exact(&mut sh_buf).is_err() {
+        return false;
+    }
+
+    let mut dyn_info: Option<(u64, usize, usize)> = None;
+    for i in 0..shnum {
+        let s = &sh_buf[i * shentsize..(i + 1) * shentsize];
+        if r32(&s[4..8]) == 6 {
+            let (off, size, link) = if is_64 {
+                (
+                    r64(&s[24..32]),
+                    r64(&s[32..40]) as usize,
+                    r32(&s[40..44]) as usize,
+                )
+            } else {
+                (
+                    u64::from(r32(&s[16..20])),
+                    r32(&s[20..24]) as usize,
+                    r32(&s[24..28]) as usize,
+                )
+            };
+            dyn_info = Some((off, size, link));
+            break;
+        }
+    }
+    let Some((dyn_off, dyn_size, str_idx)) = dyn_info else {
+        return false;
+    };
+    if dyn_size == 0 || dyn_size > MAX_ELF_DYN_BYTES || str_idx >= shnum {
+        return false;
+    }
+    let str_s = &sh_buf[str_idx * shentsize..(str_idx + 1) * shentsize];
+    if r32(&str_s[4..8]) != 3 {
+        return false;
+    }
+    let (str_off, str_size) = if is_64 {
+        (r64(&str_s[24..32]), r64(&str_s[32..40]) as usize)
+    } else {
+        (u64::from(r32(&str_s[16..20])), r32(&str_s[20..24]) as usize)
+    };
+    if str_size == 0 || str_size > MAX_ELF_STR_BYTES {
+        return false;
+    }
+
+    let mut dyn_buf = vec![0u8; dyn_size];
+    let mut str_buf = vec![0u8; str_size];
+    if file.seek(SeekFrom::Start(dyn_off)).is_err()
+        || file.read_exact(&mut dyn_buf).is_err()
+        || file.seek(SeekFrom::Start(str_off)).is_err()
+        || file.read_exact(&mut str_buf).is_err()
+    {
+        return false;
+    }
+
+    let entry_size = if is_64 { 16 } else { 8 };
+    for chunk in dyn_buf.chunks_exact(entry_size) {
+        let (tag, val) = if is_64 {
+            (r64(&chunk[0..8]), r64(&chunk[8..16]) as usize)
+        } else {
+            (u64::from(r32(&chunk[0..4])), r32(&chunk[4..8]) as usize)
+        };
+        if tag == 0 {
+            break;
+        }
+        if tag == 1 && val < str_buf.len() {
+            let end = str_buf[val..]
+                .iter()
+                .position(|&b| b == 0)
+                .map_or(str_buf.len(), |p| val + p);
+            if let Ok(lib) = std::str::from_utf8(&str_buf[val..end]) {
+                let low = lib.to_ascii_lowercase();
+                if low.starts_with("libgtk-")
+                    || low.starts_with("libgdk-")
+                    || low.starts_with("libqt5widgets")
+                    || low.starts_with("libqt6widgets")
+                    || low.starts_with("libqt5quick")
+                    || low.starts_with("libqt6quick")
+                    || low.starts_with("libqt5webengine")
+                    || low.starts_with("libqt6webengine")
+                    || low.starts_with("libwebkit2gtk-")
+                    || low.starts_with("libwebkitgtk-")
+                    || low.starts_with("libcef.so")
+                    || low.starts_with("libelectron.so")
+                    || low.starts_with("libflutter_linux_gtk.so")
+                    || low.starts_with("libwx_gtk")
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 #[cfg(windows)]
@@ -559,22 +781,25 @@ fn read_registered_project_paths(profile: &Path) -> Result<Vec<String>, &'static
     let Some(doc) = read_state_json(profile, "projects.json")? else {
         return Ok(Vec::new());
     };
-    let obj = doc.as_object().ok_or(NEEDS_HOST)?;
+    let obj = doc.as_object().ok_or(REQUEST_FAILED)?;
     if json_i64_opt(obj.get("version")) != Some(1) {
-        return Err(NEEDS_HOST);
+        return Err(REQUEST_FAILED);
     }
     let arr = obj
         .get("projects")
         .and_then(Value::as_array)
-        .ok_or(NEEDS_HOST)?;
+        .ok_or(REQUEST_FAILED)?;
     let mut out = Vec::with_capacity(arr.len());
     for item in arr {
-        let rec = item.as_object().ok_or(NEEDS_HOST)?;
-        let path = rec.get("path").and_then(Value::as_str).ok_or(NEEDS_HOST)?;
+        let rec = item.as_object().ok_or(REQUEST_FAILED)?;
+        let path = rec
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or(REQUEST_FAILED)?;
         out.push(path.to_owned());
         if let Some(folders) = rec.get("folders").and_then(Value::as_array) {
             for f in folders {
-                let fs_str = f.as_str().ok_or(NEEDS_HOST)?;
+                let fs_str = f.as_str().ok_or(REQUEST_FAILED)?;
                 out.push(fs_str.to_owned());
             }
         }

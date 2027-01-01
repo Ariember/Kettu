@@ -2,8 +2,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::Path;
+use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ring::signature::{Ed25519KeyPair, KeyPair};
@@ -25,8 +26,10 @@ use super::secrets::{
     is_migration_credential_path, scan_migration_file_for_secrets, scan_migration_text_for_secrets,
 };
 use super::sessions::{
-    DiscoverParams, ImportSessionError, ImportSessionParams, discover_importable_at,
-    extract_turns_from_disk, import_session_with_own_pids, preview_importable_with_own_pids,
+    AcpCommandSpec, DiscoverParams, ImportSessionError, ImportSessionParams,
+    discover_importable_at, extract_turns_from_disk, fork_acp_session_with_command,
+    import_session_with_own_pids, install_test_acp_resolver, list_sessions_with_command,
+    preview_importable_with_own_pids, resolve_agy_app_data_dir,
 };
 
 fn test_env(home: &Path) -> DetectEnv {
@@ -1248,6 +1251,7 @@ fn claude_external_holder_and_prompt_cache_discovery_preview_and_safe_native_imp
             hide_empty: false,
             hide_imported: false,
             include_unregistered: true,
+            include_protocol: true,
             limit: 50,
             cursor: None,
         },
@@ -1277,6 +1281,7 @@ fn claude_external_holder_and_prompt_cache_discovery_preview_and_safe_native_imp
             hide_empty: false,
             hide_imported: false,
             include_unregistered: true,
+            include_protocol: true,
             limit: 50,
             cursor: None,
         },
@@ -1421,7 +1426,7 @@ fn safe_native_imports_refuse_simulated_success_and_stale_or_unregistered_source
     );
     assert!(!profile.path().join("state").join("sessions.json").exists());
 
-    // 2. Protocol-only non-disk harness MUST return needs_host (never simulate success)
+    // 2. Protocol-only non-disk harness without an installed CLI MUST return agent_unavailable (never simulate success)
     assert_eq!(
         state
             .service_with_env(
@@ -1439,8 +1444,9 @@ fn safe_native_imports_refuse_simulated_success_and_stale_or_unregistered_source
                 |_| {},
             )
             .err(),
-        Some("needs_host")
+        Some("agent_unavailable")
     );
+    assert!(!profile.path().join("state").join("sessions.json").exists());
 
     // 3. Direct native import from an unregistered isolated configDir MUST be rejected without prior discover
     let work_claude = home.path().join(".claude-work");
@@ -1608,4 +1614,902 @@ fn safe_native_imports_refuse_simulated_success_and_stale_or_unregistered_source
             .err(),
         Some("session_busy")
     );
+}
+
+fn stub_acp_spec(
+    cwd: &Path,
+    scenario: &str,
+    project_path: Option<&Path>,
+    marker_file: Option<&Path>,
+) -> AcpCommandSpec {
+    let exe = std::env::current_exe().expect("current test exe");
+    let mut env_set = vec![("KETTU_MIG_ACP_STUB".to_owned(), scenario.to_owned())];
+    if let Some(proj) = project_path {
+        env_set.push((
+            "KETTU_MIG_ACP_PROJECT".to_owned(),
+            proj.to_string_lossy().into_owned(),
+        ));
+    }
+    if let Some(marker) = marker_file {
+        env_set.push((
+            "KETTU_MIG_ACP_MARKER".to_owned(),
+            marker.to_string_lossy().into_owned(),
+        ));
+    }
+    AcpCommandSpec {
+        program: exe,
+        args: vec![
+            "--exact".to_owned(),
+            "desktop::migration::tests::migration_acp_stub_helper".to_owned(),
+            "--ignored".to_owned(),
+            "--nocapture".to_owned(),
+        ],
+        cwd: cwd.to_path_buf(),
+        env_set,
+        env_remove: Vec::new(),
+    }
+}
+
+/// Re-executed in isolation by subprocess tests to speak ACP JSON-RPC over stdio
+/// without executing any real agent CLI or accessing network/credentials.
+#[test]
+#[ignore]
+fn migration_acp_stub_helper() {
+    let Ok(scenario) = std::env::var("KETTU_MIG_ACP_STUB") else {
+        return;
+    };
+    let project = std::env::var("KETTU_MIG_ACP_PROJECT").unwrap_or_default();
+    let marker = std::env::var("KETTU_MIG_ACP_MARKER").ok();
+    let send = |v: Value| {
+        let mut stdout = io::stdout().lock();
+        let line = serde_json::to_string(&v).unwrap();
+        let _ = writeln!(stdout, "{line}");
+        let _ = stdout.flush();
+    };
+
+    if scenario == "hang_timeout" {
+        let mut stdout = io::stdout().lock();
+        let _ = writeln!(stdout, "stub banner before hang");
+        let _ = stdout.flush();
+        drop(stdout);
+        std::thread::sleep(Duration::from_secs(30));
+        return;
+    }
+
+    let stdin = io::stdin();
+    let mut reader = BufReader::new(stdin.lock());
+    let mut line = String::new();
+    let mut saw_perm_cancelled = false;
+    let mut saw_app_data_dir: Option<String> = None;
+    let mut saw_session_close = false;
+
+    loop {
+        line.clear();
+        let Ok(n) = reader.read_line(&mut line) else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        let Ok(msg) = serde_json::from_str::<Value>(line.trim()) else {
+            continue;
+        };
+        if msg.get("method").is_none() {
+            if msg.get("id").and_then(Value::as_u64) == Some(99)
+                && msg
+                    .pointer("/result/outcome/outcome")
+                    .and_then(Value::as_str)
+                    == Some("cancelled")
+            {
+                saw_perm_cancelled = true;
+            }
+            continue;
+        }
+        let method = msg
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let id = msg.get("id").cloned().unwrap_or(Value::Null);
+
+        match scenario.as_str() {
+            "goose_list_and_fork" => match method {
+                "initialize" => send(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "protocolVersion": 1,
+                        "agentCapabilities": {
+                            "loadSession": true,
+                            "sessionCapabilities": { "list": {}, "fork": {} }
+                        }
+                    }
+                })),
+                "session/list" => {
+                    let cursor = msg.pointer("/params/cursor").and_then(Value::as_str);
+                    if cursor.is_none() {
+                        // Emit a permission prompt mid-setup; client MUST cancel it, never grant.
+                        send(json!({
+                            "jsonrpc": "2.0",
+                            "id": 99,
+                            "method": "session/request_permission",
+                            "params": { "sessionId": "goose-1" }
+                        }));
+                        send(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "sessions": [{
+                                    "sessionId": "goose-1",
+                                    "title": "Goose architecture audit",
+                                    "updatedAt": "2026-12-20T10:00:00.000Z",
+                                    "cwd": project
+                                }],
+                                "nextCursor": "page-2"
+                            }
+                        }));
+                    } else {
+                        send(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "sessions": [{
+                                    "sessionId": "goose-2",
+                                    "title": "Goose release checklist",
+                                    "updatedAt": "2026-12-21T10:00:00.000Z",
+                                    "cwd": project
+                                }],
+                                "nextCursor": null
+                            }
+                        }));
+                    }
+                }
+                "session/fork" => {
+                    let sid = msg
+                        .pointer("/params/sessionId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if sid == "goose-1" {
+                        send(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "sessionId": "goose-1-forked" }
+                        }));
+                    } else {
+                        send(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32002, "message": "Session not found" }
+                        }));
+                    }
+                }
+                "session/close" => {
+                    saw_session_close = true;
+                    send(json!({ "jsonrpc": "2.0", "id": id, "result": {} }));
+                }
+                _ => send(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32601, "message": "Method not found" }
+                })),
+            },
+            "agy_fork_ide_store" => match method {
+                "initialize" => send(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "protocolVersion": 1,
+                        "agentCapabilities": {
+                            "loadSession": true,
+                            "sessionCapabilities": { "fork": {} }
+                        }
+                    }
+                })),
+                "session/fork" => {
+                    saw_app_data_dir = msg
+                        .pointer("/params/_meta/sh.kettu~1session-args/--app-data-dir")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    send(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "sessionId": "agy-forked-uuid" }
+                    }));
+                }
+                "session/close" => {
+                    saw_session_close = true;
+                    send(json!({ "jsonrpc": "2.0", "id": id, "result": {} }));
+                }
+                _ => send(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32601, "message": "Method not found" }
+                })),
+            },
+            "no_fork_caps" => match method {
+                "initialize" => send(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "protocolVersion": 1,
+                        "agentCapabilities": {
+                            "loadSession": true,
+                            "sessionCapabilities": { "list": {} }
+                        }
+                    }
+                })),
+                _ => send(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32601, "message": "Method not found" }
+                })),
+            },
+            "cursor_loop" => match method {
+                "initialize" => send(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "protocolVersion": 1,
+                        "agentCapabilities": {
+                            "loadSession": true,
+                            "sessionCapabilities": { "list": {} }
+                        }
+                    }
+                })),
+                "session/list" => send(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "sessions": [{
+                            "sessionId": "loop-1",
+                            "title": "Looping cursor test",
+                            "cwd": project
+                        }],
+                        "nextCursor": "repeating-cursor"
+                    }
+                })),
+                _ => send(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32601, "message": "Method not found" }
+                })),
+            },
+            _ => {}
+        }
+    }
+
+    if let Some(path) = marker {
+        let _ = fs::write(
+            path,
+            serde_json::to_vec(&json!({
+                "permCancelled": saw_perm_cancelled,
+                "appDataDir": saw_app_data_dir,
+                "sessionClose": saw_session_close,
+            }))
+            .unwrap(),
+        );
+    }
+}
+
+#[test]
+fn protocol_only_discovery_preview_import_fork_and_safety_guards() {
+    let profile = tempdir().unwrap();
+    let home = tempdir().unwrap();
+    let project_dir = tempdir().unwrap();
+    let env = test_env(home.path());
+    let settings = json!({
+        "version": 1,
+        "agents": {
+            "goose": { "enabled": true }
+        },
+        "addedAgents": [],
+        "disabledAgents": [],
+        "general": { "defaultAgent": "goose" }
+    });
+    let proj_path = project_dir.path().to_path_buf();
+    let proj_str = proj_path.to_string_lossy().into_owned();
+    let home_path = home.path().to_path_buf();
+
+    let _guard = install_test_acp_resolver(move |harness| {
+        if harness == "goose" {
+            Some(stub_acp_spec(
+                &home_path,
+                "goose_list_and_fork",
+                Some(&proj_path),
+                None,
+            ))
+        } else {
+            None
+        }
+    });
+
+    let mut state = MigrationState::default();
+
+    // 1. includeProtocol: false skips protocol-only agents
+    let no_proto = state
+        .service_with_env(
+            profile.path(),
+            &settings,
+            "en",
+            &env,
+            1_750_000_100_000,
+            &json!({
+                "action": "migration.discoverSessions",
+                "harnessIds": ["goose"],
+                "includeProtocol": false,
+            }),
+            |_| {},
+        )
+        .expect("discover without protocol");
+    assert_eq!(no_proto.reply["total"], 0);
+
+    // 2. includeProtocol: true paginates across session/list pages cleanly
+    let disc = state
+        .service_with_env(
+            profile.path(),
+            &settings,
+            "en",
+            &env,
+            1_750_000_100_000,
+            &json!({
+                "action": "migration.discoverSessions",
+                "harnessIds": ["goose"],
+                "includeProtocol": true,
+            }),
+            |_| {},
+        )
+        .expect("discover protocol");
+    assert_eq!(disc.reply["total"], 2);
+    let sessions = disc.reply["sessions"].as_array().unwrap();
+    assert!(
+        sessions
+            .iter()
+            .any(|s| s["acpSessionId"] == "goose-1" && s["channel"] == "protocol")
+    );
+    assert!(
+        sessions
+            .iter()
+            .any(|s| s["acpSessionId"] == "goose-2" && s["channel"] == "protocol")
+    );
+
+    // 3. Direct preview (fresh state without cache) verifies live protocol lookup and rejects unknown IDs
+    let mut fresh_state = MigrationState::default();
+    let prev = fresh_state
+        .service_with_env(
+            profile.path(),
+            &settings,
+            "en",
+            &env,
+            1_750_000_100_000,
+            &json!({
+                "action": "migration.previewSession",
+                "harnessId": "goose",
+                "nativeSessionId": "goose-1",
+            }),
+            |_| {},
+        )
+        .expect("preview protocol session");
+    assert_eq!(prev.reply["preview"]["title"], "Goose architecture audit");
+    assert_eq!(prev.reply["preview"]["cwdExists"], true);
+
+    assert_eq!(
+        fresh_state
+            .service_with_env(
+                profile.path(),
+                &settings,
+                "en",
+                &env,
+                1_750_000_100_000,
+                &json!({
+                    "action": "migration.previewSession",
+                    "harnessId": "goose",
+                    "nativeSessionId": "goose-missing",
+                }),
+                |_| {},
+            )
+            .err(),
+        Some("not_found")
+    );
+
+    // 4. Direct import verifies protocol session existence, rejects missing IDs, and persists real record
+    assert_eq!(
+        fresh_state
+            .service_with_env(
+                profile.path(),
+                &settings,
+                "en",
+                &env,
+                1_750_000_100_000,
+                &json!({
+                    "action": "migration.importSession",
+                    "harnessId": "goose",
+                    "acpSessionId": "goose-missing",
+                    "projectPath": proj_str,
+                }),
+                |_| {},
+            )
+            .err(),
+        Some("not_found")
+    );
+    assert!(!profile.path().join("state").join("sessions.json").exists());
+
+    let imported = fresh_state
+        .service_with_env(
+            profile.path(),
+            &settings,
+            "en",
+            &env,
+            1_750_000_100_000,
+            &json!({
+                "action": "migration.importSession",
+                "harnessId": "goose",
+                "acpSessionId": "goose-1",
+            }),
+            |_| {},
+        )
+        .expect("import protocol session");
+    assert_eq!(imported.reply["ok"], true);
+    assert_eq!(imported.reply["session"]["agentId"], "goose");
+
+    // 5. Native fork on protocol-only harness invokes session/fork and records forked sessionId
+    let forked = fresh_state
+        .service_with_env(
+            profile.path(),
+            &settings,
+            "en",
+            &env,
+            1_750_000_100_000,
+            &json!({
+                "action": "migration.importSession",
+                "harnessId": "goose",
+                "acpSessionId": "goose-1",
+                "fork": true,
+            }),
+            |_| {},
+        )
+        .expect("fork protocol session");
+    assert_eq!(forked.reply["ok"], true);
+    let saved: Value = serde_json::from_slice(
+        &fs::read(profile.path().join("state").join("sessions.json")).unwrap(),
+    )
+    .unwrap();
+    let arr = saved["sessions"].as_array().unwrap();
+    assert_eq!(arr.len(), 2);
+    let fork_rec = arr
+        .iter()
+        .find(|r| r["acpSessionId"] == "goose-1-forked")
+        .expect("forked record persisted");
+    assert_eq!(fork_rec["importInfo"]["forked"], true);
+    assert_eq!(fork_rec["importInfo"]["sourceSessionId"], "goose-1");
+
+    // 6. Direct adapter safety tests: cursor-cycle guard, missing fork capability, and timeout kill
+    let loop_spec = stub_acp_spec(home.path(), "cursor_loop", Some(project_dir.path()), None);
+    let loop_list = list_sessions_with_command(
+        &loop_spec,
+        None,
+        None,
+        env.is_windows,
+        Duration::from_secs(3),
+    )
+    .expect("cursor loop guard stops cleanly");
+    assert_eq!(loop_list.len(), 2);
+
+    let no_fork_spec = stub_acp_spec(home.path(), "no_fork_caps", None, None);
+    assert_eq!(
+        fork_acp_session_with_command(
+            &no_fork_spec,
+            "s-1",
+            &proj_str,
+            None,
+            Duration::from_secs(3),
+        ),
+        Err("agent_unavailable")
+    );
+
+    let hang_spec = stub_acp_spec(home.path(), "hang_timeout", None, None);
+    assert_eq!(
+        list_sessions_with_command(
+            &hang_spec,
+            None,
+            None,
+            env.is_windows,
+            Duration::from_millis(250),
+        )
+        .err(),
+        Some("agent_unavailable")
+    );
+}
+
+#[test]
+fn native_session_forks_claude_held_outside_antigravity_multistore_and_unsupported_harnesses() {
+    let profile = tempdir().unwrap();
+    let home = tempdir().unwrap();
+    let project_dir = tempdir().unwrap();
+    let env = test_env(home.path());
+    let proj_str = project_dir.path().to_string_lossy().into_owned();
+    let settings = json!({
+        "version": 1,
+        "agents": {
+            "claude-code": { "enabled": true },
+            "antigravity": { "enabled": true },
+            "codex": { "enabled": true },
+            "zcode": { "enabled": true }
+        },
+        "addedAgents": [],
+        "disabledAgents": [],
+        "general": { "defaultAgent": "claude-code" }
+    });
+
+    // 1. Claude Code externally held session: direct native import refused, fork: true creates real forked transcript
+    let claude_proj = home.path().join(".claude").join("projects").join("repo-1");
+    let claude_locks = home.path().join(".claude").join("sessions");
+    fs::create_dir_all(&claude_proj).unwrap();
+    fs::create_dir_all(&claude_locks).unwrap();
+    let orig_transcript = claude_proj.join("claude-held-1.jsonl");
+    let orig_body = [
+        json!({
+            "type": "user",
+            "uuid": "orig-u1",
+            "parentUuid": null,
+            "sessionId": "claude-held-1",
+            "cwd": proj_str,
+            "timestamp": "2026-12-20T10:00:00.000Z",
+            "message": { "role": "user", "content": "Fork this held session" }
+        })
+        .to_string(),
+        json!({
+            "type": "api-request",
+            "sessionId": "claude-held-1",
+            "querySource": "repl_main_thread",
+            "params": {
+                "model": "claude-opus-4-6-20260101",
+                "output_config": { "effort": "high" }
+            }
+        })
+        .to_string(),
+        json!({
+            "type": "assistant",
+            "uuid": "orig-a1",
+            "parentUuid": "orig-u1",
+            "sessionId": "claude-held-1",
+            "cwd": proj_str,
+            "timestamp": "2026-12-20T10:01:00.000Z",
+            "message": {
+                "role": "assistant",
+                "model": "claude-opus-4-6-20260101",
+                "content": [{ "type": "text", "text": "Ready to fork." }],
+                "usage": {
+                    "input_tokens": 50,
+                    "cache_creation": { "ephemeral_1h_input_tokens": 500 }
+                }
+            }
+        })
+        .to_string(),
+    ]
+    .join("\n");
+    fs::write(&orig_transcript, &orig_body).unwrap();
+    let my_pid = std::process::id();
+    fs::write(
+        claude_locks.join(format!("{my_pid}.json")),
+        json!({
+            "pid": my_pid,
+            "sessionId": "claude-held-1",
+            "entrypoint": "cli"
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut state = MigrationState::default();
+    assert_eq!(
+        state
+            .service_with_env(
+                profile.path(),
+                &settings,
+                "en",
+                &env,
+                1_750_000_200_000,
+                &json!({
+                    "action": "migration.importSession",
+                    "harnessId": "claude-code",
+                    "acpSessionId": "claude-held-1",
+                }),
+                |_| {},
+            )
+            .err(),
+        Some("session_busy")
+    );
+
+    let forked_claude = state
+        .service_with_env(
+            profile.path(),
+            &settings,
+            "en",
+            &env,
+            1_750_000_200_000,
+            &json!({
+                "action": "migration.importSession",
+                "harnessId": "claude-code",
+                "acpSessionId": "claude-held-1",
+                "fork": true,
+            }),
+            |_| {},
+        )
+        .expect("claude native fork succeeds while externally held");
+    assert_eq!(forked_claude.reply["ok"], true);
+    let saved: Value = serde_json::from_slice(
+        &fs::read(profile.path().join("state").join("sessions.json")).unwrap(),
+    )
+    .unwrap();
+    let claude_rec = &saved["sessions"][0];
+    let forked_sid = claude_rec["acpSessionId"].as_str().unwrap().to_owned();
+    assert_ne!(forked_sid, "claude-held-1");
+    assert_eq!(claude_rec["importInfo"]["forked"], true);
+    assert_eq!(claude_rec["importInfo"]["sourceSessionId"], "claude-held-1");
+    assert_eq!(claude_rec["cache"]["ttl"], 3_600_000);
+    assert_eq!(claude_rec["outside"]["effort"], "high");
+
+    // Original file must remain byte-for-byte untouched; forked file must have remapped UUIDs & forkedFrom.
+    assert_eq!(fs::read_to_string(&orig_transcript).unwrap(), orig_body);
+    let forked_file = claude_proj.join(format!("{forked_sid}.jsonl"));
+    let forked_lines: Vec<Value> = fs::read_to_string(&forked_file)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(forked_lines.len(), 3);
+    assert_eq!(forked_lines[0]["sessionId"], forked_sid);
+    assert_ne!(forked_lines[0]["uuid"], "orig-u1");
+    assert_eq!(forked_lines[0]["forkedFrom"]["sessionId"], "claude-held-1");
+    assert_eq!(forked_lines[0]["forkedFrom"]["messageUuid"], "orig-u1");
+    assert_eq!(forked_lines[2]["parentUuid"], forked_lines[0]["uuid"]);
+    assert_eq!(forked_lines[2]["forkedFrom"]["messageUuid"], "orig-a1");
+
+    // 2. Antigravity IDE-store session: annotation title fallback + multi-store ACP session/fork
+    let ide_id = "33333333-3333-4333-8333-333333333333";
+    let ide_store = home.path().join(".gemini").join("antigravity");
+    let ide_logs = ide_store
+        .join("brain")
+        .join(ide_id)
+        .join(".system_generated")
+        .join("logs");
+    let ide_ann = ide_store.join("annotations");
+    fs::create_dir_all(&ide_logs).unwrap();
+    fs::create_dir_all(&ide_ann).unwrap();
+    fs::write(
+        ide_logs.join("transcript.jsonl"),
+        json!({ "type": "GENERIC", "cwd": proj_str, "content": "tool output" }).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        ide_ann.join(format!("{ide_id}.pbtxt")),
+        "title: \"IDE Annotation Title\"\n",
+    )
+    .unwrap();
+
+    assert_eq!(
+        resolve_agy_app_data_dir(
+            &home.path().join(".gemini").to_string_lossy(),
+            ide_id,
+            env.is_windows,
+        )
+        .as_deref(),
+        Some("antigravity")
+    );
+
+    let agy_disc = state
+        .service_with_env(
+            profile.path(),
+            &settings,
+            "en",
+            &env,
+            1_750_000_200_000,
+            &json!({ "action": "migration.discoverSessions", "harnessIds": ["antigravity"] }),
+            |_| {},
+        )
+        .expect("discover antigravity ide");
+    assert_eq!(
+        agy_disc.reply["sessions"][0]["title"],
+        "IDE Annotation Title"
+    );
+
+    let marker_path = home.path().join("agy-fork-marker.json");
+    let marker_clone = marker_path.clone();
+    let home_clone = home.path().to_path_buf();
+    let _agy_guard = install_test_acp_resolver(move |harness| {
+        if harness == "antigravity" {
+            Some(stub_acp_spec(
+                &home_clone,
+                "agy_fork_ide_store",
+                None,
+                Some(&marker_clone),
+            ))
+        } else {
+            None
+        }
+    });
+    let forked_agy = state
+        .service_with_env(
+            profile.path(),
+            &settings,
+            "en",
+            &env,
+            1_750_000_200_000,
+            &json!({
+                "action": "migration.importSession",
+                "harnessId": "antigravity",
+                "acpSessionId": ide_id,
+                "fork": true,
+            }),
+            |_| {},
+        )
+        .expect("antigravity ide fork");
+    assert_eq!(forked_agy.reply["ok"], true);
+    let marker_val: Value = serde_json::from_slice(&fs::read(&marker_path).unwrap()).unwrap();
+    assert_eq!(marker_val["appDataDir"], "antigravity");
+    assert_eq!(marker_val["sessionClose"], true);
+
+    // 3. Non-forkable harnesses (Codex native & ZCode resumable) return agent_unavailable with zero mutation
+    let codex_dir = home.path().join(".codex").join("sessions");
+    fs::create_dir_all(&codex_dir).unwrap();
+    fs::write(
+        codex_dir.join("codex-s1.jsonl"),
+        json!({ "type": "session_meta", "payload": { "id": "codex-s1", "cwd": proj_str } })
+            .to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        state
+            .service_with_env(
+                profile.path(),
+                &settings,
+                "en",
+                &env,
+                1_750_000_200_000,
+                &json!({
+                    "action": "migration.importSession",
+                    "harnessId": "codex",
+                    "acpSessionId": "codex-s1",
+                    "fork": true,
+                }),
+                |_| {},
+            )
+            .err(),
+        Some("agent_unavailable")
+    );
+
+    let zcode_v2 = home.path().join(".zcode").join("v2");
+    fs::create_dir_all(&zcode_v2).unwrap();
+    fs::write(
+        zcode_v2.join("acp-lazy-sessions.json"),
+        json!([{ "sessionId": "zc-1", "zcodeSid": "zc-remote-1", "cwd": proj_str }]).to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        state
+            .service_with_env(
+                profile.path(),
+                &settings,
+                "en",
+                &env,
+                1_750_000_200_000,
+                &json!({
+                    "action": "migration.importSession",
+                    "harnessId": "zcode",
+                    "acpSessionId": "zc-1",
+                    "fork": true,
+                }),
+                |_| {},
+            )
+            .err(),
+        Some("agent_unavailable")
+    );
+}
+
+#[test]
+fn cursor_uri_decoding_and_schema_version_guards_reject_without_mutation() {
+    let profile = tempdir().unwrap();
+    let home = tempdir().unwrap();
+    let project_dir = tempdir().unwrap();
+    let env = test_env(home.path());
+
+    // 1. Cursor store.db with file:// workspacePath URI decodes cleanly without creating sidecars
+    let chat_dir = home
+        .path()
+        .join(".cursor")
+        .join("chats")
+        .join("ws-uri")
+        .join("cur-uri-1");
+    fs::create_dir_all(&chat_dir).unwrap();
+    let store_db = chat_dir.join("store.db");
+    {
+        let conn = Connection::open(&store_db).unwrap();
+        conn.execute_batch("CREATE TABLE meta (key TEXT, value TEXT);")
+            .unwrap();
+        let meta_json = json!({
+            "agentId": "cur-uri-1",
+            "name": "URI Workspace Session",
+            "workspacePath": path_to_file_uri(project_dir.path()),
+        })
+        .to_string();
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES ('0', ?1)",
+            [meta_json],
+        )
+        .unwrap();
+    }
+    let settings = json!({
+        "version": 1,
+        "agents": { "cursor": { "enabled": true }, "claude-code": { "enabled": true } },
+        "addedAgents": [],
+        "disabledAgents": [],
+        "general": { "defaultAgent": "cursor" }
+    });
+    let mut state = MigrationState::default();
+    let disc = state
+        .service_with_env(
+            profile.path(),
+            &settings,
+            "en",
+            &env,
+            1_750_000_300_000,
+            &json!({ "action": "migration.discoverSessions", "harnessIds": ["cursor"] }),
+            |_| {},
+        )
+        .expect("discover cursor uri");
+    assert_eq!(disc.reply["total"], 1);
+    assert_eq!(disc.reply["sessions"][0]["cwdExists"], true);
+    assert_eq!(dir_entry_names(&chat_dir), vec!["store.db"]);
+
+    // 2. Incompatible threads.db user_version rejects replica seeding with unsupported_version and zero mutation
+    fs::create_dir_all(profile.path().join("state")).unwrap();
+    {
+        let conn = Connection::open(profile.path().join("state").join("threads.db")).unwrap();
+        conn.execute_batch("PRAGMA user_version = 99;").unwrap();
+    }
+    assert_eq!(
+        state
+            .service_with_env(
+                profile.path(),
+                &settings,
+                "en",
+                &env,
+                1_750_000_300_000,
+                &json!({
+                    "action": "migration.importSession",
+                    "harnessId": "cursor",
+                    "acpSessionId": "cur-uri-1",
+                    "tier": "replica",
+                }),
+                |_| {},
+            )
+            .err(),
+        Some("unsupported_version")
+    );
+    assert!(!profile.path().join("state").join("sessions.json").exists());
+
+    // 3. Incompatible settings.json version rejects registerConfigDir with unsupported_version and zero mutation
+    let work_claude = home.path().join(".claude-work");
+    fs::create_dir_all(work_claude.join("projects")).unwrap();
+    let settings_file = profile.path().join("settings.json");
+    let raw_v2 = r#"{"version":2}"#;
+    fs::write(&settings_file, raw_v2).unwrap();
+    assert_eq!(
+        state
+            .service_with_env(
+                profile.path(),
+                &settings,
+                "en",
+                &env,
+                1_750_000_300_000,
+                &json!({
+                    "action": "migration.registerConfigDir",
+                    "harnessId": "claude-code",
+                    "configDir": work_claude.to_string_lossy(),
+                }),
+                |_| {},
+            )
+            .err(),
+        Some("unsupported_version")
+    );
+    assert_eq!(fs::read_to_string(&settings_file).unwrap(), raw_v2);
 }

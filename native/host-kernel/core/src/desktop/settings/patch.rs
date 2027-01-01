@@ -1,4 +1,4 @@
-//! Strict validation, host side-effect gating, merging, and atomic persistence
+//! Strict validation, disk-safety checks, merging, and atomic persistence
 //! for `settings` service `action: "patch"`.
 //!
 //! Mirrors `checked()`, `applyPreferencePatch()`, `patchLocked()`, and
@@ -7,7 +7,7 @@
 //! `native/desktop/preview/live-settings-fields.ts`, and
 //! `src/host-services/settings-schema.ts`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -15,22 +15,21 @@ use std::path::Path;
 use serde_json::{Map, Value, json};
 
 use super::developer::assert_safe_scratch_root_on_disk;
-use super::persist::{prepare_raw_for_write, write_settings_json};
-use super::service::read_state_json;
+use super::persist::{REQUEST_FAILED, prepare_raw_for_write, write_settings_json};
 use super::{
     AGY_AUTO_COMPACT_DEFAULT_PERCENT, CUSTOMIZABLE_SHORTCUTS, EFFORT_STYLES,
     MAX_AT_LIMIT_EFFORT_CHARS, MAX_AT_LIMIT_MODEL_CHARS, MAX_AT_LIMIT_STEPS,
-    MAX_SESSION_TITLE_CONSTRAINTS_CHARS, MODEL_LINE_PARTS, NEEDS_HOST, NOTIFICATION_SOUND_PRESETS,
+    MAX_SESSION_TITLE_CONSTRAINTS_CHARS, MODEL_LINE_PARTS, NOTIFICATION_SOUND_PRESETS,
     NOTIFICATION_SOUND_SCENARIOS, SIDEBAR_PAGES, TOOLBAR_ITEMS, TRAY_ICON_STYLES, USAGE_INDICATORS,
     check_always_open_in, check_bool, check_desktop_global_shortcut, check_int_one_of,
     check_int_or_null_one_of, check_int_or_null_range, check_light_model,
     check_stop_session_shortcut, check_str_one_of, check_theme_components, check_theme_mix,
     check_thinking_translation_model, check_user_fonts, check_workflow_custom_model_tiers,
     check_workflow_custom_models, check_workflow_default_step_agent, has_ascii_control,
-    has_control_or_line_sep, is_agent_id, is_font_family_name, is_sidebar_page, is_theme_id,
-    is_toolbar_hideable_item, is_toolbar_item, json_i64, normalize_app_icon, normalize_text_size,
-    normalize_tray_icon_color, normalize_zoom, tray_widget_sizes, utf16_len,
-    validate_custom_shortcut,
+    has_control_or_line_sep, is_agent_id, is_font_family_name, is_regular_single_link_file,
+    is_sidebar_page, is_theme_id, is_toolbar_hideable_item, is_toolbar_item, json_i64,
+    normalize_app_icon, normalize_text_size, normalize_tray_icon_color, normalize_zoom,
+    tray_widget_sizes, utf16_len, validate_custom_shortcut,
 };
 
 const INVALID_REQUEST: &str = "invalid_request";
@@ -260,8 +259,7 @@ enum AgyAutoCompactPatch {
     Percent(i64),
 }
 
-/// Validates `{ action: "patch", patch: { ... } }` and applies it atomically
-/// when no host-side effect requires the Node host.
+/// Validates `{ action: "patch", patch: { ... } }` and applies it atomically.
 pub(super) fn handle_patch(
     profile: &Path,
     raw: &Value,
@@ -274,8 +272,7 @@ pub(super) fn handle_patch(
     let raw_patch = data.get("patch").ok_or(INVALID_REQUEST)?;
     let validated = validate_patch(raw_patch)?;
 
-    // Check host side-effect delegation BEFORE preparing or writing disk.
-    check_patch_side_effects(profile, raw, snapshot, &validated)?;
+    let purge_drafts = check_patch_side_effects(profile, raw, snapshot, &validated)?;
 
     let (mut next_raw, mut next_snap) = prepare_raw_for_write(profile, raw, snapshot)?;
     apply_validated_patch(&mut next_raw, &mut next_snap, &validated);
@@ -289,6 +286,9 @@ pub(super) fn handle_patch(
 
     let next_raw_val = Value::Object(next_raw);
     write_settings_json(profile, &next_raw_val)?;
+    if purge_drafts {
+        purge_drafts_store(profile)?;
+    }
 
     let response = build_patch_response(&next_snap);
     let next_snap_val = Value::Object(next_snap);
@@ -1163,122 +1163,63 @@ fn validate_onboarding(raw: &Map<String, Value>) -> Result<Map<String, Value>, &
     Ok(out)
 }
 
-fn onboarding_selected(obj: Option<&Map<String, Value>>) -> bool {
-    let Some(obj) = obj else {
-        return true;
-    };
-    if obj.get("done").and_then(Value::as_bool) == Some(true) {
-        return true;
-    }
-    matches!(
-        obj.get("step").and_then(Value::as_str),
-        Some("sign-in" | "agents")
-    )
-}
+const DRAFTS_FILES: &[&str] = &["composer-drafts.json", "composer-drafts.json.tmp"];
 
-fn path_present_or_unknown(path: &Path) -> bool {
-    match fs::symlink_metadata(path) {
-        Ok(_) => true,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => false,
-        Err(_) => true,
-    }
-}
-
-/// Checks whether `state/sessions.json` has any active (non-archived, non-subagent)
-/// session waiting on a quota limit reset (`lastTurn.continuesAt`), returning
-/// `Err(NEEDS_HOST)` on corrupt/unreadable session state.
-fn has_active_limit_continuation_session(profile: &Path) -> Result<bool, &'static str> {
-    let Some(doc) = read_state_json(profile, "sessions.json")? else {
-        return Ok(false);
-    };
-    let obj = doc.as_object().ok_or(NEEDS_HOST)?;
-    if super::json_i64_opt(obj.get("version")) != Some(1) {
-        return Err(NEEDS_HOST);
-    }
-    let sessions = obj
-        .get("sessions")
-        .and_then(Value::as_array)
-        .ok_or(NEEDS_HOST)?;
-
-    let mut parent_of: HashMap<&str, Option<&str>> = HashMap::with_capacity(sessions.len());
-    let mut directly_archived: HashSet<&str> = HashSet::new();
-    for item in sessions {
-        let Some(rec) = item.as_object() else {
-            continue;
-        };
-        let Some(id) = rec.get("id").and_then(Value::as_str) else {
-            continue;
-        };
-        parent_of.insert(id, rec.get("parentId").and_then(Value::as_str));
-        if rec.get("archivedAt").is_some_and(|v| !v.is_null()) {
-            directly_archived.insert(id);
-        }
-    }
-
-    let is_archived = |id: &str| -> bool {
-        let mut cur = Some(id);
-        let mut hops = 0usize;
-        while let Some(sid) = cur {
-            if directly_archived.contains(sid) {
-                return true;
+fn check_drafts_purge_safety(profile: &Path) -> Result<(), &'static str> {
+    for name in DRAFTS_FILES {
+        match fs::symlink_metadata(profile.join(name)) {
+            Ok(meta) => {
+                if !is_regular_single_link_file(&meta) {
+                    return Err("operation_restricted");
+                }
             }
-            hops += 1;
-            if hops > 128 {
-                break;
-            }
-            cur = parent_of.get(sid).copied().flatten();
-        }
-        false
-    };
-
-    for item in sessions {
-        let Some(rec) = item.as_object() else {
-            continue;
-        };
-        let Some(id) = rec.get("id").and_then(Value::as_str) else {
-            continue;
-        };
-        if is_archived(id) {
-            continue;
-        }
-        if rec.get("origin").and_then(Value::as_str) == Some("subagent") {
-            continue;
-        }
-        if rec
-            .get("lastTurn")
-            .and_then(Value::as_object)
-            .is_some_and(|lt| lt.get("continuesAt").is_some_and(|v| !v.is_null()))
-        {
-            return Ok(true);
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return Err(REQUEST_FAILED),
         }
     }
-    Ok(false)
+    Ok(())
 }
 
-/// Delegates patches that trigger real host-side listeners, disk purges,
-/// or background wake schedule changes, while validating local disk invariants
-/// directly when safe.
+fn purge_drafts_store(profile: &Path) -> Result<(), &'static str> {
+    for name in DRAFTS_FILES {
+        let target = profile.join(name);
+        match fs::symlink_metadata(&target) {
+            Ok(meta) => {
+                if !is_regular_single_link_file(&meta) {
+                    return Err("operation_restricted");
+                }
+                if let Err(err) = fs::remove_file(&target)
+                    && err.kind() != io::ErrorKind::NotFound
+                {
+                    return Err(REQUEST_FAILED);
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return Err(REQUEST_FAILED),
+        }
+    }
+    Ok(())
+}
+
+/// Validates local disk invariants before committing a patch and reports
+/// whether persisted composer drafts must be purged after saving.
 fn check_patch_side_effects(
     profile: &Path,
     raw: &Value,
     snapshot: &Value,
     validated: &ValidatedPatch,
-) -> Result<(), &'static str> {
+) -> Result<bool, &'static str> {
+    let mut purge_drafts = false;
     if let Some(general) = validated.sections.get("general").and_then(Value::as_object) {
-        // Changing restoreLastSession triggers DraftsService.purgeForDisable()
-        // in the Node host when a persisted drafts file exists; if no drafts
-        // file exists on disk, we can commit and clear lastSession/lastSplit
-        // directly in Rust.
+        // Mirror DraftsService.purgeForDisable() when restoreLastSession toggles.
         if let Some(next_restore) = general.get("restoreLastSession").and_then(Value::as_bool) {
             let prev_restore = snapshot
                 .pointer("/general/restoreLastSession")
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
-            if next_restore != prev_restore
-                && (path_present_or_unknown(&profile.join("composer-drafts.json"))
-                    || path_present_or_unknown(&profile.join("composer-drafts.json.tmp")))
-            {
-                return Err(NEEDS_HOST);
+            if next_restore != prev_restore {
+                check_drafts_purge_safety(profile)?;
+                purge_drafts = true;
             }
         }
 
@@ -1291,119 +1232,9 @@ fn check_patch_side_effects(
         {
             assert_safe_scratch_root_on_disk(profile, scratch_root, true)?;
         }
-
-        // Changing continueAfterLimit when an active session is waiting at a
-        // quota limit can change the background continuation wake schedule.
-        if let Some(next_cont) = general.get("continueAfterLimit").and_then(Value::as_bool) {
-            let prev_cont = snapshot
-                .pointer("/general/continueAfterLimit")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            if next_cont != prev_cont && has_active_limit_continuation_session(profile)? {
-                return Err(NEEDS_HOST);
-            }
-        }
     }
 
-    // Enabling or disabling CLI agents affects the host CLI listener.
-    if let Some(next_cli) = validated
-        .sections
-        .get("cli")
-        .and_then(|v| v.pointer("/agents/enabled"))
-        .and_then(Value::as_bool)
-    {
-        let prev_cli = snapshot
-            .pointer("/cli/agents/enabled")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        if next_cli || prev_cli {
-            return Err(NEEDS_HOST);
-        }
-    }
-
-    // Toggling Kettu Cloud notifies AccountService/Sync/Webhooks when an account
-    // is signed in; without a signed-in account or active hosting, local write suffices.
-    if let Some(next_cloud) = validated
-        .sections
-        .get("cloud")
-        .and_then(|v| v.get("enabled"))
-        .and_then(Value::as_bool)
-    {
-        let prev_cloud = snapshot
-            .pointer("/cloud/enabled")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
-        if next_cloud != prev_cloud
-            && path_present_or_unknown(&profile.join("remote").join("account.json"))
-        {
-            return Err(NEEDS_HOST);
-        }
-    }
-
-    // Turning usage.fromComputer on starts external CLI log scanning in Node.
-    // Turning it off while Node is stopped has no live scanner to stop.
-    if let Some(next_from_computer) = validated
-        .sections
-        .get("usage")
-        .and_then(|v| v.get("fromComputer"))
-        .and_then(Value::as_bool)
-    {
-        let prev_from_computer = snapshot
-            .pointer("/usage/fromComputer")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        if next_from_computer && !prev_from_computer {
-            return Err(NEEDS_HOST);
-        }
-    }
-
-    // Changing atLimit rules when an active session is waiting at a quota limit
-    // can affect background continuation wake.
-    if let Some(at_limit_patch) = &validated.at_limit
-        && !at_limit_patch.is_empty()
-    {
-        let prev_at_limit = snapshot.get("atLimit").and_then(Value::as_object);
-        let changed = at_limit_patch.iter().any(|(id, rule)| {
-            if rule.is_null() {
-                prev_at_limit.is_some_and(|m| m.contains_key(id))
-            } else {
-                prev_at_limit.and_then(|m| m.get(id)) != Some(rule)
-            }
-        });
-        if changed && has_active_limit_continuation_session(profile)? {
-            return Err(NEEDS_HOST);
-        }
-    }
-
-    // Completing onboarding / entering sign-in when an account already exists on
-    // disk activates cloud_effective for sync/webhooks in background.rs.
-    if let Some(ob_patch) = validated
-        .sections
-        .get("onboarding")
-        .and_then(Value::as_object)
-    {
-        let prev_ob = snapshot.get("onboarding").and_then(Value::as_object);
-        let mut merged_ob = prev_ob.cloned().unwrap_or_default();
-        for (k, v) in ob_patch {
-            merged_ob.insert(k.clone(), v.clone());
-        }
-        let cloud_enabled = validated
-            .sections
-            .get("cloud")
-            .and_then(|v| v.get("enabled"))
-            .and_then(Value::as_bool)
-            .or_else(|| snapshot.pointer("/cloud/enabled").and_then(Value::as_bool))
-            .unwrap_or(true);
-        if !onboarding_selected(prev_ob)
-            && onboarding_selected(Some(&merged_ob))
-            && cloud_enabled
-            && path_present_or_unknown(&profile.join("remote").join("account.json"))
-        {
-            return Err(NEEDS_HOST);
-        }
-    }
-
-    Ok(())
+    Ok(purge_drafts)
 }
 
 fn ensure_object<'a>(map: &'a mut Map<String, Value>, key: &str) -> &'a mut Map<String, Value> {

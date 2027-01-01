@@ -1191,8 +1191,7 @@ fn add_icon_map(
 }
 
 /// Projects the full native GPUI `wire.rs::Manifest` and its indexed resource
-/// reference table (`ThemeAssets`). Always emits `generation: 1` so any later
-/// Node-host handoff stays in lockstep with `LiveThemes::generation = 1`.
+/// reference table (`ThemeAssets`).
 pub(super) fn project_native_themes(
     profile: &Path,
     store: &LoadedThemeStore,
@@ -1200,26 +1199,41 @@ pub(super) fn project_native_themes(
     locale: &str,
     icon_names: &[String],
     preview_id: Option<&str>,
+    safe_mode_reason: Option<&str>,
 ) -> Result<(Value, ThemeAssets), &'static str> {
     let mut assets = ThemeAssets::default();
     let installed_ids = store.installed_ids();
     let preview = preview_id.is_some();
+    let safe_active = !preview && safe_mode_reason.is_some();
 
     let appearance_chosen = appearance
         .and_then(|a| a.get("colorTheme"))
         .and_then(Value::as_str)
         .filter(|id| is_theme_id(id))
         .unwrap_or(BUILTIN_THEME_ID);
-    let chosen = preview_id.unwrap_or(appearance_chosen);
-    let fallback = !preview && chosen != BUILTIN_THEME_ID && !installed_ids.contains(chosen);
-    let owner = if fallback { BUILTIN_THEME_ID } else { chosen };
-    let theme = if fallback {
+    let chosen = if safe_active {
+        BUILTIN_THEME_ID
+    } else {
+        preview_id.unwrap_or(appearance_chosen)
+    };
+    let fallback =
+        !preview && !safe_active && chosen != BUILTIN_THEME_ID && !installed_ids.contains(chosen);
+    let owner = if fallback || safe_active {
+        BUILTIN_THEME_ID
+    } else {
+        chosen
+    };
+    let theme = if fallback || safe_active {
         None
     } else {
         store.effective_theme(owner, true)
     };
 
-    let mix = read_theme_mix(if preview { None } else { appearance });
+    let mix = read_theme_mix(if preview || safe_active {
+        None
+    } else {
+        appearance
+    });
     let (bg_owner, bg_tweaks) = resolve_mix_owner(chosen, &mix.backgrounds, &installed_ids);
     let bg_theme = store.effective_theme(bg_owner, bg_tweaks);
     let (sound_owner, sound_tweaks) = resolve_mix_owner(chosen, &mix.sounds, &installed_ids);
@@ -1447,7 +1461,6 @@ pub(super) fn project_native_themes(
                 Value::Array(mode_issues.iter().take(6).map(|i| i.to_json()).collect()),
             );
             out.insert("contrastCount".into(), Value::from(mode_issues.len()));
-            // Darken-overlay calculation delegates to Node when triggered via themeEdit(darken).
             let darken_regions: Vec<Value> = if !mode_issues.is_empty() {
                 if let Some(l) = layers.as_ref() {
                     ThemeBackgroundRegion::ALL
@@ -1512,7 +1525,7 @@ pub(super) fn project_native_themes(
         .map(|m| Value::String(m.as_str().to_owned()))
         .unwrap_or(Value::Null);
 
-    let manifest = json!({
+    let mut manifest = json!({
         "generation": 1,
         "chosen": chosen,
         "mix": mix.to_json(),
@@ -1529,6 +1542,15 @@ pub(super) fn project_native_themes(
         "assetCount": assets.len(),
         "unsupported": assets.unsupported,
     });
+    if let Some(reason) = safe_mode_reason
+        && !preview
+        && let Some(obj) = manifest.as_object_mut()
+    {
+        obj.insert(
+            "safeMode".into(),
+            json!({ "active": true, "reason": reason }),
+        );
+    }
 
     Ok((manifest, assets))
 }

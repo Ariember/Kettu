@@ -1,10 +1,8 @@
 //! Local desktop `settings` service dispatcher.
 //!
-//! Handles common read/write settings actions directly in Rust against the
-//! profile's `settings.json` (and `browser-visits.json`), returning
-//! `Err("needs_host")` before any mutation when credentials or live host side
-//! effects require the Node service, and returning safe static error codes on
-//! validation or I/O errors so failed writes are never double-executed.
+//! Handles desktop settings read/write actions directly in Rust against the
+//! profile's `settings.json` (and `browser-visits.json`), returning safe static
+//! domain error codes on validation, permission, or persistence errors.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
@@ -17,7 +15,7 @@ use super::developer::{handle_pick_developer_path, handle_set_scratch_root};
 use super::diagnostics::handle_diagnostics;
 use super::git_tools::handle_git_tools;
 use super::patch::handle_patch;
-use super::persist::{prepare_raw_for_write, write_settings_json};
+use super::persist::{REQUEST_FAILED, prepare_raw_for_write, write_settings_json};
 use super::proxy::{handle_proxy_read, handle_proxy_write};
 use super::site_visits::handle_site_visits;
 use super::sites::{handle_brought_sites, handle_browser_sites};
@@ -25,8 +23,8 @@ use super::system_name::handle_system_name;
 use super::themes::{handle_theme_action, is_theme_action};
 use super::workspaces::{handle_workspace_action, is_workspace_action};
 use super::{
-    MAX_LAST_SESSION_CHARS, NEEDS_HOST, is_regular_single_link_file, is_symlink_or_reparse,
-    json_i64_opt, parse_saved_board_view, parse_saved_split, parse_saved_terminal_dock, utf16_len,
+    MAX_LAST_SESSION_CHARS, is_regular_single_link_file, is_symlink_or_reparse, json_i64_opt,
+    parse_saved_board_view, parse_saved_split, parse_saved_terminal_dock, utf16_len,
     validate_host_filter,
 };
 
@@ -40,12 +38,10 @@ const MAX_STATE_JSON_BYTES: u64 = 32 * 1024 * 1024;
 ///   `settings.json` (`siteVisits`), or `Some((next_raw, next_snapshot))` when
 ///   `settings.json` was updated.
 ///
-/// Returns `Err("needs_host")` only before any disk write when Node host
-/// ownership, credentials, or live side effects are required. Returns a
-/// `SafeErrorCode` (`"invalid_request"`, `"unexpected_field"`,
-/// `"operation_restricted"`, `"not_found"`, `"conflict"`,
-/// `"project_unavailable"`, `"request_failed"`) on validation or persistence
-/// errors so the caller never replays failed actions.
+/// Returns a `SafeErrorCode` (`"invalid_request"`, `"unexpected_field"`,
+/// `"unsupported_op"`, `"operation_restricted"`, `"not_found"`, `"conflict"`,
+/// `"project_unavailable"`, `"request_failed"`) on validation, policy, or
+/// persistence errors.
 pub fn service(
     profile: &Path,
     raw: &Value,
@@ -59,6 +55,22 @@ pub fn service(
         .get("action")
         .and_then(Value::as_str)
         .ok_or("invalid_request")?;
+
+    if super::agent_sources::handles(action) {
+        return super::agent_sources::service(profile, raw, snapshot, data);
+    }
+    if super::agent_prefs::handles(action) {
+        return super::agent_prefs::service(profile, raw, snapshot, data);
+    }
+    if super::agent_profile::handles(action) {
+        return super::agent_profile::service(profile, raw, snapshot, data);
+    }
+    if super::agent_paths::handles(action) {
+        return super::agent_paths::service(profile, raw, snapshot, data);
+    }
+    if super::agent_update::handles(action) {
+        return super::agent_update::service(profile, raw, snapshot, data);
+    }
 
     if is_workspace_action(action) {
         return handle_workspace_action(profile, raw, snapshot, action, obj);
@@ -96,7 +108,7 @@ pub fn service(
         "browserProxy" => handle_proxy_read(raw, obj, true),
         "setNetworkProxy" => handle_proxy_write(profile, raw, snapshot, obj, false),
         "setBrowserProxy" => handle_proxy_write(profile, raw, snapshot, obj, true),
-        _ => Err(NEEDS_HOST),
+        _ => Err("unsupported_op"),
     }
 }
 
@@ -440,7 +452,7 @@ fn handle_desktop_folders(
     if data.len() != 1 {
         return Err("unexpected_field");
     }
-    let profile_str = profile.to_str().ok_or(NEEDS_HOST)?;
+    let profile_str = profile.to_str().ok_or(REQUEST_FAILED)?;
     let scratch_root = raw
         .pointer("/desktopPreferences/scratchRoot")
         .cloned()
@@ -471,61 +483,70 @@ pub(super) fn read_state_json(
     match fs::symlink_metadata(&state_dir) {
         Ok(meta) => {
             if is_symlink_or_reparse(&meta) || !meta.is_dir() {
-                return Err(NEEDS_HOST);
+                return Err("operation_restricted");
             }
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(NEEDS_HOST),
+        Err(_) => return Err(REQUEST_FAILED),
     }
     let path = state_dir.join(file_name);
     let lmeta = match fs::symlink_metadata(&path) {
         Ok(meta) => meta,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(NEEDS_HOST),
+        Err(_) => return Err(REQUEST_FAILED),
     };
-    if !is_regular_single_link_file(&lmeta) || lmeta.len() > MAX_STATE_JSON_BYTES {
-        return Err(NEEDS_HOST);
+    if !is_regular_single_link_file(&lmeta) {
+        return Err("operation_restricted");
+    }
+    if lmeta.len() > MAX_STATE_JSON_BYTES {
+        return Err(REQUEST_FAILED);
     }
     let file = match File::open(&path) {
         Ok(f) => f,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(NEEDS_HOST),
+        Err(_) => return Err(REQUEST_FAILED),
     };
-    let fmeta = file.metadata().map_err(|_| NEEDS_HOST)?;
-    if !is_regular_single_link_file(&fmeta) || fmeta.len() > MAX_STATE_JSON_BYTES {
-        return Err(NEEDS_HOST);
+    let fmeta = file.metadata().map_err(|_| REQUEST_FAILED)?;
+    if !is_regular_single_link_file(&fmeta) {
+        return Err("operation_restricted");
+    }
+    if fmeta.len() > MAX_STATE_JSON_BYTES {
+        return Err(REQUEST_FAILED);
     }
     let mut bytes = Vec::with_capacity(fmeta.len().min(65_536) as usize);
     file.take(MAX_STATE_JSON_BYTES + 1)
         .read_to_end(&mut bytes)
-        .map_err(|_| NEEDS_HOST)?;
+        .map_err(|_| REQUEST_FAILED)?;
     if bytes.len() as u64 > MAX_STATE_JSON_BYTES {
-        return Err(NEEDS_HOST);
+        return Err(REQUEST_FAILED);
     }
-    let text = String::from_utf8(bytes).map_err(|_| NEEDS_HOST)?;
+    let text = String::from_utf8(bytes).map_err(|_| REQUEST_FAILED)?;
     let trimmed = text.strip_prefix('\u{feff}').unwrap_or(&text);
     serde_json::from_str(trimmed)
         .map(Some)
-        .map_err(|_| NEEDS_HOST)
+        .map_err(|_| REQUEST_FAILED)
 }
 
 fn load_listed_session_ids(profile: &Path) -> Result<HashSet<String>, &'static str> {
     let Some(doc) = read_state_json(profile, "sessions.json")? else {
         return Ok(HashSet::new());
     };
-    let obj = doc.as_object().ok_or(NEEDS_HOST)?;
+    let obj = doc.as_object().ok_or(REQUEST_FAILED)?;
     if json_i64_opt(obj.get("version")) != Some(1) {
-        return Err(NEEDS_HOST);
+        return Err(REQUEST_FAILED);
     }
     let arr = obj
         .get("sessions")
         .and_then(Value::as_array)
-        .ok_or(NEEDS_HOST)?;
+        .ok_or(REQUEST_FAILED)?;
 
     let mut by_id: HashMap<&str, &Map<String, Value>> = HashMap::with_capacity(arr.len());
     for item in arr {
-        let rec = item.as_object().ok_or(NEEDS_HOST)?;
-        let id = rec.get("id").and_then(Value::as_str).ok_or(NEEDS_HOST)?;
+        let rec = item.as_object().ok_or(REQUEST_FAILED)?;
+        let id = rec
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or(REQUEST_FAILED)?;
         by_id.insert(id, rec);
     }
 
@@ -601,21 +622,21 @@ fn resolve_registered_project(profile: &Path, requested: &str) -> Result<String,
     let Some(doc) = read_state_json(profile, "projects.json")? else {
         return Err("project_unavailable");
     };
-    let obj = doc.as_object().ok_or(NEEDS_HOST)?;
+    let obj = doc.as_object().ok_or(REQUEST_FAILED)?;
     if json_i64_opt(obj.get("version")) != Some(1) {
-        return Err(NEEDS_HOST);
+        return Err(REQUEST_FAILED);
     }
     let arr = obj
         .get("projects")
         .and_then(Value::as_array)
-        .ok_or(NEEDS_HOST)?;
+        .ok_or(REQUEST_FAILED)?;
     for item in arr {
-        let rec = item.as_object().ok_or(NEEDS_HOST)?;
+        let rec = item.as_object().ok_or(REQUEST_FAILED)?;
         if rec.get("archivedAt").is_some_and(|v| !v.is_null()) {
             continue;
         }
         let Some(path) = rec.get("path").and_then(Value::as_str) else {
-            return Err(NEEDS_HOST);
+            return Err(REQUEST_FAILED);
         };
         if path == requested {
             if fs::metadata(path).is_ok_and(|meta| meta.is_dir()) {

@@ -70,7 +70,7 @@ fn fields(value: &Value) -> ResultOf<&Map<String, Value>> {
     let mut patch = json!({});
     for (key, value) in fields {
         if !FIELDS.contains(&key.as_str()) {
-            return Err(NEEDS_HOST);
+            return Err("sync");
         }
         let (s, k) = key.split_once('.').ok_or("sync")?;
         patch[s][k] = value.clone();
@@ -93,15 +93,18 @@ pub(super) fn exchange(
     let key = DomainKey::new(&binding.key, DOMAIN)?;
     let prior = &binding.state["items"][INDEX];
     let base = &prior["record"]["value"];
-    if !prior.is_null()
-        && (prior["pendingUpload"] == true
-            || prior["record"]["deleted"] != false
+    if !prior.is_null() {
+        if prior["pendingUpload"] == true {
+            return Err("conflict");
+        }
+        if prior["record"]["deleted"] != false
             || prior["record"]["domain"] != DOMAIN
             || prior["record"]["itemId"] != ID
             || prior["record"]["checksum"] != checksum(base)?
-            || !prior["etag"].as_str().is_some_and(valid_etag))
-    {
-        return Err(NEEDS_HOST);
+            || !prior["etag"].as_str().is_some_and(valid_etag)
+        {
+            return Err("storage");
+        }
     }
     let mut result = ResultItem::default();
     let mut entry = prior.clone();

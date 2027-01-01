@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 use rusqlite::types::ValueRef;
 use serde_json::{Map, Value};
 
-use super::super::contract::normalize_local_path;
+use crate::desktop::account::store::is_symlink_or_reparse;
+
+use super::antigravity::decode_workspace_uri;
 use super::sqlite::{sqlite_tables, with_readonly_sqlite};
 use super::{
     DiskSessionRecord, MAX_REPLICA_TEXT_CHARS, MAX_REPLICA_TURNS, MAX_SCAN_FILES_PER_TARGET,
@@ -269,9 +271,7 @@ fn read_cursor_store_db(
     let updated_at_ms = meta_ref
         .and_then(|m| parse_timestamp_ms(m.get("updatedAt")))
         .or(mtime_ms);
-    let cwd = raw_cwd
-        .map(|c| normalize_local_path(c, is_windows))
-        .filter(|s| !s.is_empty());
+    let cwd = raw_cwd.and_then(|c| decode_workspace_uri(c, is_windows));
 
     Some(DiskSessionRecord {
         native_session_id: session_id,
@@ -339,6 +339,22 @@ pub(super) fn parse_cursor_jsonl_line(line: &str) -> Option<ParsedLine> {
     })
 }
 
+fn real_file_inside(root: &Path, candidate: &Path) -> bool {
+    let Ok(lmeta) = fs::symlink_metadata(candidate) else {
+        return false;
+    };
+    if is_symlink_or_reparse(&lmeta) || !lmeta.is_file() {
+        return false;
+    }
+    let Ok(canon_root) = fs::canonicalize(root) else {
+        return false;
+    };
+    let Ok(canon_file) = fs::canonicalize(candidate) else {
+        return false;
+    };
+    canon_file.starts_with(&canon_root)
+}
+
 fn discover_cursor_sources(config_dir: &str) -> Vec<CursorSource> {
     let base = Path::new(config_dir);
     let mut out = Vec::new();
@@ -366,7 +382,7 @@ fn discover_cursor_sources(config_dir: &str) -> Vec<CursorSource> {
                     continue;
                 }
                 let db_file = sess_path.join("store.db");
-                if fs::metadata(&db_file).is_ok_and(|m| m.is_file()) {
+                if real_file_inside(&chats_dir, &db_file) {
                     out.push(CursorSource::Db {
                         file: db_file,
                         fallback_id: sess.file_name().to_string_lossy().into_owned(),
@@ -396,7 +412,7 @@ fn discover_cursor_sources(config_dir: &str) -> Vec<CursorSource> {
                     break;
                 }
                 let file_path = entry.path();
-                if !fs::metadata(&file_path).is_ok_and(|m| m.is_file()) {
+                if !real_file_inside(&projects_dir, &file_path) {
                     continue;
                 }
                 let name = entry.file_name().to_string_lossy().into_owned();

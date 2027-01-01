@@ -3,8 +3,7 @@
 //! Mirrors the symlink/hardlink checks in `native/desktop/preview/live-settings.ts`
 //! and the atomic sibling-temp + fsync + retry-rename writer in
 //! `native/host-kernel/src/state_file.rs`. Any I/O or link-safety failure during
-//! persistence returns `Err("request_failed")` (never `Err("needs_host")`) so a
-//! write error is never re-executed by the Node host.
+//! persistence returns `Err("request_failed")` or `Err("operation_restricted")`.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -15,10 +14,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value};
 
-use super::{
-    NEEDS_HOST, SETTINGS_FILE_NAME, is_regular_single_link_file, is_symlink_or_reparse,
-    json_i64_opt,
-};
+use super::{SETTINGS_FILE_NAME, is_regular_single_link_file, is_symlink_or_reparse, json_i64_opt};
 
 pub(super) const REQUEST_FAILED: &str = "request_failed";
 
@@ -26,38 +22,27 @@ const RENAME_RETRIES: u32 = 5;
 const RENAME_RETRY_BASE: Duration = Duration::from_millis(20);
 
 /// Validates the profile directory and cached `(raw, snapshot)` state BEFORE
-/// attempting any disk mutation. Returns `Err("needs_host")` if the cached
-/// state or profile directory cannot be safely owned locally.
+/// attempting any disk mutation.
 pub(super) fn prepare_raw_for_write(
     profile: &Path,
     raw: &Value,
     snapshot: &Value,
 ) -> Result<(Map<String, Value>, Map<String, Value>), &'static str> {
     if profile.as_os_str().is_empty() || profile.to_str().is_some_and(|s| s.contains('\0')) {
-        return Err(NEEDS_HOST);
+        return Err("invalid_request");
     }
     match fs::symlink_metadata(profile) {
         Ok(meta) => {
             if is_symlink_or_reparse(&meta) || !meta.is_dir() {
-                return Err(NEEDS_HOST);
+                return Err("operation_restricted");
             }
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(_) => return Err(NEEDS_HOST),
+        Err(_) => return Err(REQUEST_FAILED),
     }
 
-    let raw_obj = raw.as_object().ok_or(NEEDS_HOST)?;
-    let snap_obj = snapshot.as_object().ok_or(NEEDS_HOST)?;
-
-    // Active remote hosting requires the live Node host to stay in control.
-    if raw_obj
-        .get("hosting")
-        .and_then(|h| h.get("enabled"))
-        .and_then(Value::as_bool)
-        == Some(true)
-    {
-        return Err(NEEDS_HOST);
-    }
+    let raw_obj = raw.as_object().ok_or(REQUEST_FAILED)?;
+    let snap_obj = snapshot.as_object().ok_or(REQUEST_FAILED)?;
 
     let mut next_raw = if raw_obj.is_empty() {
         // Fresh profile without settings.json on disk yet: preserve the initial
@@ -82,7 +67,7 @@ pub(super) fn prepare_raw_for_write(
         map
     } else {
         if json_i64_opt(raw_obj.get("version")) != Some(1) {
-            return Err(NEEDS_HOST);
+            return Err(REQUEST_FAILED);
         }
         let mut map = raw_obj.clone();
         // Preserve legacy pre-onboarding behavior (done: true) when rewriting
@@ -134,7 +119,6 @@ pub(super) fn check_writable_file(path: &Path) -> Result<(), &'static str> {
 }
 
 /// Atomically persists `<profile>/settings.json` with a trailing newline.
-/// Never returns `Err("needs_host")`.
 pub(super) fn write_settings_json(profile: &Path, raw: &Value) -> Result<(), &'static str> {
     let mut text = serde_json::to_string(raw).map_err(|_| REQUEST_FAILED)?;
     text.push('\n');
@@ -144,7 +128,6 @@ pub(super) fn write_settings_json(profile: &Path, raw: &Value) -> Result<(), &'s
 
 /// Atomically writes `bytes` to `target` using a unique sibling temporary file,
 /// `0o600` mode on Unix, `sync_all`, and Windows-safe retry rename.
-/// Never returns `Err("needs_host")`.
 pub(super) fn write_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), &'static str> {
     let Some(parent) = target.parent() else {
         return Err(REQUEST_FAILED);

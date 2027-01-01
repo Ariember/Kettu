@@ -719,7 +719,7 @@ fn missing_profile_reads_cleanly_without_creating_files() {
     assert!(events.is_empty());
     assert!(!dir.star_exists());
 
-    // Empty profile path fails closed without falling back to needs_host.
+    // Empty profile path fails closed with an error.
     assert_eq!(
         star.service(Path::new(""), &req("status")),
         Err(REQUEST_FAILED)

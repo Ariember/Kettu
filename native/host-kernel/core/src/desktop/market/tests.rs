@@ -151,16 +151,23 @@ fn top_level_validation_and_cloud_gates() {
             .as_array()
             .is_some_and(|s| s.iter().any(|item| item["name"] == "kettu-artifacts"))
     );
-    // Remote hosting still delegates overview to Node.
+    // Remote hosting still renders read-only overview cleanly while blocking mutations.
     let hosted = json!({
         "version": 1,
         "cloud": { "enabled": false, "marketplaceCatalog": false },
         "hosting": { "enabled": true }
     });
     write_json(&profile.join("settings.json"), &hosted);
+    let hosted_ov = service(profile, &hosted, &json!({ "action": "overview" }))
+        .expect("read-only hosted overview");
+    assert_eq!(hosted_ov["action"], "overview");
     assert_eq!(
-        service(profile, &hosted, &json!({ "action": "overview" })),
-        Err("needs_host")
+        service(
+            profile,
+            &hosted,
+            &json!({ "action": "updateExternalMcp", "enabled": true, "port": 4568 })
+        ),
+        Err("operation_restricted")
     );
     write_json(&profile.join("settings.json"), &raw);
     assert_eq!(
@@ -211,13 +218,18 @@ fn top_level_validation_and_cloud_gates() {
         ),
         Err("invalid_request")
     );
+    let (ext_reply, ext_next) = service_with_raw(
+        profile,
+        &raw,
+        &json!({ "action": "updateExternalMcp", "enabled": true, "port": 4568 }),
+    )
+    .expect("updateExternalMcp persists locally");
+    assert_eq!(ext_reply["action"], "updateExternalMcp");
+    assert_eq!(ext_reply["settings"]["enabled"], true);
+    assert_eq!(ext_reply["settings"]["port"], 4568);
     assert_eq!(
-        service(
-            profile,
-            &raw,
-            &json!({ "action": "updateExternalMcp", "enabled": true, "port": 4568 })
-        ),
-        Err("needs_host")
+        ext_next.unwrap()["mcp"]["kettu"]["external"]["port"],
+        json!(4568)
     );
 }
 
@@ -438,27 +450,33 @@ fn safe_skill_and_builtin_edits_persist_atomically_and_respect_guards() {
     );
     assert_eq!(disk["mcp"]["kettu"]["off"], json!(["codex"]));
 
-    // Active terminal skill sync fails closed with `needs_host` BEFORE mutating disk.
+    // Active terminal skill sync reconciles locally when skills toggle.
+    let term_dir = tmp.path().join("claude-term-skills");
+    fs::create_dir_all(&term_dir).unwrap();
     write_json(
         &profile.join("state").join("skill-terminal.json"),
         &json!({
             "version": 1,
             "agents": {
-                "claude-code": { "on": true, "dir": "/tmp/claude/skills", "links": {}, "since": 1 }
+                "claude-code": {
+                    "on": true,
+                    "dir": term_dir.to_string_lossy(),
+                    "links": {},
+                    "since": 1
+                }
             }
         }),
     );
-    assert_eq!(
-        service(
-            profile,
-            &raw,
-            &json!({ "action": "skills.setEnabled", "skillId": "anthropics/skills:pdf", "enabled": false })
-        ),
-        Err("needs_host")
-    );
+    let toggled = service(
+        profile,
+        &raw,
+        &json!({ "action": "skills.setEnabled", "skillId": "anthropics/skills:pdf", "enabled": false }),
+    )
+    .expect("toggle with active terminal sync");
+    assert_eq!(toggled["enabled"], false);
     let disk_after: Value =
         serde_json::from_str(&fs::read_to_string(profile.join("settings.json")).unwrap()).unwrap();
-    assert_eq!(disk_after["marketplace"]["skills"][0]["on"], true);
+    assert_eq!(disk_after["marketplace"]["skills"][0]["on"], false);
 }
 
 #[test]
@@ -582,12 +600,11 @@ fn servers_calls_and_uninstall_and_avatars_state() {
         })
     );
 
-    // Staging directory in avatar-packs fails closed to `needs_host`.
+    // Staging directory in avatar-packs is skipped cleanly when listing installed packs.
     fs::create_dir_all(profile.join("avatar-packs").join(".staging-abc")).unwrap();
-    assert_eq!(
-        service(profile, &raw, &json!({ "action": "avatars.state" })),
-        Err("needs_host")
-    );
+    let avatars_with_staging =
+        service(profile, &raw, &json!({ "action": "avatars.state" })).expect("skip staging dir");
+    assert_eq!(avatars_with_staging["packs"].as_array().unwrap().len(), 1);
 }
 
 #[test]
@@ -627,7 +644,7 @@ fn nativeext_guards_preserve_remote_desktop_and_dynamic_island_rules() {
                 "pluginId": "sh.kettu.remote-desktop"
             })
         ),
-        Err("needs_host")
+        Err("unsupported_op")
     );
     assert_eq!(
         service(
@@ -651,7 +668,7 @@ fn nativeext_guards_preserve_remote_desktop_and_dynamic_island_rules() {
                 "islandStyle": "pill"
             })
         ),
-        Err("needs_host")
+        Err("unsupported_op")
     );
 }
 
@@ -715,21 +732,25 @@ fn catalog_skill_detail_version_checks_and_terminal_fail_closed() {
     assert_eq!(detail["version"], "deadbee");
     assert_eq!(detail["license"], "Apache-2.0");
 
-    // Legacy v1 `market-skills.json` fails closed to `needs_host` for migration.
+    // Legacy v1 `market-skills.json` migrates in-memory cleanly.
     write_json(
         &profile.join("state").join("market-skills.json"),
-        &json!({ "version": 1, "skills": [] }),
+        &json!({
+            "version": 1,
+            "dir": "copy-1",
+            "skills": [{ "name": "xlsx", "description": "Legacy v1 xlsx skill." }]
+        }),
     );
-    assert_eq!(
-        service(
-            profile,
-            &raw,
-            &json!({ "action": "skills.detail", "kind": "catalog", "id": "anthropics/skills:xlsx" })
-        ),
-        Err("needs_host")
-    );
+    let v1_detail = service(
+        profile,
+        &raw,
+        &json!({ "action": "skills.detail", "kind": "catalog", "id": "anthropics/skills:xlsx" }),
+    )
+    .expect("v1 migrated skill detail");
+    assert_eq!(v1_detail["missing"], false);
+    assert_eq!(v1_detail["name"], "xlsx");
 
-    // Cold `skills.listTerminal` returns inactive rows, and active sync fails closed.
+    // Cold `skills.listTerminal` returns inactive rows.
     let rows = service(profile, &raw, &json!({ "action": "skills.listTerminal" }))
         .expect("cold listTerminal");
     let arr = rows["rows"].as_array().unwrap();
@@ -742,7 +763,7 @@ fn catalog_skill_detail_version_checks_and_terminal_fail_closed() {
             .any(|r| r["agentId"] == "codex" && r["on"] == false)
     );
 
-    // When `market-keys.json` exists, `servers.uninstall` delegates BEFORE mutating disk.
+    // Corrupt `market-keys.json` rejects uninstall BEFORE mutating disk.
     fs::write(profile.join("market-keys.json"), "{}").unwrap();
     assert_eq!(
         service(
@@ -750,13 +771,42 @@ fn catalog_skill_detail_version_checks_and_terminal_fail_closed() {
             &raw,
             &json!({ "action": "servers.uninstall", "serverId": "manual:srv-1", "confirm": true })
         ),
-        Err("needs_host")
+        Err("request_failed")
     );
     let disk: Value =
         serde_json::from_str(&fs::read_to_string(profile.join("settings.json")).unwrap()).unwrap();
     assert_eq!(disk["marketplace"]["mcp"].as_array().unwrap().len(), 2);
 
-    // Active remote hosting (`hosting.enabled == true`) blocks local mutations before writing.
+    // Valid `market-keys.json` is cleaned up alongside settings on uninstall.
+    write_json(
+        &profile.join("market-keys.json"),
+        &json!({
+            "version": 3,
+            "encrypted": false,
+            "contents": {
+                "values": { "manual:srv-1": { "API_KEY": "secret" } },
+                "oauth": {},
+                "agentEnv": {}
+            }
+        }),
+    );
+    let cleaned = service(
+        profile,
+        &raw,
+        &json!({ "action": "servers.uninstall", "serverId": "manual:srv-1", "confirm": true }),
+    )
+    .expect("uninstall cleans market-keys");
+    assert_eq!(cleaned["removed"], true);
+    let keys_after: Value =
+        serde_json::from_str(&fs::read_to_string(profile.join("market-keys.json")).unwrap())
+            .unwrap();
+    assert!(
+        keys_after["contents"]["values"]
+            .get("manual:srv-1")
+            .is_none()
+    );
+
+    // Active remote hosting (`hosting.enabled == true`) blocks local mutations with operation_restricted.
     let mut hosted = raw.clone();
     hosted["hosting"] = json!({ "enabled": true });
     write_json(&profile.join("settings.json"), &hosted);
@@ -766,7 +816,7 @@ fn catalog_skill_detail_version_checks_and_terminal_fail_closed() {
             &hosted,
             &json!({ "action": "skills.setEnabled", "skillId": "anthropics/skills:pdf", "enabled": false })
         ),
-        Err("needs_host")
+        Err("operation_restricted")
     );
 }
 
@@ -1247,7 +1297,7 @@ fn overview_and_discover_project_cached_catalog_skills_workflows_and_mcp_servers
     assert_eq!(codex["carry"], "full");
     assert!(codex["tokens"].as_u64().unwrap() > claude["tokens"].as_u64().unwrap());
 
-    // `discover` handles fresh cached reads locally, but delegates genuine refreshes & community.
+    // `discover` handles cached reads locally and rejects offline remote refreshes honestly.
     let disc_cat = service(
         profile,
         &raw,
@@ -1262,16 +1312,17 @@ fn overview_and_discover_project_cached_catalog_skills_workflows_and_mcp_servers
             &raw,
             &json!({ "action": "discover", "source": "catalog", "mode": "refresh" })
         ),
-        Err("needs_host")
+        Err("request_failed")
     );
-    assert_eq!(
-        service(
-            profile,
-            &raw,
-            &json!({ "action": "discover", "source": "all", "mode": "cached" })
-        ),
-        Err("needs_host")
-    );
+    let disc_all = service(
+        profile,
+        &raw,
+        &json!({ "action": "discover", "source": "all", "mode": "cached" }),
+    )
+    .expect("discover all cached");
+    assert_eq!(disc_all["started"], false);
+    assert_eq!(disc_all["remote"]["catalog"], "ready");
+    assert_eq!(disc_all["remote"]["skills"], "ready");
 }
 
 #[test]
@@ -1355,7 +1406,7 @@ fn builtin_skill_details_skills_state_and_builtin_mcp_edits() {
     assert_eq!(chunk["files"].as_array().unwrap().len(), 1);
     assert_eq!(chunk["hasMoreFiles"], false);
 
-    // `skills.state` offline vs refresh=true.
+    // `skills.state` offline vs refresh=true (sets errors.catalog=true without fabricating remote sync).
     let st = service(profile, &raw, &json!({ "action": "skills.state" })).expect("skills.state");
     assert_eq!(st["action"], "skills.state");
     assert_eq!(st["installed"].as_array().unwrap().len(), 2);
@@ -1366,14 +1417,14 @@ fn builtin_skill_details_skills_state_and_builtin_mcp_edits() {
             .iter()
             .any(|s| s["name"] == "kettu-browser" && s["disabledByGroup"] == true)
     );
-    assert_eq!(
-        service(
-            profile,
-            &raw,
-            &json!({ "action": "skills.state", "refresh": true })
-        ),
-        Err("needs_host")
-    );
+    let st_refresh = service(
+        profile,
+        &raw,
+        &json!({ "action": "skills.state", "refresh": true }),
+    )
+    .expect("skills.state refresh returns local state with catalog error flag");
+    assert_eq!(st_refresh["errors"]["catalog"], true);
+    assert_eq!(st_refresh["installed"].as_array().unwrap().len(), 2);
 
     // `editBuiltin` operations: group, tool (locked refusal & single-tool convergence), preset.
     assert_eq!(
@@ -1550,25 +1601,24 @@ fn mcp_detail_servers_detail_and_fail_closed_boundaries() {
     assert_eq!(inst_srv["status"]["lastUsedAgentId"], "claude-code");
     assert_eq!(inst_srv["status"]["lastUsedAt"], now - 4_000);
 
-    // Remote refresh and kettu-community servers stay on JS/Node host.
-    assert_eq!(
-        service(
-            profile,
-            &raw,
-            &json!({ "action": "servers.detail", "serverId": "com.figma.mcp/mcp", "refreshCatalog": true })
-        ),
-        Err("needs_host")
-    );
-    assert_eq!(
-        service(
-            profile,
-            &raw,
-            &json!({ "action": "servers.detail", "serverId": "kettu:abcdefgh23" })
-        ),
-        Err("needs_host")
-    );
+    // Refreshing cached server and missing kettu server return clean local detail shapes.
+    let refreshed_cat = service(
+        profile,
+        &raw,
+        &json!({ "action": "servers.detail", "serverId": "com.figma.mcp/mcp", "refreshCatalog": true }),
+    )
+    .expect("servers.detail cached fallback on refresh");
+    assert_eq!(refreshed_cat["kind"], "catalog");
 
-    // Pending tool diff requires Node's stateful `mcpdiff_` review handle -> fail closed.
+    let missing_kettu = service(
+        profile,
+        &raw,
+        &json!({ "action": "servers.detail", "serverId": "kettu:abcdefgh23" }),
+    )
+    .expect("missing kettu server detail");
+    assert_eq!(missing_kettu["kind"], "missing");
+
+    // Pending tool diff stages a real one-shot review handle and can be accepted locally!
     write_json(
         &profile.join("state").join("mcp-tools.json"),
         &json!({
@@ -1588,24 +1638,59 @@ fn mcp_detail_servers_detail_and_fail_closed_boundaries() {
             }
         }),
     );
+    let top_diff = service(
+        profile,
+        &raw,
+        &json!({ "action": "detail", "kind": "mcp", "id": "manual:srv-1" }),
+    )
+    .expect("top mcp detail with pending diff");
+    let mcp_handle = top_diff["detail"]["diffReviewHandle"]
+        .as_str()
+        .expect("mcpdiff handle");
+    assert!(mcp_handle.starts_with("mcpdiff_"));
+    assert_eq!(top_diff["detail"]["addedTools"], json!(["new_tool"]));
+
+    let srv_diff = service(
+        profile,
+        &raw,
+        &json!({ "action": "servers.detail", "serverId": "manual:srv-1" }),
+    )
+    .expect("servers.detail with pending diff");
+    let srv_handle = srv_diff["toolChanges"]["diffReviewHandle"]
+        .as_str()
+        .expect("srvdiff handle");
+    assert!(srv_handle.starts_with("srvdiff_"));
+
+    let accepted = service(
+        profile,
+        &raw,
+        &json!({
+            "action": "servers.acceptTools",
+            "serverId": "manual:srv-1",
+            "handle": srv_handle,
+            "names": ["new_tool"],
+            "confirm": true
+        }),
+    )
+    .expect("servers.acceptTools");
+    assert_eq!(accepted["status"]["pendingToolChanges"], 0);
+    // Consumed one-shot handle cannot be reused.
     assert_eq!(
         service(
             profile,
             &raw,
-            &json!({ "action": "detail", "kind": "mcp", "id": "manual:srv-1" })
+            &json!({
+                "action": "servers.acceptTools",
+                "serverId": "manual:srv-1",
+                "handle": srv_handle,
+                "names": ["new_tool"],
+                "confirm": true
+            })
         ),
-        Err("needs_host")
-    );
-    assert_eq!(
-        service(
-            profile,
-            &raw,
-            &json!({ "action": "servers.detail", "serverId": "manual:srv-1" })
-        ),
-        Err("needs_host")
+        Err("not_found")
     );
 
-    // Encrypted `market-keys.json` alongside an OAuth server fails closed in `overview`.
+    // Valid v3 `market-keys.json` reports real OAuth connection state in `overview`.
     let oauth_raw = json!({
         "version": 1,
         "cloud": { "enabled": false, "marketplaceCatalog": false },
@@ -1632,20 +1717,40 @@ fn mcp_detail_servers_detail_and_fail_closed_boundaries() {
         }
     });
     write_json(&profile.join("settings.json"), &oauth_raw);
-    fs::write(profile.join("market-keys.json"), "{}").unwrap();
-    assert_eq!(
-        service(profile, &oauth_raw, &json!({ "action": "overview" })),
-        Err("needs_host")
+    write_json(
+        &profile.join("market-keys.json"),
+        &json!({
+            "version": 3,
+            "encrypted": false,
+            "contents": {
+                "values": {},
+                "oauth": { "io.github.github/github-mcp-server": "{\"token\":\"ok\"}" },
+                "agentEnv": {}
+            }
+        }),
     );
-
-    // Preserved JS/Node host paths remain untouched.
+    let oauth_ov = service(profile, &oauth_raw, &json!({ "action": "overview" }))
+        .expect("overview reads market-keys oauth state");
     assert_eq!(
-        service(
-            profile,
-            &raw,
-            &json!({ "action": "search", "query": "github" })
-        ),
-        Err("needs_host")
+        oauth_ov["mcp"]["servers"][0]["connectionState"],
+        "connected"
+    );
+    assert_eq!(oauth_ov["mcp"]["servers"][0]["runState"], "idle");
+
+    // Local search and unsupported namespace checks.
+    let searched = service(
+        profile,
+        &raw,
+        &json!({ "action": "search", "query": "figma" }),
+    )
+    .expect("local catalog search");
+    assert_eq!(searched["action"], "search");
+    assert!(
+        searched["mcp"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["id"] == "com.figma.mcp/mcp")
     );
     assert_eq!(
         service(profile, &raw, &json!({ "action": "nativeext.state" })),
@@ -1653,14 +1758,194 @@ fn mcp_detail_servers_detail_and_fail_closed_boundaries() {
     );
     assert_eq!(
         service(profile, &raw, &json!({ "action": "nativeext.overview" })),
-        Err("needs_host")
+        Err("unsupported_op")
     );
     assert_eq!(
         service(profile, &raw, &json!({ "action": "computers.list" })),
-        Err("needs_host")
+        Err("unsupported_op")
     );
     assert_eq!(
         service(profile, &raw, &json!({ "action": "publish.list" })),
-        Err("needs_host")
+        Err("unsupported_op")
     );
+}
+
+#[test]
+fn local_mcp_mutations_manual_import_and_local_skill_lifecycle() {
+    let tmp = TempDir::new().unwrap();
+    let profile = tmp.path().join("profile");
+    fs::create_dir_all(&profile).unwrap();
+    let raw = sample_settings();
+    write_json(&profile.join("settings.json"), &raw);
+
+    // 1. Server mutations: setOn, setAgents, setToolOff, setRun, setTerminal, setEndpoint.
+    let (res_on, raw1) = service_with_raw(
+        &profile,
+        &raw,
+        &json!({ "action": "servers.setOn", "serverId": "manual:srv-1", "on": false }),
+    )
+    .expect("servers.setOn");
+    assert_eq!(res_on["installed"]["on"], false);
+    let raw1 = raw1.unwrap();
+
+    let (res_run, raw2) = service_with_raw(
+        &profile,
+        &raw1,
+        &json!({
+            "action": "servers.setRun",
+            "serverId": "manual:srv-1",
+            "mode": "folder",
+            "idleMinutes": 30,
+            "startSeconds": 45
+        }),
+    )
+    .expect("servers.setRun");
+    assert_eq!(res_run["installed"]["run"]["mode"], "folder");
+    assert_eq!(res_run["installed"]["run"]["idleMinutes"], 30);
+    let raw2 = raw2.unwrap();
+
+    let (res_ep, raw3) = service_with_raw(
+        &profile,
+        &raw2,
+        &json!({
+            "action": "servers.setEndpoint",
+            "serverId": "manual:srv-1",
+            "commandLine": "npx -y @example/mcp-server --port 9000"
+        }),
+    )
+    .expect("servers.setEndpoint");
+    assert_eq!(
+        res_ep["spec"]["commandLine"],
+        "npx -y @example/mcp-server --port 9000"
+    );
+    let raw3 = raw3.unwrap();
+
+    // 2. Manual MCP paste preview -> addMcp -> manualMcp -> manageMcp(disable).
+    let preview = service(
+        &profile,
+        &raw3,
+        &json!({
+            "action": "previewMcp",
+            "text": "{\"mcpServers\":{\"local-docs\":{\"url\":\"https://docs.example.test/mcp\"}}}"
+        }),
+    )
+    .expect("previewMcp");
+    assert_eq!(preview["mode"], "preview");
+    let handle = preview["rows"][0]["handle"].as_str().unwrap().to_owned();
+    let (added, raw4) = service_with_raw(
+        &profile,
+        &raw3,
+        &json!({ "action": "addMcp", "handle": handle, "confirmed": true }),
+    )
+    .expect("addMcp");
+    assert_eq!(added["mode"], "installed");
+    let raw4 = raw4.unwrap();
+
+    let manual = service(&profile, &raw4, &json!({ "action": "manualMcp" })).expect("manualMcp");
+    let docs_handle = manual["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "local-docs")
+        .unwrap()["handle"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (managed, raw5) = service_with_raw(
+        &profile,
+        &raw4,
+        &json!({
+            "action": "manageMcp",
+            "handle": docs_handle,
+            "operation": "disable",
+            "confirmed": true
+        }),
+    )
+    .expect("manageMcp disable");
+    assert_eq!(managed["rows"][0]["on"], false);
+    let raw5 = raw5.unwrap();
+
+    // 3. Local skill inspect -> installLocal -> localSources -> syncLocal -> uninstall -> undoUninstall.
+    let local_skill_src = tmp.path().join("my-skill");
+    fs::create_dir_all(&local_skill_src).unwrap();
+    fs::write(
+        local_skill_src.join("SKILL.md"),
+        "---\nname: my-skill\ndescription: Initial local skill\n---\n\n# My Skill\n",
+    )
+    .unwrap();
+    let src_str = local_skill_src.to_string_lossy().into_owned();
+
+    let inspected = service(
+        &profile,
+        &raw5,
+        &json!({ "action": "skills.inspectLocal", "path": &src_str }),
+    )
+    .expect("skills.inspectLocal");
+    assert_eq!(inspected["items"][0]["name"], "my-skill");
+    assert_eq!(inspected["items"][0]["valid"], true);
+
+    let (inst_skill, raw6) = service_with_raw(
+        &profile,
+        &raw5,
+        &json!({
+            "action": "skills.installLocal",
+            "folders": [&src_str],
+            "agents": "all",
+            "confirm": true
+        }),
+    )
+    .expect("skills.installLocal");
+    assert_eq!(inst_skill["installed"][0]["id"], "local:my-skill");
+    let raw6 = raw6.unwrap();
+
+    let src_same = service(
+        &profile,
+        &raw6,
+        &json!({ "action": "skills.localSources", "skillIds": ["local:my-skill"] }),
+    )
+    .expect("skills.localSources same");
+    assert_eq!(src_same["sources"]["local:my-skill"]["state"], "same");
+
+    // Modify local source and sync back into managed store.
+    fs::write(
+        local_skill_src.join("SKILL.md"),
+        "---\nname: my-skill\ndescription: Updated local skill\n---\n\n# My Skill v2\n",
+    )
+    .unwrap();
+    let src_changed = service(
+        &profile,
+        &raw6,
+        &json!({ "action": "skills.localSources", "skillIds": ["local:my-skill"] }),
+    )
+    .expect("skills.localSources changed");
+    assert_eq!(src_changed["sources"]["local:my-skill"]["state"], "changed");
+
+    let (synced, raw7) = service_with_raw(
+        &profile,
+        &raw6,
+        &json!({ "action": "skills.syncLocal", "items": [{ "id": "local:my-skill" }] }),
+    )
+    .expect("skills.syncLocal");
+    assert_eq!(synced["syncedIds"], json!(["local:my-skill"]));
+    let raw7 = raw7.unwrap();
+
+    // Uninstall + undoUninstall round-trip.
+    let (uninst, raw8) = service_with_raw(
+        &profile,
+        &raw7,
+        &json!({ "action": "skills.uninstall", "skillId": "local:my-skill", "confirm": true }),
+    )
+    .expect("skills.uninstall");
+    let undo_token = uninst["undoToken"].as_str().unwrap().to_owned();
+    assert!(undo_token.starts_with("skillundo_"));
+    let raw8 = raw8.unwrap();
+
+    let (undone, _raw9) = service_with_raw(
+        &profile,
+        &raw8,
+        &json!({ "action": "skills.undoUninstall", "undoToken": undo_token }),
+    )
+    .expect("skills.undoUninstall");
+    assert_eq!(undone["skillId"], "local:my-skill");
+    assert_eq!(undone["skill"]["description"], "Updated local skill");
 }

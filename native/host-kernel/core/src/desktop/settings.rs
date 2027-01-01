@@ -4,11 +4,15 @@
 //!   without mutating disk, validates untrusted values against the shared
 //!   settings schema, and projects only the explicit allowlisted `settings.get`
 //!   payload expected by GPUI's `settings_live::Snapshot`.
-//! - [`service`]: handles common local settings read/write actions with strict
+//! - [`service`]: handles desktop settings read/write actions with strict
 //!   schema validation, atomic persistence, untouched-field preservation, and
-//!   fail-closed `Err("needs_host")` delegation for credentials or host-side
-//!   effects.
+//!   explicit domain error codes on invalid or restricted operations.
 
+pub(crate) mod agent_paths;
+mod agent_prefs;
+mod agent_profile;
+mod agent_sources;
+mod agent_update;
 mod developer;
 mod diagnostics;
 mod git_tools;
@@ -44,7 +48,7 @@ use std::sync::OnceLock;
 
 use serde_json::{Map, Value, json};
 
-const NEEDS_HOST: &str = "needs_host";
+const HOST_START_FAILED: &str = "host_start_failed";
 const SETTINGS_FILE_NAME: &str = "settings.json";
 const GPUI_PROFILE_LOCK_FILE: &str = "gpui-lock.sqlite";
 const GPUI_PROFILE_LOCK_JOURNAL: &str = "gpui-lock.sqlite-journal";
@@ -217,9 +221,8 @@ const DESKTOP_SECTIONS: &[&str] = &[
 /// carries the public defaults (respecting fresh locked profiles for
 /// `updates.autoUpdateSafeExtensions` and `onboarding`).
 ///
-/// Returns `Err("needs_host")` on invalid settings, unsupported versions or
-/// migrations, symlink/link safety violations, or I/O errors so the caller can
-/// fall back to the real Node host.
+/// Returns `Err("host_start_failed")` on invalid settings, unsupported versions,
+/// symlink/link safety violations, or I/O errors.
 pub fn load_settings(
     profile: &Path,
     system_zh: bool,
@@ -231,18 +234,18 @@ pub fn load_settings(
     let _ = (system_zh, launch_zh);
 
     if profile.as_os_str().is_empty() {
-        return Err(NEEDS_HOST);
+        return Err(HOST_START_FAILED);
     }
 
     let profile_exists = match fs::symlink_metadata(profile) {
         Ok(meta) => {
             if is_symlink_or_reparse(&meta) || !meta.is_dir() {
-                return Err(NEEDS_HOST);
+                return Err(HOST_START_FAILED);
             }
             true
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => false,
-        Err(_) => return Err(NEEDS_HOST),
+        Err(_) => return Err(HOST_START_FAILED),
     };
 
     let file_path = profile.join(SETTINGS_FILE_NAME);
@@ -262,13 +265,13 @@ pub fn load_settings(
         }
     };
 
-    let text = String::from_utf8(raw_bytes).map_err(|_| NEEDS_HOST)?;
+    let text = String::from_utf8(raw_bytes).map_err(|_| HOST_START_FAILED)?;
     let trimmed = text.strip_prefix('\u{feff}').unwrap_or(&text);
-    let raw: Value = serde_json::from_str(trimmed).map_err(|_| NEEDS_HOST)?;
-    let raw_obj = raw.as_object().ok_or(NEEDS_HOST)?;
+    let raw: Value = serde_json::from_str(trimmed).map_err(|_| HOST_START_FAILED)?;
+    let raw_obj = raw.as_object().ok_or(HOST_START_FAILED)?;
 
     if json_i64_opt(raw_obj.get("version")) != Some(1) {
-        return Err(NEEDS_HOST);
+        return Err(HOST_START_FAILED);
     }
 
     // Unknown or legacy top-level keys (such as retired plugin or memory-backend
@@ -277,7 +280,7 @@ pub fn load_settings(
     let prompt_suggestions_default_on = match raw_obj.get("promptSuggestionsDefaultOn") {
         None => false,
         Some(Value::Bool(true)) => true,
-        Some(_) => return Err(NEEDS_HOST),
+        Some(_) => return Err(HOST_START_FAILED),
     };
     let has_onboarding = raw_obj.contains_key("onboarding");
 
@@ -291,7 +294,7 @@ pub fn load_settings(
         if let Some(val) = raw_obj.get(proxy_key)
             && !val.is_object()
         {
-            return Err(NEEDS_HOST);
+            return Err(HOST_START_FAILED);
         }
     }
 
@@ -334,13 +337,13 @@ pub fn load_settings(
         Some(Value::String(s)) if !s.is_empty() && utf16_len(s) <= MAX_LAST_SESSION_CHARS => {
             Some(s.clone())
         }
-        Some(_) => return Err(NEEDS_HOST),
+        Some(_) => return Err(HOST_START_FAILED),
     };
 
     if let Some(val) = raw_obj.get("defaultAgentCustomized")
         && !val.is_boolean()
     {
-        return Err(NEEDS_HOST);
+        return Err(HOST_START_FAILED);
     }
 
     if let Some(val) = raw_obj.get("disabledAgents") {
@@ -383,7 +386,7 @@ pub fn load_settings(
         {
             Some(s.clone())
         }
-        Some(_) => return Err(NEEDS_HOST),
+        Some(_) => return Err(HOST_START_FAILED),
     };
 
     // Invalid layout hints degrade to null rather than blocking startup.
@@ -406,7 +409,7 @@ pub fn load_settings(
         let Some(raw_section) = raw_obj.get(section) else {
             continue;
         };
-        let sec_obj = raw_section.as_object().ok_or(NEEDS_HOST)?;
+        let sec_obj = raw_section.as_object().ok_or(HOST_START_FAILED)?;
         if apply_desktop_section(&mut projected, section, sec_obj)? {
             had_stored_prefs = true;
         }
@@ -533,26 +536,26 @@ fn read_checked_settings_file(path: &Path) -> Result<Option<Vec<u8>>, &'static s
     let lmeta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(NEEDS_HOST),
+        Err(_) => return Err(HOST_START_FAILED),
     };
     if !is_regular_single_link_file(&lmeta) || lmeta.len() > MAX_SETTINGS_BYTES {
-        return Err(NEEDS_HOST);
+        return Err(HOST_START_FAILED);
     }
     let file = match File::open(path) {
         Ok(f) => f,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(NEEDS_HOST),
+        Err(_) => return Err(HOST_START_FAILED),
     };
-    let fmeta = file.metadata().map_err(|_| NEEDS_HOST)?;
+    let fmeta = file.metadata().map_err(|_| HOST_START_FAILED)?;
     if !is_regular_single_link_file(&fmeta) || fmeta.len() > MAX_SETTINGS_BYTES {
-        return Err(NEEDS_HOST);
+        return Err(HOST_START_FAILED);
     }
     let mut bytes = Vec::with_capacity(fmeta.len().min(MAX_SETTINGS_BYTES) as usize);
     file.take(MAX_SETTINGS_BYTES + 1)
         .read_to_end(&mut bytes)
-        .map_err(|_| NEEDS_HOST)?;
+        .map_err(|_| HOST_START_FAILED)?;
     if bytes.len() as u64 > MAX_SETTINGS_BYTES {
-        return Err(NEEDS_HOST);
+        return Err(HOST_START_FAILED);
     }
     Ok(Some(bytes))
 }
@@ -561,11 +564,11 @@ fn empty_locked_profile(profile: &Path) -> Result<bool, &'static str> {
     let entries = match fs::read_dir(profile) {
         Ok(rd) => rd,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(_) => return Err(NEEDS_HOST),
+        Err(_) => return Err(HOST_START_FAILED),
     };
     let mut has_lock = false;
     for entry in entries {
-        let entry = entry.map_err(|_| NEEDS_HOST)?;
+        let entry = entry.map_err(|_| HOST_START_FAILED)?;
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else {
             return Ok(false);
@@ -573,9 +576,9 @@ fn empty_locked_profile(profile: &Path) -> Result<bool, &'static str> {
         if name_str != GPUI_PROFILE_LOCK_FILE && name_str != GPUI_PROFILE_LOCK_JOURNAL {
             return Ok(false);
         }
-        let meta = fs::symlink_metadata(entry.path()).map_err(|_| NEEDS_HOST)?;
+        let meta = fs::symlink_metadata(entry.path()).map_err(|_| HOST_START_FAILED)?;
         if !is_regular_single_link_file(&meta) {
-            return Err(NEEDS_HOST);
+            return Err(HOST_START_FAILED);
         }
         if name_str == GPUI_PROFILE_LOCK_FILE {
             has_lock = true;
@@ -690,14 +693,14 @@ fn is_host_workspace_id(s: &str) -> bool {
 }
 
 fn validate_host_filter(value: &Value) -> Result<String, &'static str> {
-    let s = value.as_str().ok_or(NEEDS_HOST)?;
+    let s = value.as_str().ok_or(HOST_START_FAILED)?;
     if !is_host_workspace_host_id(s) {
-        return Err(NEEDS_HOST);
+        return Err(HOST_START_FAILED);
     }
     if let Some(id) = s.strip_prefix("ws:")
         && id.is_empty()
     {
-        return Err(NEEDS_HOST);
+        return Err(HOST_START_FAILED);
     }
     Ok(s.to_owned())
 }
@@ -778,9 +781,9 @@ fn is_absolute_stored_path(path: &str) -> bool {
 }
 
 fn validate_developer_paths(raw: &Value) -> Result<(), &'static str> {
-    let obj = raw.as_object().ok_or(NEEDS_HOST)?;
+    let obj = raw.as_object().ok_or(HOST_START_FAILED)?;
     if obj.len() != 2 || !obj.contains_key("shellPath") || !obj.contains_key("worktreeRoot") {
-        return Err(NEEDS_HOST);
+        return Err(HOST_START_FAILED);
     }
     for key in ["shellPath", "worktreeRoot"] {
         match obj.get(key) {
@@ -791,31 +794,31 @@ fn validate_developer_paths(raw: &Value) -> Result<(), &'static str> {
                     && !has_control_char(s)
                     && is_absolute_stored_path(s)
                     && !has_parent_segment(s) => {}
-            _ => return Err(NEEDS_HOST),
+            _ => return Err(HOST_START_FAILED),
         }
     }
     Ok(())
 }
 
 fn parse_desktop_preferences(raw: &Value) -> Result<Option<String>, &'static str> {
-    let obj = raw.as_object().ok_or(NEEDS_HOST)?;
+    let obj = raw.as_object().ok_or(HOST_START_FAILED)?;
     for key in obj.keys() {
         if !matches!(
             key.as_str(),
             "agentPasswords" | "documentProjectFiles" | "scratchRoot" | "computerUse" | "builtin"
         ) {
-            return Err(NEEDS_HOST);
+            return Err(HOST_START_FAILED);
         }
     }
     if let Some(v) = obj.get("agentPasswords")
         && !v.is_boolean()
     {
-        return Err(NEEDS_HOST);
+        return Err(HOST_START_FAILED);
     }
     if let Some(v) = obj.get("documentProjectFiles")
         && !v.is_boolean()
     {
-        return Err(NEEDS_HOST);
+        return Err(HOST_START_FAILED);
     }
     if let Some(v) = obj.get("scratchRoot") {
         match v {
@@ -826,17 +829,17 @@ fn parse_desktop_preferences(raw: &Value) -> Result<Option<String>, &'static str
                     && !has_control_char(s)
                     && is_absolute_stored_path(s)
                     && !has_parent_segment(s) => {}
-            _ => return Err(NEEDS_HOST),
+            _ => return Err(HOST_START_FAILED),
         }
     }
     if let Some(builtin) = obj.get("builtin") {
-        let bobj = builtin.as_object().ok_or(NEEDS_HOST)?;
+        let bobj = builtin.as_object().ok_or(HOST_START_FAILED)?;
         for key in bobj.keys() {
             if !matches!(
                 key.as_str(),
                 "off" | "disabledGroups" | "disabledTools" | "external"
             ) {
-                return Err(NEEDS_HOST);
+                return Err(HOST_START_FAILED);
             }
         }
         if let Some(off) = bobj.get("off") {
@@ -851,12 +854,12 @@ fn parse_desktop_preferences(raw: &Value) -> Result<Option<String>, &'static str
         if let Some(ext) = bobj.get("external")
             && !ext.is_object()
         {
-            return Err(NEEDS_HOST);
+            return Err(HOST_START_FAILED);
         }
     }
     let mut stop_shortcut = None;
     if let Some(cu) = obj.get("computerUse") {
-        let cobj = cu.as_object().ok_or(NEEDS_HOST)?;
+        let cobj = cu.as_object().ok_or(HOST_START_FAILED)?;
         for key in cobj.keys() {
             if !matches!(
                 key.as_str(),
@@ -867,44 +870,50 @@ fn parse_desktop_preferences(raw: &Value) -> Result<Option<String>, &'static str
                     | "pauseOnUse"
                     | "stopShortcut"
             ) {
-                return Err(NEEDS_HOST);
+                return Err(HOST_START_FAILED);
             }
         }
         for key in ["enabled", "allowRemoteAgentAutomation", "pauseOnUse"] {
             if let Some(v) = cobj.get(key)
                 && !v.is_boolean()
             {
-                return Err(NEEDS_HOST);
+                return Err(HOST_START_FAILED);
             }
         }
         for key in ["allowedApps", "blockedApps"] {
             if let Some(v) = cobj.get(key) {
-                let arr = v.as_array().ok_or(NEEDS_HOST)?;
+                let arr = v.as_array().ok_or(HOST_START_FAILED)?;
                 if arr.len() > 500 {
-                    return Err(NEEDS_HOST);
+                    return Err(HOST_START_FAILED);
                 }
                 for item in arr {
-                    let app = item.as_object().ok_or(NEEDS_HOST)?;
+                    let app = item.as_object().ok_or(HOST_START_FAILED)?;
                     if app.keys().any(|k| {
                         !matches!(
                             k.as_str(),
                             "id" | "name" | "installRoot" | "publisher" | "path"
                         )
                     }) {
-                        return Err(NEEDS_HOST);
+                        return Err(HOST_START_FAILED);
                     }
-                    let id = app.get("id").and_then(Value::as_str).ok_or(NEEDS_HOST)?;
-                    let name = app.get("name").and_then(Value::as_str).ok_or(NEEDS_HOST)?;
+                    let id = app
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .ok_or(HOST_START_FAILED)?;
+                    let name = app
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .ok_or(HOST_START_FAILED)?;
                     if id.trim().is_empty() || utf16_len(id) > 512 || utf16_len(name) > 512 {
-                        return Err(NEEDS_HOST);
+                        return Err(HOST_START_FAILED);
                     }
                 }
             }
         }
         if let Some(v) = cobj.get("stopShortcut") {
-            let s = v.as_str().ok_or(NEEDS_HOST)?;
+            let s = v.as_str().ok_or(HOST_START_FAILED)?;
             if !is_stop_shortcut(s) {
-                return Err(NEEDS_HOST);
+                return Err(HOST_START_FAILED);
             }
             stop_shortcut = Some(s.to_owned());
         }
@@ -913,7 +922,7 @@ fn parse_desktop_preferences(raw: &Value) -> Result<Option<String>, &'static str
 }
 
 fn parse_hosting(raw: &Value) -> Result<(Option<Value>, bool), &'static str> {
-    let obj = raw.as_object().ok_or(NEEDS_HOST)?;
+    let obj = raw.as_object().ok_or(HOST_START_FAILED)?;
     for key in [
         "enabled",
         "autoUpdateSshDaemons",
@@ -929,7 +938,7 @@ fn parse_hosting(raw: &Value) -> Result<(Option<Value>, bool), &'static str> {
         if let Some(v) = obj.get(key)
             && !v.is_boolean()
         {
-            return Err(NEEDS_HOST);
+            return Err(HOST_START_FAILED);
         }
     }
     let enabled = obj.get("enabled").and_then(Value::as_bool).unwrap_or(false);
@@ -937,21 +946,21 @@ fn parse_hosting(raw: &Value) -> Result<(Option<Value>, bool), &'static str> {
         None => None,
         Some(Value::Null) => Some(Value::Null),
         Some(Value::String(s)) if is_device_name(s) => Some(Value::String(s.clone())),
-        Some(_) => return Err(NEEDS_HOST),
+        Some(_) => return Err(HOST_START_FAILED),
     };
     if let Some(v) = obj.get("preventSleep") {
         if !matches!(v.as_str(), Some("off" | "ac" | "always")) {
-            return Err(NEEDS_HOST);
+            return Err(HOST_START_FAILED);
         }
     }
     if let Some(v) = obj.get("relayMode") {
         if !matches!(v.as_str(), Some("priority" | "auto")) {
-            return Err(NEEDS_HOST);
+            return Err(HOST_START_FAILED);
         }
     }
     if let Some(v) = obj.get("relay") {
         if !v.is_boolean() && !matches!(v.as_str(), Some("kettu" | "own" | "off")) {
-            return Err(NEEDS_HOST);
+            return Err(HOST_START_FAILED);
         }
     }
     if let Some(v) = obj.get("relayOrder") {
@@ -965,51 +974,51 @@ fn parse_hosting(raw: &Value) -> Result<(Option<Value>, bool), &'static str> {
     if let Some(v) = obj.get("relayPreference")
         && !v.is_string()
     {
-        return Err(NEEDS_HOST);
+        return Err(HOST_START_FAILED);
     }
     if let Some(v) = obj.get("webhookRelayId")
         && !v.is_null()
         && !v.is_string()
     {
-        return Err(NEEDS_HOST);
+        return Err(HOST_START_FAILED);
     }
     if let Some(v) = obj.get("ownRelays") {
-        let arr = v.as_array().ok_or(NEEDS_HOST)?;
+        let arr = v.as_array().ok_or(HOST_START_FAILED)?;
         if !arr.iter().all(Value::is_object) {
-            return Err(NEEDS_HOST);
+            return Err(HOST_START_FAILED);
         }
     }
     if let Some(v) = obj.get("ownRelay")
         && !v.is_null()
         && !v.is_object()
     {
-        return Err(NEEDS_HOST);
+        return Err(HOST_START_FAILED);
     }
     if let Some(v) = obj.get("direct") {
-        let dobj = v.as_object().ok_or(NEEDS_HOST)?;
+        let dobj = v.as_object().ok_or(HOST_START_FAILED)?;
         for key in ["enabled", "web"] {
             if let Some(b) = dobj.get(key)
                 && !b.is_boolean()
             {
-                return Err(NEEDS_HOST);
+                return Err(HOST_START_FAILED);
             }
         }
         if let Some(port) = dobj.get("port")
             && !port.is_null()
         {
-            let p = json_i64(port).ok_or(NEEDS_HOST)?;
+            let p = json_i64(port).ok_or(HOST_START_FAILED)?;
             if !(1024..=65535).contains(&p) {
-                return Err(NEEDS_HOST);
+                return Err(HOST_START_FAILED);
             }
         }
         if let Some(addrs) = dobj.get("addresses")
             && !addrs.is_array()
         {
-            return Err(NEEDS_HOST);
+            return Err(HOST_START_FAILED);
         }
     }
     if let Some(v) = obj.get("inbox") {
-        let iobj = v.as_object().ok_or(NEEDS_HOST)?;
+        let iobj = v.as_object().ok_or(HOST_START_FAILED)?;
         if let Some(dir) = iobj.get("dir") {
             match dir {
                 Value::Null => {}
@@ -1019,18 +1028,18 @@ fn parse_hosting(raw: &Value) -> Result<(Option<Value>, bool), &'static str> {
                         && !has_control_char(s)
                         && is_absolute_stored_path(s)
                         && !has_parent_segment(s) => {}
-                _ => return Err(NEEDS_HOST),
+                _ => return Err(HOST_START_FAILED),
             }
         }
         if let Some(b) = iobj.get("requireConfirm")
             && !b.is_boolean()
         {
-            return Err(NEEDS_HOST);
+            return Err(HOST_START_FAILED);
         }
         if let Some(bytes) = iobj.get("minFreeBytes") {
-            let n = json_i64(bytes).ok_or(NEEDS_HOST)?;
+            let n = json_i64(bytes).ok_or(HOST_START_FAILED)?;
             if !(0..=INBOX_MIN_FREE_BYTES_MAX).contains(&n) {
-                return Err(NEEDS_HOST);
+                return Err(HOST_START_FAILED);
             }
         }
     }
@@ -1038,29 +1047,29 @@ fn parse_hosting(raw: &Value) -> Result<(Option<Value>, bool), &'static str> {
 }
 
 fn validate_agent_binaries(raw: &Value) -> Result<(), &'static str> {
-    let obj = raw.as_object().ok_or(NEEDS_HOST)?;
+    let obj = raw.as_object().ok_or(HOST_START_FAILED)?;
     for (key, value) in obj {
         if !is_harness_id(key) || is_retired_harness(key) || key == "fake-agent" {
-            return Err(NEEDS_HOST);
+            return Err(HOST_START_FAILED);
         }
-        let s = value.as_str().ok_or(NEEDS_HOST)?;
+        let s = value.as_str().ok_or(HOST_START_FAILED)?;
         if s.is_empty()
             || utf16_len(s) > 32_767
             || has_control_char(s)
             || !is_absolute_stored_path(s)
             || has_parent_segment(s)
         {
-            return Err(NEEDS_HOST);
+            return Err(HOST_START_FAILED);
         }
     }
     Ok(())
 }
 
 fn first_detected_agent(raw: &Value) -> Result<Option<&'static str>, &'static str> {
-    let arr = raw.as_array().ok_or(NEEDS_HOST)?;
+    let arr = raw.as_array().ok_or(HOST_START_FAILED)?;
     let mut found = HashSet::with_capacity(arr.len());
     for item in arr {
-        let s = item.as_str().ok_or(NEEDS_HOST)?;
+        let s = item.as_str().ok_or(HOST_START_FAILED)?;
         found.insert(s);
     }
     for &id in HARNESS_IDS {
@@ -1072,65 +1081,71 @@ fn first_detected_agent(raw: &Value) -> Result<Option<&'static str>, &'static st
 }
 
 fn validate_agent_id_array(raw: &Value) -> Result<(), &'static str> {
-    let arr = raw.as_array().ok_or(NEEDS_HOST)?;
+    let arr = raw.as_array().ok_or(HOST_START_FAILED)?;
     let mut seen = HashSet::with_capacity(arr.len());
     for item in arr {
-        let s = item.as_str().ok_or(NEEDS_HOST)?;
+        let s = item.as_str().ok_or(HOST_START_FAILED)?;
         if !is_agent_id(s) || !seen.insert(s) {
-            return Err(NEEDS_HOST);
+            return Err(HOST_START_FAILED);
         }
     }
     Ok(())
 }
 
 fn validate_string_array(raw: &Value) -> Result<(), &'static str> {
-    let arr = raw.as_array().ok_or(NEEDS_HOST)?;
+    let arr = raw.as_array().ok_or(HOST_START_FAILED)?;
     if arr.iter().all(Value::is_string) {
         Ok(())
     } else {
-        Err(NEEDS_HOST)
+        Err(HOST_START_FAILED)
     }
 }
 
 fn validate_host_workspaces(raw: &Value) -> Result<(), &'static str> {
-    let arr = raw.as_array().ok_or(NEEDS_HOST)?;
+    let arr = raw.as_array().ok_or(HOST_START_FAILED)?;
     if arr.len() > MAX_HOST_WORKSPACES {
-        return Err(NEEDS_HOST);
+        return Err(HOST_START_FAILED);
     }
     let mut seen_ids = HashSet::with_capacity(arr.len());
     for item in arr {
-        let obj = item.as_object().ok_or(NEEDS_HOST)?;
+        let obj = item.as_object().ok_or(HOST_START_FAILED)?;
         if obj.len() != 3
             || !obj.contains_key("id")
             || !obj.contains_key("name")
             || !obj.contains_key("hostIds")
         {
-            return Err(NEEDS_HOST);
+            return Err(HOST_START_FAILED);
         }
-        let id = obj.get("id").and_then(Value::as_str).ok_or(NEEDS_HOST)?;
+        let id = obj
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or(HOST_START_FAILED)?;
         if !is_host_workspace_id(id) || !seen_ids.insert(id) {
-            return Err(NEEDS_HOST);
+            return Err(HOST_START_FAILED);
         }
-        let name = obj.get("name").and_then(Value::as_str).ok_or(NEEDS_HOST)?;
+        let name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or(HOST_START_FAILED)?;
         if name.is_empty()
             || utf16_len(name) > MAX_HOST_WORKSPACE_NAME_CHARS
             || name != name.trim()
             || has_control_or_line_sep(name)
         {
-            return Err(NEEDS_HOST);
+            return Err(HOST_START_FAILED);
         }
         let host_ids = obj
             .get("hostIds")
             .and_then(Value::as_array)
-            .ok_or(NEEDS_HOST)?;
+            .ok_or(HOST_START_FAILED)?;
         if host_ids.len() > MAX_HOST_WORKSPACE_HOSTS {
-            return Err(NEEDS_HOST);
+            return Err(HOST_START_FAILED);
         }
         let mut seen_hosts = HashSet::with_capacity(host_ids.len());
         for h in host_ids {
-            let hs = h.as_str().ok_or(NEEDS_HOST)?;
+            let hs = h.as_str().ok_or(HOST_START_FAILED)?;
             if !is_host_workspace_host_id(hs) || !seen_hosts.insert(hs) {
-                return Err(NEEDS_HOST);
+                return Err(HOST_START_FAILED);
             }
         }
     }
@@ -1138,67 +1153,73 @@ fn validate_host_workspaces(raw: &Value) -> Result<(), &'static str> {
 }
 
 fn validate_start_modes(raw: &Value) -> Result<(), &'static str> {
-    let obj = raw.as_object().ok_or(NEEDS_HOST)?;
+    let obj = raw.as_object().ok_or(HOST_START_FAILED)?;
     for (id, mode) in obj {
         if !is_agent_id(id) {
-            return Err(NEEDS_HOST);
+            return Err(HOST_START_FAILED);
         }
         match mode {
             Value::Null => {}
             Value::String(s) if !s.is_empty() && utf16_len(s) <= 64 && !s.contains('\0') => {}
-            _ => return Err(NEEDS_HOST),
+            _ => return Err(HOST_START_FAILED),
         }
     }
     Ok(())
 }
 
 fn validate_added_agents(raw: &Value) -> Result<(), &'static str> {
-    let arr = raw.as_array().ok_or(NEEDS_HOST)?;
+    let arr = raw.as_array().ok_or(HOST_START_FAILED)?;
     let mut seen_ids = HashSet::with_capacity(arr.len());
     for item in arr {
-        let obj = item.as_object().ok_or(NEEDS_HOST)?;
-        let id = obj.get("id").and_then(Value::as_str).ok_or(NEEDS_HOST)?;
+        let obj = item.as_object().ok_or(HOST_START_FAILED)?;
+        let id = obj
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or(HOST_START_FAILED)?;
         if !is_agent_id(id) || !id.contains('~') || !seen_ids.insert(id) {
-            return Err(NEEDS_HOST);
+            return Err(HOST_START_FAILED);
         }
-        let name = obj.get("name").and_then(Value::as_str).ok_or(NEEDS_HOST)?;
+        let name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or(HOST_START_FAILED)?;
         let trimmed = name.trim();
         if trimmed.is_empty() || trimmed.chars().count() > 40 || has_ascii_control(trimmed) {
-            return Err(NEEDS_HOST);
+            return Err(HOST_START_FAILED);
         }
         if !obj.get("configDir").is_some_and(Value::is_string) {
-            return Err(NEEDS_HOST);
+            return Err(HOST_START_FAILED);
         }
         if !obj.get("created").is_some_and(Value::is_boolean) {
-            return Err(NEEDS_HOST);
+            return Err(HOST_START_FAILED);
         }
     }
     Ok(())
 }
 
 fn validate_managed_skills(raw: &Value) -> Result<(), &'static str> {
-    let obj = raw.as_object().ok_or(NEEDS_HOST)?;
+    let obj = raw.as_object().ok_or(HOST_START_FAILED)?;
     if obj
         .keys()
         .any(|k| !matches!(k.as_str(), "skills" | "disabledBuiltinSkills" | "order"))
     {
-        return Err(NEEDS_HOST);
+        return Err(HOST_START_FAILED);
     }
     let skills = obj
         .get("skills")
         .and_then(Value::as_array)
-        .ok_or(NEEDS_HOST)?;
+        .ok_or(HOST_START_FAILED)?;
     if !skills.iter().all(|item| {
         item.as_object()
             .is_some_and(|o| o.get("source").and_then(Value::as_str) != Some("plugin"))
     }) {
-        return Err(NEEDS_HOST);
+        return Err(HOST_START_FAILED);
     }
     if !obj
         .get("disabledBuiltinSkills")
         .is_some_and(Value::is_array)
     {
-        return Err(NEEDS_HOST);
+        return Err(HOST_START_FAILED);
     }
     if let Some(order) = obj.get("order") {
         validate_string_array(order)?;
@@ -1207,14 +1228,14 @@ fn validate_managed_skills(raw: &Value) -> Result<(), &'static str> {
 }
 
 fn validate_manual_mcp(raw: &Value) -> Result<(), &'static str> {
-    let arr = raw.as_array().ok_or(NEEDS_HOST)?;
+    let arr = raw.as_array().ok_or(HOST_START_FAILED)?;
     if arr.len() > MAX_MARKET_SERVERS
         || !arr.iter().all(|item| {
             item.as_object()
                 .is_some_and(|o| o.get("source").and_then(Value::as_str) != Some("plugin"))
         })
     {
-        return Err(NEEDS_HOST);
+        return Err(HOST_START_FAILED);
     }
     Ok(())
 }
@@ -1224,52 +1245,52 @@ fn validate_market_servers(raw: &Value) -> Result<(), &'static str> {
         if obj.len() == 1 && obj.get("sealed").is_some_and(Value::is_string) {
             return Ok(());
         }
-        return Err(NEEDS_HOST);
+        return Err(HOST_START_FAILED);
     }
-    let arr = raw.as_array().ok_or(NEEDS_HOST)?;
+    let arr = raw.as_array().ok_or(HOST_START_FAILED)?;
     if arr.len() > MAX_MARKET_SERVERS
         || !arr.iter().all(|item| {
             item.as_object()
                 .is_some_and(|o| o.get("source").and_then(Value::as_str) != Some("plugin"))
         })
     {
-        return Err(NEEDS_HOST);
+        return Err(HOST_START_FAILED);
     }
     Ok(())
 }
 
 fn parse_agent_overrides(raw: &Value) -> Result<(bool, Option<Value>), &'static str> {
-    let obj = raw.as_object().ok_or(NEEDS_HOST)?;
+    let obj = raw.as_object().ok_or(HOST_START_FAILED)?;
     let mut pi_permission_modes = false;
     let mut agy_threshold: Option<Value> = None;
 
     for (harness, entry_val) in obj {
         if !is_harness_id(harness) {
-            return Err(NEEDS_HOST);
+            return Err(HOST_START_FAILED);
         }
-        let entry = entry_val.as_object().ok_or(NEEDS_HOST)?;
+        let entry = entry_val.as_object().ok_or(HOST_START_FAILED)?;
         for (key, val) in entry {
             match key.as_str() {
                 "binaryPath" | "configDir" => {
                     if !val.is_null() {
-                        return Err(NEEDS_HOST);
+                        return Err(HOST_START_FAILED);
                     }
                 }
                 "hidden" | "enabled" | "uninstalled" | "autoUpdate" => {
                     if !val.is_boolean() {
-                        return Err(NEEDS_HOST);
+                        return Err(HOST_START_FAILED);
                     }
                 }
                 "permissionModes" => {
                     if harness != "pi" {
-                        return Err(NEEDS_HOST);
+                        return Err(HOST_START_FAILED);
                     }
-                    let b = val.as_bool().ok_or(NEEDS_HOST)?;
+                    let b = val.as_bool().ok_or(HOST_START_FAILED)?;
                     pi_permission_modes = b;
                 }
                 "autoCompactThreshold" => {
                     if harness != "antigravity" {
-                        return Err(NEEDS_HOST);
+                        return Err(HOST_START_FAILED);
                     }
                     if val.is_null() {
                         agy_threshold = None;
@@ -1284,10 +1305,10 @@ fn parse_agent_overrides(raw: &Value) -> Result<(bool, Option<Value>), &'static 
                             Some(Value::from(n))
                         };
                     } else {
-                        return Err(NEEDS_HOST);
+                        return Err(HOST_START_FAILED);
                     }
                 }
-                _ => return Err(NEEDS_HOST),
+                _ => return Err(HOST_START_FAILED),
             }
         }
     }
@@ -1295,65 +1316,71 @@ fn parse_agent_overrides(raw: &Value) -> Result<(bool, Option<Value>), &'static 
 }
 
 fn parse_at_limit(raw: &Value) -> Result<Map<String, Value>, &'static str> {
-    let obj = raw.as_object().ok_or(NEEDS_HOST)?;
+    let obj = raw.as_object().ok_or(HOST_START_FAILED)?;
     let mut out = Map::new();
     for (id, rule_val) in obj {
         if !is_agent_id(id) {
-            return Err(NEEDS_HOST);
+            return Err(HOST_START_FAILED);
         }
         if rule_val.is_null() {
             continue;
         }
-        let rule = rule_val.as_object().ok_or(NEEDS_HOST)?;
+        let rule = rule_val.as_object().ok_or(HOST_START_FAILED)?;
         if rule.len() != 2 || !rule.contains_key("mode") || !rule.contains_key("to") {
-            return Err(NEEDS_HOST);
+            return Err(HOST_START_FAILED);
         }
-        let mode = rule.get("mode").and_then(Value::as_str).ok_or(NEEDS_HOST)?;
+        let mode = rule
+            .get("mode")
+            .and_then(Value::as_str)
+            .ok_or(HOST_START_FAILED)?;
         if !matches!(mode, "wait" | "swap" | "stop") {
-            return Err(NEEDS_HOST);
+            return Err(HOST_START_FAILED);
         }
-        let to_arr = rule.get("to").and_then(Value::as_array).ok_or(NEEDS_HOST)?;
+        let to_arr = rule
+            .get("to")
+            .and_then(Value::as_array)
+            .ok_or(HOST_START_FAILED)?;
         if to_arr.len() > MAX_AT_LIMIT_STEPS {
-            return Err(NEEDS_HOST);
+            return Err(HOST_START_FAILED);
         }
         let mut seen = HashSet::with_capacity(to_arr.len());
         let mut steps = Vec::with_capacity(to_arr.len());
         for step_val in to_arr {
-            let step = step_val.as_object().ok_or(NEEDS_HOST)?;
+            let step = step_val.as_object().ok_or(HOST_START_FAILED)?;
             if step
                 .keys()
                 .any(|k| !matches!(k.as_str(), "agent" | "model" | "effort"))
             {
-                return Err(NEEDS_HOST);
+                return Err(HOST_START_FAILED);
             }
             let agent = step
                 .get("agent")
                 .and_then(Value::as_str)
-                .ok_or(NEEDS_HOST)?;
+                .ok_or(HOST_START_FAILED)?;
             if !is_agent_id(agent) || agent == id || !seen.insert(agent) {
-                return Err(NEEDS_HOST);
+                return Err(HOST_START_FAILED);
             }
             let mut clean = Map::new();
             clean.insert("agent".into(), Value::String(agent.to_owned()));
             if let Some(model_val) = step.get("model") {
-                let s = model_val.as_str().ok_or(NEEDS_HOST)?;
+                let s = model_val.as_str().ok_or(HOST_START_FAILED)?;
                 let trimmed = s.trim();
                 if trimmed.is_empty()
                     || utf16_len(trimmed) > MAX_AT_LIMIT_MODEL_CHARS
                     || has_ascii_control(trimmed)
                 {
-                    return Err(NEEDS_HOST);
+                    return Err(HOST_START_FAILED);
                 }
                 clean.insert("model".into(), Value::String(trimmed.to_owned()));
             }
             if let Some(effort_val) = step.get("effort") {
-                let s = effort_val.as_str().ok_or(NEEDS_HOST)?;
+                let s = effort_val.as_str().ok_or(HOST_START_FAILED)?;
                 let trimmed = s.trim();
                 if trimmed.is_empty()
                     || utf16_len(trimmed) > MAX_AT_LIMIT_EFFORT_CHARS
                     || has_ascii_control(trimmed)
                 {
-                    return Err(NEEDS_HOST);
+                    return Err(HOST_START_FAILED);
                 }
                 clean.insert("effort".into(), Value::String(trimmed.to_owned()));
             }
@@ -1388,29 +1415,29 @@ fn apply_desktop_section(
         "cli" => apply_cli(projected, raw),
         "remoteDesktop" => apply_remote_desktop(projected, raw),
         "onboarding" => apply_onboarding(projected, raw),
-        _ => Err(NEEDS_HOST),
+        _ => Err(HOST_START_FAILED),
     }
 }
 
 fn check_bool(val: &Value) -> Result<Value, &'static str> {
-    val.as_bool().map(Value::Bool).ok_or(NEEDS_HOST)
+    val.as_bool().map(Value::Bool).ok_or(HOST_START_FAILED)
 }
 
 fn check_str_one_of(val: &Value, allowed: &[&str]) -> Result<Value, &'static str> {
-    let s = val.as_str().ok_or(NEEDS_HOST)?;
+    let s = val.as_str().ok_or(HOST_START_FAILED)?;
     if allowed.contains(&s) {
         Ok(Value::String(s.to_owned()))
     } else {
-        Err(NEEDS_HOST)
+        Err(HOST_START_FAILED)
     }
 }
 
 fn check_int_one_of(val: &Value, allowed: &[i64]) -> Result<Value, &'static str> {
-    let n = json_i64(val).ok_or(NEEDS_HOST)?;
+    let n = json_i64(val).ok_or(HOST_START_FAILED)?;
     if allowed.contains(&n) {
         Ok(Value::from(n))
     } else {
-        Err(NEEDS_HOST)
+        Err(HOST_START_FAILED)
     }
 }
 
@@ -1425,11 +1452,11 @@ fn check_int_or_null_range(val: &Value, min: i64, max: i64) -> Result<Value, &'s
     if val.is_null() {
         return Ok(Value::Null);
     }
-    let n = json_i64(val).ok_or(NEEDS_HOST)?;
+    let n = json_i64(val).ok_or(HOST_START_FAILED)?;
     if (min..=max).contains(&n) {
         Ok(Value::from(n))
     } else {
-        Err(NEEDS_HOST)
+        Err(HOST_START_FAILED)
     }
 }
 
@@ -1437,59 +1464,71 @@ fn check_agent_choice(val: &Value) -> Result<Value, &'static str> {
     if val.is_null() {
         return Ok(Value::Null);
     }
-    let s = val.as_str().ok_or(NEEDS_HOST)?;
+    let s = val.as_str().ok_or(HOST_START_FAILED)?;
     if is_agent_id(s) {
         Ok(Value::String(s.to_owned()))
     } else {
-        Err(NEEDS_HOST)
+        Err(HOST_START_FAILED)
     }
 }
 
 fn check_light_model(val: &Value) -> Result<Value, &'static str> {
-    let obj = val.as_object().ok_or(NEEDS_HOST)?;
-    let mode = obj.get("mode").and_then(Value::as_str).ok_or(NEEDS_HOST)?;
+    let obj = val.as_object().ok_or(HOST_START_FAILED)?;
+    let mode = obj
+        .get("mode")
+        .and_then(Value::as_str)
+        .ok_or(HOST_START_FAILED)?;
     match mode {
         "small" | "session" if obj.len() == 1 => Ok(json!({ "mode": mode })),
         "pinned" if obj.len() == 3 => {
             let agent_id = obj
                 .get("agentId")
                 .and_then(Value::as_str)
-                .ok_or(NEEDS_HOST)?;
-            let model = obj.get("model").and_then(Value::as_str).ok_or(NEEDS_HOST)?;
+                .ok_or(HOST_START_FAILED)?;
+            let model = obj
+                .get("model")
+                .and_then(Value::as_str)
+                .ok_or(HOST_START_FAILED)?;
             if !is_agent_id(agent_id)
                 || model.trim().is_empty()
                 || utf16_len(model) > LIGHT_MODEL_CHARS
                 || model.contains('\0')
             {
-                return Err(NEEDS_HOST);
+                return Err(HOST_START_FAILED);
             }
             Ok(json!({ "mode": "pinned", "agentId": agent_id, "model": model }))
         }
-        _ => Err(NEEDS_HOST),
+        _ => Err(HOST_START_FAILED),
     }
 }
 
 fn check_thinking_translation_model(val: &Value) -> Result<Value, &'static str> {
-    let obj = val.as_object().ok_or(NEEDS_HOST)?;
-    let mode = obj.get("mode").and_then(Value::as_str).ok_or(NEEDS_HOST)?;
+    let obj = val.as_object().ok_or(HOST_START_FAILED)?;
+    let mode = obj
+        .get("mode")
+        .and_then(Value::as_str)
+        .ok_or(HOST_START_FAILED)?;
     match mode {
         "follow" if obj.len() == 1 => Ok(json!({ "mode": "follow" })),
         "pinned" if obj.len() == 3 => {
             let agent_id = obj
                 .get("agentId")
                 .and_then(Value::as_str)
-                .ok_or(NEEDS_HOST)?;
-            let model = obj.get("model").and_then(Value::as_str).ok_or(NEEDS_HOST)?;
+                .ok_or(HOST_START_FAILED)?;
+            let model = obj
+                .get("model")
+                .and_then(Value::as_str)
+                .ok_or(HOST_START_FAILED)?;
             if !is_agent_id(agent_id)
                 || model.trim().is_empty()
                 || utf16_len(model) > LIGHT_MODEL_CHARS
                 || model.contains('\0')
             {
-                return Err(NEEDS_HOST);
+                return Err(HOST_START_FAILED);
             }
             Ok(json!({ "mode": "pinned", "agentId": agent_id, "model": model }))
         }
-        _ => Err(NEEDS_HOST),
+        _ => Err(HOST_START_FAILED),
     }
 }
 
@@ -1500,7 +1539,7 @@ fn apply_general(
     let target = projected
         .get_mut("general")
         .and_then(Value::as_object_mut)
-        .ok_or(NEEDS_HOST)?;
+        .ok_or(HOST_START_FAILED)?;
     let mut changed = false;
 
     for (key, val) in raw {
@@ -1515,12 +1554,12 @@ fn apply_general(
             "lightModel" => check_light_model(val)?,
             "thinkingTranslationModel" => check_thinking_translation_model(val)?,
             "sessionTitleConstraints" => {
-                let s = val.as_str().ok_or(NEEDS_HOST)?;
+                let s = val.as_str().ok_or(HOST_START_FAILED)?;
                 if utf16_len(s) > MAX_SESSION_TITLE_CONSTRAINTS_CHARS
                     || s != s.trim()
                     || has_control_or_line_sep(s)
                 {
-                    return Err(NEEDS_HOST);
+                    return Err(HOST_START_FAILED);
                 }
                 Value::String(s.to_owned())
             }
@@ -1560,7 +1599,7 @@ fn apply_idle_sessions(
     let target = projected
         .get_mut("idleSessions")
         .and_then(Value::as_object_mut)
-        .ok_or(NEEDS_HOST)?;
+        .ok_or(HOST_START_FAILED)?;
     let mut changed = false;
     for (key, val) in raw {
         let next = match key.as_str() {
@@ -1586,7 +1625,7 @@ fn apply_started_sessions(
     let target = projected
         .get_mut("startedSessions")
         .and_then(Value::as_object_mut)
-        .ok_or(NEEDS_HOST)?;
+        .ok_or(HOST_START_FAILED)?;
     let mut changed = false;
     for (key, val) in raw {
         if !matches!(key.as_str(), "working" | "reports" | "unarchived") {
@@ -1605,7 +1644,7 @@ fn apply_browser(
     let target = projected
         .get_mut("browser")
         .and_then(Value::as_object_mut)
-        .ok_or(NEEDS_HOST)?;
+        .ok_or(HOST_START_FAILED)?;
     let mut changed = false;
     for (key, val) in raw {
         let next = match key.as_str() {
@@ -1627,7 +1666,7 @@ fn apply_bots(
     let target = projected
         .get_mut("bots")
         .and_then(Value::as_object_mut)
-        .ok_or(NEEDS_HOST)?;
+        .ok_or(HOST_START_FAILED)?;
     let mut changed = false;
     for (key, val) in raw {
         let next = match key.as_str() {
@@ -1642,8 +1681,11 @@ fn apply_bots(
 }
 
 fn check_workflow_default_step_agent(val: &Value) -> Result<Value, &'static str> {
-    let obj = val.as_object().ok_or(NEEDS_HOST)?;
-    let mode = obj.get("mode").and_then(Value::as_str).ok_or(NEEDS_HOST)?;
+    let obj = val.as_object().ok_or(HOST_START_FAILED)?;
+    let mode = obj
+        .get("mode")
+        .and_then(Value::as_str)
+        .ok_or(HOST_START_FAILED)?;
     match mode {
         "auto" | "session" if obj.len() == 1 => Ok(json!({ "mode": mode })),
         "pinned" if (3..=4).contains(&obj.len()) => {
@@ -1651,21 +1693,24 @@ fn check_workflow_default_step_agent(val: &Value) -> Result<Value, &'static str>
                 .keys()
                 .any(|k| !matches!(k.as_str(), "mode" | "agentId" | "model" | "effort"))
             {
-                return Err(NEEDS_HOST);
+                return Err(HOST_START_FAILED);
             }
             let agent_id = obj
                 .get("agentId")
                 .and_then(Value::as_str)
-                .ok_or(NEEDS_HOST)?;
+                .ok_or(HOST_START_FAILED)?;
             if !is_agent_id(agent_id) || !can_run_workflow_steps(agent_id) {
-                return Err(NEEDS_HOST);
+                return Err(HOST_START_FAILED);
             }
-            let model = obj.get("model").and_then(Value::as_str).ok_or(NEEDS_HOST)?;
+            let model = obj
+                .get("model")
+                .and_then(Value::as_str)
+                .ok_or(HOST_START_FAILED)?;
             if model.trim().is_empty()
                 || utf16_len(model) > LIGHT_MODEL_CHARS
                 || model.contains('\0')
             {
-                return Err(NEEDS_HOST);
+                return Err(HOST_START_FAILED);
             }
             let mut out = Map::new();
             out.insert("mode".into(), Value::String("pinned".into()));
@@ -1681,31 +1726,31 @@ fn check_workflow_default_step_agent(val: &Value) -> Result<Value, &'static str>
                     {
                         out.insert("effort".into(), Value::String(e.clone()));
                     }
-                    _ => return Err(NEEDS_HOST),
+                    _ => return Err(HOST_START_FAILED),
                 }
             }
             Ok(Value::Object(out))
         }
-        _ => Err(NEEDS_HOST),
+        _ => Err(HOST_START_FAILED),
     }
 }
 
 fn check_workflow_custom_models(val: &Value) -> Result<Value, &'static str> {
-    let obj = val.as_object().ok_or(NEEDS_HOST)?;
+    let obj = val.as_object().ok_or(HOST_START_FAILED)?;
     let mut out = Map::new();
     for (agent_id, list_val) in obj {
         if !is_agent_id(agent_id) {
-            return Err(NEEDS_HOST);
+            return Err(HOST_START_FAILED);
         }
-        let arr = list_val.as_array().ok_or(NEEDS_HOST)?;
+        let arr = list_val.as_array().ok_or(HOST_START_FAILED)?;
         if arr.len() > 100 {
-            return Err(NEEDS_HOST);
+            return Err(HOST_START_FAILED);
         }
         let mut clean = Vec::with_capacity(arr.len());
         for item in arr {
-            let s = item.as_str().ok_or(NEEDS_HOST)?;
+            let s = item.as_str().ok_or(HOST_START_FAILED)?;
             if s.trim().is_empty() || utf16_len(s) > LIGHT_MODEL_CHARS || s.contains('\0') {
-                return Err(NEEDS_HOST);
+                return Err(HOST_START_FAILED);
             }
             clean.push(Value::String(s.to_owned()));
         }
@@ -1715,11 +1760,11 @@ fn check_workflow_custom_models(val: &Value) -> Result<Value, &'static str> {
 }
 
 fn check_workflow_custom_model_tiers(val: &Value) -> Result<Value, &'static str> {
-    let obj = val.as_object().ok_or(NEEDS_HOST)?;
+    let obj = val.as_object().ok_or(HOST_START_FAILED)?;
     let mut out = Map::new();
     for (key, tier_val) in obj {
         if key.trim().is_empty() || utf16_len(key) > 260 || key.contains('\0') {
-            return Err(NEEDS_HOST);
+            return Err(HOST_START_FAILED);
         }
         let tier = check_str_one_of(tier_val, &["fast", "balanced", "strong"])?;
         out.insert(key.clone(), tier);
@@ -1734,15 +1779,15 @@ fn apply_workflow(
     let target = projected
         .get_mut("workflow")
         .and_then(Value::as_object_mut)
-        .ok_or(NEEDS_HOST)?;
+        .ok_or(HOST_START_FAILED)?;
     let mut changed = false;
     for (key, val) in raw {
         let next = match key.as_str() {
             "enabled" => check_bool(val)?,
             "maxWorkingSteps" => {
-                let n = json_i64(val).ok_or(NEEDS_HOST)?;
+                let n = json_i64(val).ok_or(HOST_START_FAILED)?;
                 if !(1..=12).contains(&n) {
-                    return Err(NEEDS_HOST);
+                    return Err(HOST_START_FAILED);
                 }
                 Value::from(n)
             }
@@ -1758,22 +1803,22 @@ fn apply_workflow(
 }
 
 fn normalize_app_icon(val: &Value) -> Result<Value, &'static str> {
-    let s = val.as_str().ok_or(NEEDS_HOST)?;
+    let s = val.as_str().ok_or(HOST_START_FAILED)?;
     if s == "default" {
         return Ok(Value::String("kettu".into()));
     }
     if APP_ICONS.contains(&s) {
         Ok(Value::String(s.to_owned()))
     } else {
-        Err(NEEDS_HOST)
+        Err(HOST_START_FAILED)
     }
 }
 
 fn normalize_tray_icon_color(val: &Value) -> Result<Value, &'static str> {
-    let s = val.as_str().ok_or(NEEDS_HOST)?.trim();
-    let hex = s.strip_prefix('#').ok_or(NEEDS_HOST)?;
+    let s = val.as_str().ok_or(HOST_START_FAILED)?.trim();
+    let hex = s.strip_prefix('#').ok_or(HOST_START_FAILED)?;
     if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(NEEDS_HOST);
+        return Err(HOST_START_FAILED);
     }
     if hex.len() == 3 {
         let b = hex.as_bytes();
@@ -1791,7 +1836,7 @@ fn normalize_tray_icon_color(val: &Value) -> Result<Value, &'static str> {
     if hex.len() == 6 {
         return Ok(Value::String(format!("#{}", hex.to_ascii_uppercase())));
     }
-    Err(NEEDS_HOST)
+    Err(HOST_START_FAILED)
 }
 
 fn normalize_text_size(val: &Value) -> Result<Value, &'static str> {
@@ -1804,7 +1849,7 @@ fn normalize_text_size(val: &Value) -> Result<Value, &'static str> {
         Some("small") => Ok(Value::from(14)),
         Some("default") => Ok(Value::from(15)),
         Some("large") => Ok(Value::from(16)),
-        _ => Err(NEEDS_HOST),
+        _ => Err(HOST_START_FAILED),
     }
 }
 
@@ -1817,26 +1862,26 @@ fn migrate_code_size(val: &Value) -> Result<Value, &'static str> {
             -1 => Ok(Value::from(11)),
             0 => Ok(Value::from(12)),
             1 => Ok(Value::from(13)),
-            _ => Err(NEEDS_HOST),
+            _ => Err(HOST_START_FAILED),
         };
     }
     match val.as_str() {
         Some("small") => Ok(Value::from(11)),
         Some("default") => Ok(Value::from(12)),
         Some("large") => Ok(Value::from(13)),
-        _ => Err(NEEDS_HOST),
+        _ => Err(HOST_START_FAILED),
     }
 }
 
 fn normalize_zoom(val: &Value) -> Result<Value, &'static str> {
-    let f = val.as_f64().ok_or(NEEDS_HOST)?;
+    let f = val.as_f64().ok_or(HOST_START_FAILED)?;
     if !f.is_finite() {
-        return Err(NEEDS_HOST);
+        return Err(HOST_START_FAILED);
     }
     let scaled = f * 100.0;
     let percent = scaled.round();
     if !(50.0..=200.0).contains(&percent) || (scaled - percent).abs() > ZOOM_EPSILON {
-        return Err(NEEDS_HOST);
+        return Err(HOST_START_FAILED);
     }
     let pct_i = percent as i64;
     if pct_i % 100 == 0 {
@@ -1851,7 +1896,7 @@ fn is_sidebar_page(s: &str) -> bool {
 }
 
 fn read_sidebar_pages(val: &Value) -> Result<Vec<String>, &'static str> {
-    let arr = val.as_array().ok_or(NEEDS_HOST)?;
+    let arr = val.as_array().ok_or(HOST_START_FAILED)?;
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for item in arr {
@@ -1928,15 +1973,15 @@ fn normalize_toolbar_settings(
 ) -> Result<(Vec<String>, Vec<String>, Vec<String>), &'static str> {
     let left_arr = match raw_left {
         None => None,
-        Some(v) => Some(v.as_array().ok_or(NEEDS_HOST)?),
+        Some(v) => Some(v.as_array().ok_or(HOST_START_FAILED)?),
     };
     let right_arr = match raw_right {
         None => None,
-        Some(v) => Some(v.as_array().ok_or(NEEDS_HOST)?),
+        Some(v) => Some(v.as_array().ok_or(HOST_START_FAILED)?),
     };
     let hidden_arr = match raw_hidden {
         None => None,
-        Some(v) => Some(v.as_array().ok_or(NEEDS_HOST)?),
+        Some(v) => Some(v.as_array().ok_or(HOST_START_FAILED)?),
     };
 
     let mut hidden = match hidden_arr {
@@ -2016,7 +2061,7 @@ fn tray_widget_sizes(kind: &str) -> Option<(&'static [&'static str], &'static st
 }
 
 fn read_tray_widgets(val: &Value) -> Result<Value, &'static str> {
-    let arr = val.as_array().ok_or(NEEDS_HOST)?;
+    let arr = val.as_array().ok_or(HOST_START_FAILED)?;
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for entry in arr {
@@ -2042,7 +2087,7 @@ fn read_tray_widgets(val: &Value) -> Result<Value, &'static str> {
 }
 
 fn read_model_line(val: &Value) -> Result<Value, &'static str> {
-    let obj = val.as_object().ok_or(NEEDS_HOST)?;
+    let obj = val.as_object().ok_or(HOST_START_FAILED)?;
     let mut order = Vec::new();
     if let Some(arr) = obj.get("order").and_then(Value::as_array) {
         for item in arr {
@@ -2083,11 +2128,11 @@ fn read_model_line(val: &Value) -> Result<Value, &'static str> {
 }
 
 fn check_theme_mix(val: &Value) -> Result<Value, &'static str> {
-    let obj = val.as_object().ok_or(NEEDS_HOST)?;
+    let obj = val.as_object().ok_or(HOST_START_FAILED)?;
     let mut out = Map::new();
     for (part, choice) in obj {
         if matches!(part.as_str(), "appIcon" | "trayIcon") {
-            let b = choice.as_bool().ok_or(NEEDS_HOST)?;
+            let b = choice.as_bool().ok_or(HOST_START_FAILED)?;
             out.insert(part.clone(), Value::Bool(b));
             continue;
         }
@@ -2095,25 +2140,25 @@ fn check_theme_mix(val: &Value) -> Result<Value, &'static str> {
             part.as_str(),
             "backgrounds" | "fileIcons" | "sounds" | "code"
         ) {
-            return Err(NEEDS_HOST);
+            return Err(HOST_START_FAILED);
         }
-        let s = choice.as_str().ok_or(NEEDS_HOST)?;
+        let s = choice.as_str().ok_or(HOST_START_FAILED)?;
         if s == "theme" || s == "builtin" || is_theme_id(s) {
             out.insert(part.clone(), Value::String(s.to_owned()));
         } else {
-            return Err(NEEDS_HOST);
+            return Err(HOST_START_FAILED);
         }
     }
     Ok(Value::Object(out))
 }
 
 fn check_theme_components(val: &Value) -> Result<Value, &'static str> {
-    let obj = val.as_object().ok_or(NEEDS_HOST)?;
+    let obj = val.as_object().ok_or(HOST_START_FAILED)?;
     let mut out = Map::new();
     for (part, choice) in obj {
-        let s = choice.as_str().ok_or(NEEDS_HOST)?;
+        let s = choice.as_str().ok_or(HOST_START_FAILED)?;
         if !is_theme_id(s) {
-            return Err(NEEDS_HOST);
+            return Err(HOST_START_FAILED);
         }
         out.insert(part.clone(), Value::String(s.to_owned()));
     }
@@ -2121,15 +2166,15 @@ fn check_theme_components(val: &Value) -> Result<Value, &'static str> {
 }
 
 fn check_user_fonts(val: &Value) -> Result<Value, &'static str> {
-    let obj = val.as_object().ok_or(NEEDS_HOST)?;
+    let obj = val.as_object().ok_or(HOST_START_FAILED)?;
     let mut out = Map::new();
     for (role, family) in obj {
         if !USER_FONT_KEYS.contains(&role.as_str()) {
-            return Err(NEEDS_HOST);
+            return Err(HOST_START_FAILED);
         }
-        let s = family.as_str().ok_or(NEEDS_HOST)?;
+        let s = family.as_str().ok_or(HOST_START_FAILED)?;
         if !is_font_family_name(s) {
-            return Err(NEEDS_HOST);
+            return Err(HOST_START_FAILED);
         }
         out.insert(role.clone(), Value::String(s.to_owned()));
     }
@@ -2143,16 +2188,16 @@ fn apply_appearance(
     let target = projected
         .get_mut("appearance")
         .and_then(Value::as_object_mut)
-        .ok_or(NEEDS_HOST)?;
+        .ok_or(HOST_START_FAILED)?;
     let mut changed = false;
 
     for (key, val) in raw {
         let next = match key.as_str() {
             "theme" => check_str_one_of(val, &["system", "light", "dark"])?,
             "colorTheme" => {
-                let s = val.as_str().ok_or(NEEDS_HOST)?;
+                let s = val.as_str().ok_or(HOST_START_FAILED)?;
                 if !is_theme_id(s) {
-                    return Err(NEEDS_HOST);
+                    return Err(HOST_START_FAILED);
                 }
                 Value::String(s.to_owned())
             }
@@ -2184,9 +2229,9 @@ fn apply_appearance(
             }
             "trayIconColor" => normalize_tray_icon_color(val)?,
             "uiSize" => {
-                let n = json_i64(val).ok_or(NEEDS_HOST)?;
+                let n = json_i64(val).ok_or(HOST_START_FAILED)?;
                 if !(12..=16).contains(&n) {
-                    return Err(NEEDS_HOST);
+                    return Err(HOST_START_FAILED);
                 }
                 Value::from(n)
             }
@@ -2196,7 +2241,7 @@ fn apply_appearance(
             "zoom" => normalize_zoom(val)?,
             "sidebarArrangement" => check_str_one_of(val, &["byHost", "flat"])?,
             "sidebarStyle" => {
-                let s = val.as_str().ok_or(NEEDS_HOST)?;
+                let s = val.as_str().ok_or(HOST_START_FAILED)?;
                 Value::String(
                     if s == "activity" {
                         "activity"
@@ -2266,14 +2311,14 @@ fn apply_appearance(
 }
 
 fn check_always_open_in(val: &Value) -> Result<Value, &'static str> {
-    let obj = val.as_object().ok_or(NEEDS_HOST)?;
+    let obj = val.as_object().ok_or(HOST_START_FAILED)?;
     if obj.len() > MAX_LINK_SITES {
-        return Err(NEEDS_HOST);
+        return Err(HOST_START_FAILED);
     }
     let mut out = Map::new();
     for (site, dest) in obj {
         if !is_link_site(site) {
-            return Err(NEEDS_HOST);
+            return Err(HOST_START_FAILED);
         }
         let d = check_str_one_of(dest, &["browser", "session"])?;
         out.insert(site.clone(), d);
@@ -2288,7 +2333,7 @@ fn apply_thread(
     let target = projected
         .get_mut("thread")
         .and_then(Value::as_object_mut)
-        .ok_or(NEEDS_HOST)?;
+        .ok_or(HOST_START_FAILED)?;
     let mut changed = false;
     for (key, val) in raw {
         let next = match key.as_str() {
@@ -2317,7 +2362,7 @@ fn apply_thread(
 }
 
 fn check_notification_sounds(val: &Value) -> Result<Value, &'static str> {
-    let obj = val.as_object().ok_or(NEEDS_HOST)?;
+    let obj = val.as_object().ok_or(HOST_START_FAILED)?;
     let mut merged = Map::new();
     for &(scenario, default_preset) in NOTIFICATION_SOUND_SCENARIOS {
         merged.insert(scenario.into(), Value::String(default_preset.into()));
@@ -2327,7 +2372,7 @@ fn check_notification_sounds(val: &Value) -> Result<Value, &'static str> {
             .iter()
             .any(|(s, _)| *s == scenario.as_str())
         {
-            return Err(NEEDS_HOST);
+            return Err(HOST_START_FAILED);
         }
         let preset = check_str_one_of(preset_val, NOTIFICATION_SOUND_PRESETS)?;
         merged.insert(scenario.clone(), preset);
@@ -2342,7 +2387,7 @@ fn apply_notifications(
     let target = projected
         .get_mut("notifications")
         .and_then(Value::as_object_mut)
-        .ok_or(NEEDS_HOST)?;
+        .ok_or(HOST_START_FAILED)?;
     let mut changed = false;
     for (key, val) in raw {
         let next = match key.as_str() {
@@ -2537,43 +2582,43 @@ fn validate_global_shortcut(raw: &str, is_macos: bool) -> Option<(String, Parsed
 }
 
 fn check_desktop_global_shortcut(val: &Value) -> Result<Value, &'static str> {
-    let s = val.as_str().ok_or(NEEDS_HOST)?;
+    let s = val.as_str().ok_or(HOST_START_FAILED)?;
     if s.is_empty() {
         return Ok(Value::String(String::new()));
     }
     let is_macos = cfg!(target_os = "macos");
-    let (normalized, parsed) = validate_global_shortcut(s, is_macos).ok_or(NEEDS_HOST)?;
+    let (normalized, parsed) = validate_global_shortcut(s, is_macos).ok_or(HOST_START_FAILED)?;
     if !is_macos && parsed.ctrl {
         if parsed.mod_key {
-            return Err(NEEDS_HOST);
+            return Err(HOST_START_FAILED);
         }
         let physical = normalized.replacen("Ctrl+", "Mod+", 1);
-        validate_global_shortcut(&physical, false).ok_or(NEEDS_HOST)?;
+        validate_global_shortcut(&physical, false).ok_or(HOST_START_FAILED)?;
     }
     Ok(Value::String(normalized))
 }
 
 fn check_stop_session_shortcut(val: &Value) -> Result<Value, &'static str> {
-    let s = val.as_str().ok_or(NEEDS_HOST)?;
+    let s = val.as_str().ok_or(HOST_START_FAILED)?;
     if matches!(s, "esc" | "double-esc" | "off") {
         return Ok(Value::String(s.to_owned()));
     }
-    let (normalized, _) = validate_custom_shortcut(s, false).ok_or(NEEDS_HOST)?;
+    let (normalized, _) = validate_custom_shortcut(s, false).ok_or(HOST_START_FAILED)?;
     Ok(Value::String(normalized))
 }
 
 fn check_shortcut_overrides(val: &Value) -> Result<Value, &'static str> {
-    let obj = val.as_object().ok_or(NEEDS_HOST)?;
+    let obj = val.as_object().ok_or(HOST_START_FAILED)?;
     let mut out = Map::new();
     for (id, binding_val) in obj {
         let Some((_, default_keys)) = CUSTOMIZABLE_SHORTCUTS
             .iter()
             .find(|(known, _)| *known == id.as_str())
         else {
-            return Err(NEEDS_HOST);
+            return Err(HOST_START_FAILED);
         };
-        let s = binding_val.as_str().ok_or(NEEDS_HOST)?;
-        let (normalized, _) = validate_custom_shortcut(s, false).ok_or(NEEDS_HOST)?;
+        let s = binding_val.as_str().ok_or(HOST_START_FAILED)?;
+        let (normalized, _) = validate_custom_shortcut(s, false).ok_or(HOST_START_FAILED)?;
         if normalized != *default_keys {
             out.insert(id.clone(), Value::String(normalized));
         }
@@ -2588,7 +2633,7 @@ fn apply_shortcuts(
     let target = projected
         .get_mut("shortcuts")
         .and_then(Value::as_object_mut)
-        .ok_or(NEEDS_HOST)?;
+        .ok_or(HOST_START_FAILED)?;
     let mut changed = false;
     for (key, val) in raw {
         let next = match key.as_str() {
@@ -2611,16 +2656,16 @@ fn apply_git(
     let target = projected
         .get_mut("git")
         .and_then(Value::as_object_mut)
-        .ok_or(NEEDS_HOST)?;
+        .ok_or(HOST_START_FAILED)?;
     let mut changed = false;
     for (key, val) in raw {
         let next = match key.as_str() {
             "backgroundFetch" => check_bool(val)?,
             "newSessionWorkspace" => check_str_one_of(val, &["local", "worktree", "remember"])?,
             "autoFixMaxFailures" => {
-                let n = json_i64(val).ok_or(NEEDS_HOST)?;
+                let n = json_i64(val).ok_or(HOST_START_FAILED)?;
                 if !(1..=20).contains(&n) {
-                    return Err(NEEDS_HOST);
+                    return Err(HOST_START_FAILED);
                 }
                 Value::from(n)
             }
@@ -2639,14 +2684,14 @@ fn apply_terminal(
     let target = projected
         .get_mut("terminal")
         .and_then(Value::as_object_mut)
-        .ok_or(NEEDS_HOST)?;
+        .ok_or(HOST_START_FAILED)?;
     let mut changed = false;
     for (key, val) in raw {
         match key.as_str() {
             "fontSize" => {
-                let n = json_i64(val).ok_or(NEEDS_HOST)?;
+                let n = json_i64(val).ok_or(HOST_START_FAILED)?;
                 if !(9..=24).contains(&n) {
-                    return Err(NEEDS_HOST);
+                    return Err(HOST_START_FAILED);
                 }
                 target.insert(key.clone(), Value::from(n));
                 changed = true;
@@ -2659,9 +2704,9 @@ fn apply_terminal(
                 if val.is_null() {
                     continue;
                 }
-                let s = val.as_str().ok_or(NEEDS_HOST)?;
+                let s = val.as_str().ok_or(HOST_START_FAILED)?;
                 if !is_font_family_name(s) {
-                    return Err(NEEDS_HOST);
+                    return Err(HOST_START_FAILED);
                 }
                 target.insert(key.clone(), Value::String(s.to_owned()));
                 changed = true;
@@ -2679,7 +2724,7 @@ fn apply_updates(
     let target = projected
         .get_mut("updates")
         .and_then(Value::as_object_mut)
-        .ok_or(NEEDS_HOST)?;
+        .ok_or(HOST_START_FAILED)?;
     let mut changed = false;
     for (key, val) in raw {
         let next = match key.as_str() {
@@ -2696,7 +2741,7 @@ fn apply_updates(
 }
 
 fn read_usage_indicators(val: &Value) -> Result<Value, &'static str> {
-    let arr = val.as_array().ok_or(NEEDS_HOST)?;
+    let arr = val.as_array().ok_or(HOST_START_FAILED)?;
     let mut kept = HashSet::new();
     for item in arr {
         if let Some(s) = item.as_str()
@@ -2720,7 +2765,7 @@ fn apply_usage(
     let target = projected
         .get_mut("usage")
         .and_then(Value::as_object_mut)
-        .ok_or(NEEDS_HOST)?;
+        .ok_or(HOST_START_FAILED)?;
     let mut changed = false;
     for (key, val) in raw {
         let next = match key.as_str() {
@@ -2745,7 +2790,7 @@ fn apply_cloud(
     let target = projected
         .get_mut("cloud")
         .and_then(Value::as_object_mut)
-        .ok_or(NEEDS_HOST)?;
+        .ok_or(HOST_START_FAILED)?;
     let mut changed = false;
     for (key, val) in raw {
         if !matches!(key.as_str(), "enabled" | "marketplaceCatalog") {
@@ -2764,7 +2809,7 @@ fn apply_cli(
     let target = projected
         .get_mut("cli")
         .and_then(Value::as_object_mut)
-        .ok_or(NEEDS_HOST)?;
+        .ok_or(HOST_START_FAILED)?;
     let Some(agents_val) = raw.get("agents") else {
         return Ok(false);
     };
@@ -2784,7 +2829,7 @@ fn apply_remote_desktop(
     let target = projected
         .get_mut("remoteDesktop")
         .and_then(Value::as_object_mut)
-        .ok_or(NEEDS_HOST)?;
+        .ok_or(HOST_START_FAILED)?;
     let mut changed = false;
     for (key, val) in raw {
         let next = match key.as_str() {
@@ -2805,7 +2850,7 @@ fn apply_onboarding(
     let target = projected
         .get_mut("onboarding")
         .and_then(Value::as_object_mut)
-        .ok_or(NEEDS_HOST)?;
+        .ok_or(HOST_START_FAILED)?;
     let mut changed = false;
     for (key, val) in raw {
         let next = match key.as_str() {
@@ -3496,7 +3541,7 @@ mod tests {
     }
 
     #[test]
-    fn invalid_settings_and_unsupported_versions_return_needs_host() {
+    fn invalid_settings_and_unsupported_versions_return_host_start_failed() {
         let cases = [
             "not json",
             "{}",
@@ -3519,8 +3564,8 @@ mod tests {
             dir.write(SETTINGS_FILE_NAME, body);
             assert_eq!(
                 load_settings(dir.path(), false, None),
-                Err(NEEDS_HOST),
-                "expected needs_host for case {idx}: {body}"
+                Err(HOST_START_FAILED),
+                "expected host_start_failed for case {idx}: {body}"
             );
         }
     }

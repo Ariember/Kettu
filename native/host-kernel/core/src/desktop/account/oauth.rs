@@ -1,17 +1,19 @@
-//! Native official OAuth refresh-token exchange for already signed-in desktop profiles.
+//! Native official OAuth refresh-token exchange, PKCE browser sign-in, and token revocation
+//! for desktop profiles.
 //!
-//! Used off the UI thread by desktop profile sync and webhook connectors to obtain short-lived
-//! official Kettu access tokens without waking the Node.js host when direct official HTTPS is
-//! configured. Mirrors `src/host-services/account/index.ts`, `store.ts`, and
+//! Used off the UI thread by desktop account, profile sync, and webhook connectors to obtain
+//! short-lived official Kettu access tokens, complete browser sign-in, and revoke grants using
+//! official Kettu endpoints and configured proxy settings. Mirrors
+//! `src/host-services/account/index.ts`, `loopback.ts`, `store.ts`, and
 //! `src/shared/account-api.ts`.
 //!
 //! Invariants:
-//! - Only contacts the fixed official endpoint `https://www.kettu.sh/api/oauth/token` over HTTPS
-//!   with `reqwest` blocking rustls, no redirects, tightly bounded timeouts, and a 64 KiB response
-//!   cap.
-//! - Preflights settings, proxy policy, active environment proxies, and custom account URL
-//!   overrides strictly BEFORE any lock, disk write, or network request. `Err("needs_host")` is
-//!   never returned after any side effect.
+//! - Only contacts fixed official `https://www.kettu.sh` endpoints over HTTPS with `reqwest`
+//!   blocking rustls, no redirects, tightly bounded timeouts, and bounded response caps.
+//! - Honors `networkProxy` (including DPAPI-sealed authenticated URLs), `proxy`, and standard
+//!   environment proxy variables (`HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`).
+//! - Preflights settings, proxy policy, and official endpoint policy strictly BEFORE any lock,
+//!   disk write, or network request.
 //! - Serializes concurrent rotation per profile both in-process and cross-process via
 //!   `<profile>/remote/account.json.refresh.lock`.
 //! - Re-validates account identity and compares the original sealed grant on disk before atomic
@@ -24,40 +26,57 @@ use std::collections::HashMap;
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use reqwest::Url;
 use reqwest::blocking::Client;
 use reqwest::header::{ACCEPT, CONTENT_TYPE};
 use reqwest::redirect::Policy;
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 
 use super::store::{
-    ACCOUNT_VERSION, AccountLoadState, CONFLICT, MAX_STORED_TOKEN_CHARS, NEEDS_HOST,
-    OPERATION_RESTRICTED, REQUEST_FAILED, StoredAccount, account_file, check_dir_or_missing,
-    check_profile_dir, check_store_file, is_regular_single_link_file, is_symlink_or_reparse,
-    json_i64_opt, opt_bool_field, read_account_state, read_checked_file, utf16_len,
-    write_file_atomic,
+    ACCOUNT_VERSION, AccountLoadState, CONFLICT, MAX_STORED_TOKEN_CHARS, OPERATION_RESTRICTED,
+    REQUEST_FAILED, StoredAccount, account_file, check_dir_or_missing, check_profile_dir,
+    check_store_file, device_id_file, ensure_private_dir, is_regular_single_link_file,
+    is_symlink_or_reparse, json_i64_opt, json_safe_u64, load_or_create_device_id, opt_bool_field,
+    read_account_state, read_checked_file, sha256_hex, utf16_len, write_file_atomic,
 };
 use super::vault::{
     CredentialCipher, SecretBytes, SystemCredentialCipher, open_account_token, seal_account_token,
     zero_bytes, zero_string,
 };
+use super::{AccountLimits, SignInPhase, with_profile_state};
 
 const OFFICIAL_ACCOUNT_HOST: &str = "www.kettu.sh";
 const OFFICIAL_ACCOUNT_PORT: u16 = 443;
+const OFFICIAL_ORIGIN: &str = "https://www.kettu.sh";
 const OFFICIAL_TOKEN_PATH: &str = "/api/oauth/token";
+const OFFICIAL_REVOKE_PATH: &str = "/api/oauth/revoke";
+const OFFICIAL_ME_PATH: &str = "/api/v1/me";
 const OFFICIAL_TOKEN_ENDPOINT: &str = "https://www.kettu.sh/api/oauth/token";
+const OFFICIAL_REVOKE_ENDPOINT: &str = "https://www.kettu.sh/api/oauth/revoke";
+const OFFICIAL_ME_ENDPOINT: &str = "https://www.kettu.sh/api/v1/me";
 const ACCOUNT_URL_ENV: &str = "KETTU_ACCOUNT_URL";
 const DESKTOP_CLIENT_ID: &str = "kettu-desktop";
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+const LOOPBACK_POLL_DELAY: Duration = Duration::from_millis(50);
+const LOOPBACK_READ_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_LOOPBACK_REQUEST_BYTES: usize = 8 * 1024;
 const MAX_TOKEN_RESPONSE_BYTES: usize = 64 * 1024;
+const MAX_ME_RESPONSE_BYTES: usize = 256 * 1024;
+const MAX_PROXY_URL_CHARS: usize = 4096;
+const MAX_SEALED_PROXY_BYTES: usize = 128 * 1024;
 const MAX_ACCESS_TOKEN_CHARS: usize = 8192;
 const EXPIRY_MARGIN_MS: i64 = 60_000;
 const MAX_EXPIRES_IN_SECS: f64 = 365.0 * 24.0 * 3600.0;
@@ -98,10 +117,19 @@ impl fmt::Debug for Access {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ProxyMode {
-    Environment,
-    Off,
+#[derive(Debug)]
+pub(crate) enum ProxyRoute {
+    Direct,
+    Proxy(SecretBytes),
+}
+
+impl ProxyRoute {
+    pub(crate) fn fingerprint(&self) -> String {
+        match self {
+            Self::Direct => "direct".to_owned(),
+            Self::Proxy(secret) => sha256_hex(secret.as_bytes()),
+        }
+    }
 }
 
 struct HttpResponse {
@@ -119,6 +147,7 @@ trait TokenTransport: Sync {
     fn post_refresh(
         &self,
         endpoint: &Url,
+        proxy: &ProxyRoute,
         client_id: &str,
         refresh_token: &SecretBytes,
     ) -> Result<HttpResponse, &'static str>;
@@ -126,10 +155,61 @@ trait TokenTransport: Sync {
 
 struct ReqwestTokenTransport;
 
+fn build_client_for_proxy(proxy: &ProxyRoute) -> Result<Client, &'static str> {
+    let mut builder = Client::builder()
+        .no_proxy()
+        .https_only(true)
+        .redirect(Policy::none())
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(REQUEST_TIMEOUT);
+    if let ProxyRoute::Proxy(secret) = proxy {
+        let proxy_str = secret.as_str().map_err(|_| REQUEST_FAILED)?;
+        let req_proxy = reqwest::Proxy::all(proxy_str).map_err(|_| REQUEST_FAILED)?;
+        builder = builder.proxy(req_proxy);
+    }
+    builder.build().map_err(|_| REQUEST_FAILED)
+}
+
+pub(crate) fn proxy_fingerprint(raw: &Value) -> Result<String, &'static str> {
+    let env_lookup = |key: &str| std::env::var(key).ok();
+    check_account_url_env(&env_lookup)?;
+    let proxy = resolve_proxy_for_host(
+        raw,
+        OFFICIAL_ACCOUNT_HOST,
+        OFFICIAL_ACCOUNT_PORT,
+        &SystemCredentialCipher,
+        &env_lookup,
+    )?;
+    Ok(proxy.fingerprint())
+}
+
+pub(crate) fn build_https_client(raw: &Value) -> Result<(Client, String), &'static str> {
+    build_https_client_with(raw, &SystemCredentialCipher, &|key| std::env::var(key).ok())
+}
+
+fn build_https_client_with(
+    raw: &Value,
+    cipher: &dyn CredentialCipher,
+    env_lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<(Client, String), &'static str> {
+    check_account_url_env(env_lookup)?;
+    let proxy = resolve_proxy_for_host(
+        raw,
+        OFFICIAL_ACCOUNT_HOST,
+        OFFICIAL_ACCOUNT_PORT,
+        cipher,
+        env_lookup,
+    )?;
+    let fp = proxy.fingerprint();
+    let client = build_client_for_proxy(&proxy)?;
+    Ok((client, fp))
+}
+
 impl TokenTransport for ReqwestTokenTransport {
     fn post_refresh(
         &self,
         endpoint: &Url,
+        proxy: &ProxyRoute,
         client_id: &str,
         refresh_token: &SecretBytes,
     ) -> Result<HttpResponse, &'static str> {
@@ -137,13 +217,7 @@ impl TokenTransport for ReqwestTokenTransport {
         let refresh_str = refresh_token.as_str().map_err(|_| REQUEST_FAILED)?;
         let form_body = encode_refresh_form(client_id, refresh_str);
 
-        let client = Client::builder()
-            .no_proxy()
-            .redirect(Policy::none())
-            .connect_timeout(CONNECT_TIMEOUT)
-            .timeout(REQUEST_TIMEOUT)
-            .build()
-            .map_err(|_| REQUEST_FAILED)?;
+        let client = build_client_for_proxy(proxy)?;
 
         let send_res = client
             .post(validated)
@@ -198,11 +272,9 @@ impl Default for LockOptions<'static> {
 /// Refreshes the official Kettu OAuth grant for an already signed-in desktop `profile`.
 ///
 /// Runs blocking HTTPS against the fixed official endpoint using `reqwest` rustls with no
-/// redirects and must be invoked off the UI thread. Persists rotated refresh tokens atomically
-/// to `<profile>/remote/account.json` without ever writing the access token to disk.
-///
-/// Returns `Err("needs_host")` only during preflight before any lock, disk write, or network call
-/// when settings, proxy routing, or account URL overrides require the Node.js host.
+/// redirects and configured proxy settings, and must be invoked off the UI thread. Persists
+/// rotated refresh tokens atomically to `<profile>/remote/account.json` without ever writing
+/// the access token to disk.
 pub fn refresh(profile: &Path, raw: &Value) -> Result<Access, &'static str> {
     let lock_opts = LockOptions::default();
     refresh_with(
@@ -224,7 +296,7 @@ fn refresh_with(
     lock_opts: &LockOptions<'_>,
 ) -> Result<Access, &'static str> {
     // Preflight strictly before acquiring locks, touching disk, or making network calls.
-    let endpoint = preflight(profile, raw, cipher, env_lookup)?;
+    let (endpoint, proxy) = preflight(profile, raw, cipher, env_lookup)?;
 
     // Serialize concurrent refresh rotations for this profile in-process and cross-process.
     let profile_mutex = profile_refresh_mutex(profile);
@@ -232,7 +304,7 @@ fn refresh_with(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     *cache = None;
-    rotate(profile, cipher, transport, lock_opts, &endpoint)
+    rotate(profile, cipher, transport, lock_opts, &endpoint, &proxy)
 }
 
 /// Obtain a token for the current grant. Passing a refused token only rotates
@@ -262,7 +334,7 @@ fn access_with(
     env_lookup: &dyn Fn(&str) -> Option<String>,
     lock_opts: &LockOptions<'_>,
 ) -> Result<Arc<Access>, &'static str> {
-    let endpoint = preflight(profile, raw, cipher, env_lookup)?;
+    let (endpoint, proxy) = preflight(profile, raw, cipher, env_lookup)?;
     let slot = profile_refresh_mutex(profile);
     let mut cache = slot
         .lock()
@@ -272,12 +344,14 @@ fn access_with(
         && !refused.is_some_and(|old| std::ptr::eq(old, token.as_ref()))
         && let AccountLoadState::SignedIn(account) = read_account_state(profile)
         && token.matches_account(&account.profile.id)
-        && token.grant == super::store::sha256_hex(account.token.as_bytes())
+        && token.grant == sha256_hex(account.token.as_bytes())
     {
         return Ok(Arc::clone(token));
     }
     *cache = None;
-    let token = Arc::new(rotate(profile, cipher, transport, lock_opts, &endpoint)?);
+    let token = Arc::new(rotate(
+        profile, cipher, transport, lock_opts, &endpoint, &proxy,
+    )?);
     *cache = Some(Arc::clone(&token));
     Ok(token)
 }
@@ -296,6 +370,60 @@ pub(super) fn supported(profile: &Path, raw: &Value) -> bool {
     .is_ok()
 }
 
+pub(super) fn preflight_check(profile: &Path, raw: &Value) -> Result<(), &'static str> {
+    preflight(profile, raw, &SystemCredentialCipher, &|key| {
+        std::env::var(key).ok()
+    })
+    .map(|_| ())
+}
+
+pub(super) fn parse_me_limits(me: &Value) -> AccountLimits {
+    let mut limits = AccountLimits::default();
+    if let Some(plan) = me.get("plan").and_then(Value::as_object)
+        && let Some(id) = plan.get("id").and_then(Value::as_str)
+        && !id.is_empty()
+        && let Some(name) = plan.get("name").and_then(Value::as_str)
+        && !name.is_empty()
+        && let Some(storage) = plan.get("storageBytes").and_then(json_safe_u64)
+    {
+        let max_devices = match plan.get("maxDevices") {
+            Some(Value::Null) => Some(None),
+            Some(v) => json_safe_u64(v).map(Some),
+            None => None,
+        };
+        if let Some(max_dev) = max_devices {
+            limits.plan_name = Some(name.to_owned());
+            limits.max_devices = max_dev;
+            limits.max_storage_bytes = Some(storage);
+        }
+    }
+    if let Some(usage) = me.get("usage").and_then(Value::as_object)
+        && let Some(devices) = usage.get("devices").and_then(json_safe_u64)
+        && let Some(storage) = usage.get("storageBytes").and_then(json_safe_u64)
+    {
+        limits.devices = Some(devices);
+        limits.storage_bytes = Some(storage);
+    }
+    if let Some(balance) = me
+        .get("points")
+        .and_then(Value::as_object)
+        .and_then(|p| p.get("balance"))
+        .and_then(json_safe_u64)
+    {
+        limits.points = Some(balance);
+    }
+    limits
+}
+
+fn normalize_me_nullable_string(val: Option<&Value>) -> Result<Value, &'static str> {
+    match val {
+        Some(Value::Null) => Ok(Value::Null),
+        Some(Value::String(s)) if s.is_empty() => Ok(Value::Null),
+        Some(Value::String(s)) => Ok(Value::String(s.clone())),
+        _ => Err(REQUEST_FAILED),
+    }
+}
+
 /// Refresh profile metadata under the same lock as grant rotation. A late
 /// /me response must never bring a signed-out account back or undo a rotation.
 pub(super) fn save_me(profile: &Path, access: &Access, me: &Value) -> Result<(), &'static str> {
@@ -312,31 +440,34 @@ pub(super) fn save_me(profile: &Path, access: &Access, me: &Value) -> Result<(),
     };
     if !access.matches_account(&current.profile.id)
         || current.profile.id != me["account"]["id"]
-        || access.grant != super::store::sha256_hex(current.token.as_bytes())
+        || access.grant != sha256_hex(current.token.as_bytes())
     {
         return Err(CONFLICT);
     }
+    let name = normalize_me_nullable_string(me["account"].get("name"))?;
+    let avatar_url = normalize_me_nullable_string(me["account"].get("avatarUrl"))?;
     let doc = json!({
         "version": ACCOUNT_VERSION,
         "profile": {
-            "id":current.profile.id,
-            "email":me["account"]["email"],
-            "name":me["account"]["name"],
-            "avatarUrl":me["account"]["avatarUrl"],
+            "id": current.profile.id,
+            "email": me["account"]["email"],
+            "name": name,
+            "avatarUrl": avatar_url,
         },
-        "subscription":me["subscription"]["status"],
-        "token":current.token,
-        "encrypted":current.encrypted,
-        "plainText":current.plain_text,
+        "subscription": me["subscription"]["status"],
+        "token": current.token,
+        "encrypted": current.encrypted,
+        "plainText": current.plain_text,
     });
-    if me["account"].get("avatarUrl").is_none() || me["account"].get("name").is_none() {
-        return Err(REQUEST_FAILED);
-    }
     let updated = super::store::parse_stored_account(&doc).ok_or(REQUEST_FAILED)?;
     if current != updated {
         let text = SecretBytes::new(serde_json::to_vec(&doc).map_err(|_| REQUEST_FAILED)?);
         write_file_atomic(&file, text.as_bytes())?;
     }
+    let limits = parse_me_limits(me);
+    with_profile_state(profile, |st| {
+        st.limits = Some((current.profile.id, limits));
+    });
     Ok(())
 }
 
@@ -346,6 +477,7 @@ fn rotate(
     transport: &dyn TokenTransport,
     lock_opts: &LockOptions<'_>,
     endpoint: &Url,
+    proxy: &ProxyRoute,
 ) -> Result<Access, &'static str> {
     let _file_lock_guard = acquire_refresh_lock(profile, lock_opts)?;
 
@@ -361,12 +493,12 @@ fn rotate(
     };
     let original_refresh = open_and_validate_refresh_token(&original, cipher)?;
 
-    // Perform the single bounded refresh exchange. No `needs_host` fallback beyond this point.
-    let response = transport.post_refresh(endpoint, DESKTOP_CLIENT_ID, &original_refresh)?;
+    // Perform the single bounded refresh exchange.
+    let response = transport.post_refresh(endpoint, proxy, DESKTOP_CLIENT_ID, &original_refresh)?;
     drop(original_refresh);
 
     let now_ms = (lock_opts.now_ms)();
-    let parsed = parse_token_response(&response, &original.profile.id, now_ms)?;
+    let parsed = parse_token_response(&response, Some(&original.profile.id), now_ms)?;
     drop(response);
 
     // Re-verify disk state and compare the original sealed grant before atomic persistence.
@@ -385,19 +517,17 @@ fn preflight(
     raw: &Value,
     cipher: &dyn CredentialCipher,
     env_lookup: &dyn Fn(&str) -> Option<String>,
-) -> Result<Url, &'static str> {
-    let proxy_mode = parse_settings_for_refresh(raw)?;
+) -> Result<(Url, ProxyRoute), &'static str> {
+    validate_cloud_enabled_settings(raw)?;
     check_account_url_env(env_lookup)?;
     let endpoint = validate_official_token_endpoint(OFFICIAL_TOKEN_ENDPOINT)?;
-    if proxy_mode == ProxyMode::Environment
-        && has_active_env_proxy(
-            OFFICIAL_ACCOUNT_HOST,
-            Some(OFFICIAL_ACCOUNT_PORT),
-            env_lookup,
-        )
-    {
-        return Err(NEEDS_HOST);
-    }
+    let proxy = resolve_proxy_for_host(
+        raw,
+        OFFICIAL_ACCOUNT_HOST,
+        OFFICIAL_ACCOUNT_PORT,
+        cipher,
+        env_lookup,
+    )?;
 
     // Validate profile containment and readable signed-in state before creating any lock file.
     check_profile_dir(profile)?;
@@ -412,43 +542,176 @@ fn preflight(
     let preflight_refresh = open_and_validate_refresh_token(&stored, cipher)?;
     drop(preflight_refresh);
 
-    Ok(endpoint)
+    Ok((endpoint, proxy))
 }
 
-fn parse_settings_for_refresh(raw: &Value) -> Result<ProxyMode, &'static str> {
+fn validate_cloud_enabled_settings(raw: &Value) -> Result<(), &'static str> {
     let map = match raw {
-        Value::Null => return Ok(ProxyMode::Environment),
+        Value::Null => return Ok(()),
         Value::Object(map) => map,
-        _ => return Err(NEEDS_HOST),
+        _ => return Err(REQUEST_FAILED),
     };
 
     if matches!(map.get("unread"), Some(Value::Bool(true))) {
-        return Err(NEEDS_HOST);
+        return Err(REQUEST_FAILED);
     }
     if let Some(version) = map.get("version")
         && json_i64_opt(Some(version)) != Some(1)
     {
-        return Err(NEEDS_HOST);
+        return Err(REQUEST_FAILED);
     }
 
     let cloud = match map.get("cloud") {
         None | Some(Value::Null) => true,
         Some(Value::Object(obj)) => opt_bool_field(obj, "enabled", true)?,
-        Some(_) => return Err(NEEDS_HOST),
+        Some(_) => return Err(REQUEST_FAILED),
     };
     if !cloud {
         return Err(OPERATION_RESTRICTED);
     }
+    Ok(())
+}
 
-    match map.get("proxy") {
-        None | Some(Value::Null) => Ok(ProxyMode::Environment),
-        Some(Value::Object(obj)) => match obj.get("mode").and_then(Value::as_str) {
-            Some("off") => Ok(ProxyMode::Off),
-            Some("environment") => Ok(ProxyMode::Environment),
-            _ => Err(NEEDS_HOST),
-        },
-        Some(_) => Err(NEEDS_HOST),
+pub(crate) fn resolve_proxy_for_host(
+    raw: &Value,
+    host: &str,
+    port: u16,
+    cipher: &dyn CredentialCipher,
+    env_lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<ProxyRoute, &'static str> {
+    let map = match raw {
+        Value::Null => return resolve_env_proxy(host, port, env_lookup),
+        Value::Object(map) => map,
+        _ => return Err(REQUEST_FAILED),
+    };
+
+    if matches!(map.get("unread"), Some(Value::Bool(true))) {
+        return Err(REQUEST_FAILED);
     }
+    if let Some(version) = map.get("version")
+        && json_i64_opt(Some(version)) != Some(1)
+    {
+        return Err(REQUEST_FAILED);
+    }
+
+    let stored = map
+        .get("networkProxy")
+        .filter(|v| !v.is_null())
+        .or_else(|| map.get("proxy").filter(|v| !v.is_null()));
+
+    let Some(cfg) = stored else {
+        return resolve_env_proxy(host, port, env_lookup);
+    };
+    let obj = cfg.as_object().ok_or(REQUEST_FAILED)?;
+    let mode = match obj.get("mode") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(_) => return Err(REQUEST_FAILED),
+    };
+    let has_url = obj.get("url").is_some_and(|v| !v.is_null());
+    let has_sealed = obj.get("sealedUrl").is_some_and(|v| !v.is_null());
+
+    match mode {
+        Some("off" | "direct") if !has_url && !has_sealed => return Ok(ProxyRoute::Direct),
+        Some("environment") if !has_url && !has_sealed => {
+            return resolve_env_proxy(host, port, env_lookup);
+        }
+        None | Some("custom" | "manual") => {}
+        _ => return Err(REQUEST_FAILED),
+    }
+
+    if has_url && has_sealed {
+        return Err(REQUEST_FAILED);
+    }
+    let no_proxy = match obj.get("noProxy") {
+        None | Some(Value::Null) => "",
+        Some(Value::String(s)) => s.as_str(),
+        Some(_) => return Err(REQUEST_FAILED),
+    };
+    let secret_url = if has_sealed {
+        let sealed = obj
+            .get("sealedUrl")
+            .and_then(Value::as_str)
+            .ok_or(REQUEST_FAILED)?;
+        if sealed.is_empty() || sealed.len() > MAX_SEALED_PROXY_BYTES * 2 {
+            return Err(REQUEST_FAILED);
+        }
+        if !cipher.available() || cipher.plain_text() {
+            return Err(OPERATION_RESTRICTED);
+        }
+        let ciphertext = STANDARD
+            .decode(sealed.as_bytes())
+            .map_err(|_| REQUEST_FAILED)?;
+        if ciphertext.is_empty() || ciphertext.len() > MAX_SEALED_PROXY_BYTES {
+            return Err(REQUEST_FAILED);
+        }
+        let plain = SecretBytes::new(cipher.decrypt(&ciphertext)?);
+        let url_str = plain.as_str().map_err(|_| REQUEST_FAILED)?;
+        validate_proxy_url(url_str)?
+    } else if has_url {
+        let url_str = obj
+            .get("url")
+            .and_then(Value::as_str)
+            .ok_or(REQUEST_FAILED)?;
+        validate_proxy_url(url_str)?
+    } else {
+        return Err(REQUEST_FAILED);
+    };
+
+    if is_no_proxy_match(host, Some(port), no_proxy) {
+        Ok(ProxyRoute::Direct)
+    } else {
+        Ok(ProxyRoute::Proxy(secret_url))
+    }
+}
+
+fn resolve_env_proxy(
+    host: &str,
+    port: u16,
+    env_lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<ProxyRoute, &'static str> {
+    const PROXY_VARS: [&str; 4] = ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"];
+    let no_proxy = env_lookup("NO_PROXY")
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| env_lookup("no_proxy"))
+        .unwrap_or_default();
+    if is_no_proxy_match(host, Some(port), &no_proxy) {
+        return Ok(ProxyRoute::Direct);
+    }
+    for var in PROXY_VARS {
+        if let Some(raw) = env_lookup(var) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return validate_proxy_url(trimmed).map(ProxyRoute::Proxy);
+            }
+        }
+    }
+    Ok(ProxyRoute::Direct)
+}
+
+fn validate_proxy_url(raw: &str) -> Result<SecretBytes, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || utf16_len(trimmed) > MAX_PROXY_URL_CHARS
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(REQUEST_FAILED);
+    }
+    let candidate = if trimmed.contains("://") {
+        trimmed.to_owned()
+    } else {
+        format!("http://{trimmed}")
+    };
+    let parsed = Url::parse(&candidate).map_err(|_| REQUEST_FAILED)?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host_str().is_none_or(str::is_empty)
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || !(parsed.path().is_empty() || parsed.path() == "/")
+    {
+        return Err(REQUEST_FAILED);
+    }
+    Ok(SecretBytes::new(candidate.into_bytes()))
 }
 
 fn check_account_url_env(env_lookup: &dyn Fn(&str) -> Option<String>) -> Result<(), &'static str> {
@@ -459,7 +722,7 @@ fn check_account_url_env(env_lookup: &dyn Fn(&str) -> Option<String>) -> Result<
     if trimmed.is_empty() {
         return Ok(());
     }
-    let url = Url::parse(trimmed).map_err(|_| NEEDS_HOST)?;
+    let url = Url::parse(trimmed).map_err(|_| OPERATION_RESTRICTED)?;
     let path = url.path().trim_end_matches('/');
     if url.scheme() == "https"
         && url.host_str() == Some(OFFICIAL_ACCOUNT_HOST)
@@ -472,18 +735,18 @@ fn check_account_url_env(env_lookup: &dyn Fn(&str) -> Option<String>) -> Result<
     {
         Ok(())
     } else {
-        Err(NEEDS_HOST)
+        Err(OPERATION_RESTRICTED)
     }
 }
 
-fn validate_official_token_endpoint(raw: &str) -> Result<Url, &'static str> {
+fn validate_official_endpoint(raw: &str, expected_path: &str) -> Result<Url, &'static str> {
     let url = Url::parse(raw).map_err(|_| OPERATION_RESTRICTED)?;
     let allowed = url.scheme() == "https"
         && url.host_str() == Some(OFFICIAL_ACCOUNT_HOST)
         && url.port().is_none()
         && url.username().is_empty()
         && url.password().is_none()
-        && url.path() == OFFICIAL_TOKEN_PATH
+        && url.path() == expected_path
         && url.query().is_none()
         && url.fragment().is_none();
     if allowed {
@@ -493,23 +756,734 @@ fn validate_official_token_endpoint(raw: &str) -> Result<Url, &'static str> {
     }
 }
 
-fn has_active_env_proxy(
-    host: &str,
-    port: Option<u16>,
-    env_lookup: &dyn Fn(&str) -> Option<String>,
-) -> bool {
-    const PROXY_VARS: [&str; 4] = ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"];
-    let has_proxy = PROXY_VARS
-        .iter()
-        .any(|var| env_lookup(var).is_some_and(|v| !v.trim().is_empty()));
-    if !has_proxy {
-        return false;
+fn validate_official_token_endpoint(raw: &str) -> Result<Url, &'static str> {
+    validate_official_endpoint(raw, OFFICIAL_TOKEN_PATH)
+}
+
+pub(crate) fn official_page(path: &str, zh: bool) -> String {
+    let prefix = if zh { "/zh-CN" } else { "" };
+    format!("{OFFICIAL_ORIGIN}{prefix}{path}")
+}
+
+fn validate_official_page_url(raw: &str) -> Result<Url, &'static str> {
+    if raw.chars().any(char::is_control) {
+        return Err(OPERATION_RESTRICTED);
     }
-    let no_proxy = env_lookup("NO_PROXY")
-        .filter(|v| !v.trim().is_empty())
-        .or_else(|| env_lookup("no_proxy"))
-        .unwrap_or_default();
-    !is_no_proxy_match(host, port, &no_proxy)
+    let url = Url::parse(raw).map_err(|_| OPERATION_RESTRICTED)?;
+    let path = url.path();
+    let allowed_path = path.starts_with("/account/")
+        || path.starts_with("/zh-CN/account/")
+        || path == "/signin/app/"
+        || path == "/zh-CN/signin/app/";
+    if url.scheme() == "https"
+        && url.host_str() == Some(OFFICIAL_ACCOUNT_HOST)
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.fragment().is_none()
+        && allowed_path
+    {
+        Ok(url)
+    } else {
+        Err(OPERATION_RESTRICTED)
+    }
+}
+
+pub(crate) fn open_official_page(path: &str, zh: bool) -> Result<(), &'static str> {
+    let url = validate_official_page_url(&official_page(path, zh))?;
+    open_validated_official_url(&url)
+}
+
+pub(crate) fn open_validated_official_url(url: &Url) -> Result<(), &'static str> {
+    let checked = validate_official_page_url(url.as_str())?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+        let system = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .filter(|p| {
+                p.is_absolute()
+                    && p.ends_with("Windows")
+                    && p.components().count() == 3
+                    && matches!(
+                        p.components().next(),
+                        Some(std::path::Component::Prefix(prefix))
+                            if matches!(prefix.kind(), std::path::Prefix::Disk(_))
+                    )
+            })
+            .ok_or(REQUEST_FAILED)?;
+        let status = Command::new(system.join("System32").join("rundll32.exe"))
+            .args(["url.dll,FileProtocolHandler", checked.as_str()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000)
+            .status()
+            .map_err(|_| REQUEST_FAILED)?;
+        return status.success().then_some(()).ok_or(REQUEST_FAILED);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::process::{Command, Stdio};
+        let status = Command::new("/usr/bin/open")
+            .arg(checked.as_str())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|_| REQUEST_FAILED)?;
+        return status.success().then_some(()).ok_or(REQUEST_FAILED);
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        use std::process::{Command, Stdio};
+        let opener = ["/usr/bin/xdg-open", "/bin/xdg-open"]
+            .into_iter()
+            .find(|p| Path::new(p).is_file())
+            .ok_or(REQUEST_FAILED)?;
+        let status = Command::new(opener)
+            .arg(checked.as_str())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|_| REQUEST_FAILED)?;
+        return status.success().then_some(()).ok_or(REQUEST_FAILED);
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = checked;
+        Err(OPERATION_RESTRICTED)
+    }
+}
+
+pub(crate) fn revoke_token(raw: &Value, refresh_token: &SecretBytes) -> Result<(), &'static str> {
+    revoke_with(raw, refresh_token, &SystemCredentialCipher, &|key| {
+        std::env::var(key).ok()
+    })
+}
+
+fn revoke_with(
+    raw: &Value,
+    refresh_token: &SecretBytes,
+    cipher: &dyn CredentialCipher,
+    env_lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<(), &'static str> {
+    let endpoint = validate_official_endpoint(OFFICIAL_REVOKE_ENDPOINT, OFFICIAL_REVOKE_PATH)?;
+    let (client, _) = build_https_client_with(raw, cipher, env_lookup)?;
+    let token_str = refresh_token.as_str().map_err(|_| REQUEST_FAILED)?;
+    let form_body = encode_revoke_form(DESKTOP_CLIENT_ID, token_str);
+    let resp = client
+        .post(endpoint)
+        .header(ACCEPT, "application/json")
+        .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(form_body.as_bytes().to_vec())
+        .send()
+        .map_err(|_| REQUEST_FAILED)?;
+    drop(form_body);
+    if resp.status().is_success() {
+        Ok(())
+    } else {
+        Err(REQUEST_FAILED)
+    }
+}
+
+fn encode_revoke_form(client_id: &str, refresh_token: &str) -> SecretBytes {
+    let body = form_urlencoded::Serializer::new(String::new())
+        .append_pair("token", refresh_token)
+        .append_pair("token_type_hint", "refresh_token")
+        .append_pair("client_id", client_id)
+        .finish();
+    SecretBytes::new(body.into_bytes())
+}
+
+fn encode_code_exchange_form(
+    client_id: &str,
+    code: &str,
+    redirect_uri: &str,
+    verifier: &str,
+) -> SecretBytes {
+    let body = form_urlencoded::Serializer::new(String::new())
+        .append_pair("grant_type", "authorization_code")
+        .append_pair("client_id", client_id)
+        .append_pair("code", code)
+        .append_pair("redirect_uri", redirect_uri)
+        .append_pair("code_verifier", verifier)
+        .finish();
+    SecretBytes::new(body.into_bytes())
+}
+
+fn new_pkce() -> Result<(SecretBytes, String), &'static str> {
+    let mut raw = [0u8; 32];
+    getrandom::fill(&mut raw).map_err(|_| REQUEST_FAILED)?;
+    let verifier = URL_SAFE_NO_PAD.encode(raw);
+    zero_bytes(&mut raw);
+    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+    Ok((SecretBytes::new(verifier.into_bytes()), challenge))
+}
+
+fn new_state() -> Result<String, &'static str> {
+    let mut raw = [0u8; 24];
+    getrandom::fill(&mut raw).map_err(|_| REQUEST_FAILED)?;
+    Ok(URL_SAFE_NO_PAD.encode(raw))
+}
+
+fn build_client_info_json(device_id: &str) -> Result<String, &'static str> {
+    let raw_name = std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "desktop".to_owned());
+    let name: String = raw_name
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(100)
+        .collect();
+    let name = if name.is_empty() {
+        "desktop".to_owned()
+    } else {
+        name
+    };
+    let info = json!({
+        "kind": "desktop",
+        "name": name,
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "version": env!("CARGO_PKG_VERSION"),
+        "device_id": device_id,
+    });
+    serde_json::to_string(&info).map_err(|_| REQUEST_FAILED)
+}
+
+fn build_authorize_url(
+    redirect_uri: &str,
+    challenge: &str,
+    state: &str,
+    client_info_json: &str,
+    zh: bool,
+) -> Result<Url, &'static str> {
+    let mut url = validate_official_page_url(&official_page("/signin/app/", zh))?;
+    url.query_pairs_mut()
+        .append_pair("client_id", DESKTOP_CLIENT_ID)
+        .append_pair("redirect_uri", redirect_uri)
+        .append_pair("code_challenge", challenge)
+        .append_pair("code_challenge_method", "S256")
+        .append_pair("state", state)
+        .append_pair("client_info", client_info_json);
+    validate_official_page_url(url.as_str())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum LoopbackDecision {
+    NotFound,
+    WrongState,
+    MissingCode,
+    Denied,
+    DeviceLimit,
+    Error,
+    Code(String),
+}
+
+pub(crate) fn parse_loopback_callback(request: &[u8], expected_state: &str) -> LoopbackDecision {
+    let Ok(text) = std::str::from_utf8(request) else {
+        return LoopbackDecision::NotFound;
+    };
+    let Some(first_line) = text.lines().next() else {
+        return LoopbackDecision::NotFound;
+    };
+    let mut parts = first_line.split_whitespace();
+    let Some(method) = parts.next() else {
+        return LoopbackDecision::NotFound;
+    };
+    let Some(target) = parts.next() else {
+        return LoopbackDecision::NotFound;
+    };
+    if method != "GET" || !target.starts_with('/') {
+        return LoopbackDecision::NotFound;
+    }
+    let Ok(parsed) = Url::parse(&format!("http://127.0.0.1{target}")) else {
+        return LoopbackDecision::NotFound;
+    };
+    if parsed.path() != "/callback" {
+        return LoopbackDecision::NotFound;
+    }
+    let mut state: Option<String> = None;
+    let mut code: Option<String> = None;
+    let mut error: Option<String> = None;
+    for (k, v) in parsed.query_pairs() {
+        match k.as_ref() {
+            "state" if state.is_none() => state = Some(v.into_owned()),
+            "code" if code.is_none() => code = Some(v.into_owned()),
+            "error" if error.is_none() => error = Some(v.into_owned()),
+            _ => {}
+        }
+    }
+    if state.as_deref() != Some(expected_state) {
+        return LoopbackDecision::WrongState;
+    }
+    if let Some(err) = error.filter(|e| !e.is_empty()) {
+        return match err.as_str() {
+            "access_denied" => LoopbackDecision::Denied,
+            "device_limit" => LoopbackDecision::DeviceLimit,
+            _ => LoopbackDecision::Error,
+        };
+    }
+    match code.filter(|c| !c.is_empty()) {
+        Some(c) => LoopbackDecision::Code(c),
+        None => LoopbackDecision::MissingCode,
+    }
+}
+
+fn send_loopback_text(stream: &mut TcpStream, status: u16, reason: &str, body: &str) {
+    let response = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(response.as_bytes());
+    let _ = stream.flush();
+}
+
+fn send_loopback_redirect(stream: &mut TcpStream, location: &str) {
+    let response = format!(
+        "HTTP/1.1 302 Found\r\nLocation: {location}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+    );
+    let _ = stream.write_all(response.as_bytes());
+    let _ = stream.flush();
+}
+
+fn read_loopback_request(stream: &mut TcpStream) -> Vec<u8> {
+    let _ = stream.set_read_timeout(Some(LOOPBACK_READ_TIMEOUT));
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 1024];
+    while buf.len() < MAX_LOOPBACK_REQUEST_BYTES {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                let take = n.min(MAX_LOOPBACK_REQUEST_BYTES - buf.len());
+                buf.extend_from_slice(&chunk[..take]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.windows(2).any(|w| w == b"\n\n")
+                {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    buf
+}
+
+pub(crate) struct PreparedSignIn {
+    profile: PathBuf,
+    raw: Value,
+    zh: bool,
+    listener: TcpListener,
+    redirect_uri: String,
+    verifier: SecretBytes,
+    state: String,
+    authorize_url: Url,
+}
+
+impl PreparedSignIn {
+    pub(crate) fn prepare(profile: &Path, raw: &Value, zh: bool) -> Result<Self, &'static str> {
+        validate_cloud_enabled_settings(raw)?;
+        let env_lookup = |key: &str| std::env::var(key).ok();
+        check_account_url_env(&env_lookup)?;
+        let _ = resolve_proxy_for_host(
+            raw,
+            OFFICIAL_ACCOUNT_HOST,
+            OFFICIAL_ACCOUNT_PORT,
+            &SystemCredentialCipher,
+            &env_lookup,
+        )?;
+        check_profile_dir(profile)?;
+        let file = account_file(profile);
+        check_store_file(&file)?;
+        check_store_file(&device_id_file(profile))?;
+        if !matches!(read_account_state(profile), AccountLoadState::SignedOut) {
+            return Err(OPERATION_RESTRICTED);
+        }
+        let device_id = load_or_create_device_id(profile)?;
+        let (verifier, challenge) = new_pkce()?;
+        let state = new_state()?;
+        let listener = TcpListener::bind("127.0.0.1:0").map_err(|_| REQUEST_FAILED)?;
+        listener.set_nonblocking(true).map_err(|_| REQUEST_FAILED)?;
+        let port = listener.local_addr().map_err(|_| REQUEST_FAILED)?.port();
+        let redirect_uri = format!("http://127.0.0.1:{port}/callback");
+        let client_info_json = build_client_info_json(&device_id)?;
+        let authorize_url =
+            build_authorize_url(&redirect_uri, &challenge, &state, &client_info_json, zh)?;
+        with_profile_state(profile, |st| {
+            st.sign_in_phase = SignInPhase::SigningIn;
+            st.signed_out_reason = None;
+            st.signed_out_failure = None;
+            st.devices_url_available = false;
+        });
+        Ok(Self {
+            profile: profile.to_path_buf(),
+            raw: raw.clone(),
+            zh,
+            listener,
+            redirect_uri,
+            verifier,
+            state,
+            authorize_url,
+        })
+    }
+
+    pub(crate) fn open_browser(&self) -> Result<(), &'static str> {
+        if let Err(err) = open_validated_official_url(&self.authorize_url) {
+            with_profile_state(&self.profile, |st| {
+                st.sign_in_phase = SignInPhase::Idle;
+                st.signed_out_failure = Some("local");
+            });
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn wait_and_complete(self, cancelled: &AtomicBool) {
+        let deadline = Instant::now() + SIGN_IN_TIMEOUT;
+        let failure_text = if self.zh {
+            "登录失败，请返回 Oinas 重试。"
+        } else {
+            "Sign-in failed. Return to Oinas and try again."
+        };
+        let (mut callback_stream, code) = loop {
+            if cancelled.load(Ordering::Acquire) {
+                self.finish_cancelled();
+                return;
+            }
+            if Instant::now() >= deadline {
+                self.finish_failed("timeout", false);
+                return;
+            }
+            match self.listener.accept() {
+                Ok((mut stream, _)) => {
+                    let req = read_loopback_request(&mut stream);
+                    match parse_loopback_callback(&req, &self.state) {
+                        LoopbackDecision::NotFound => {
+                            send_loopback_text(&mut stream, 404, "Not Found", "Not found");
+                        }
+                        LoopbackDecision::WrongState => {
+                            send_loopback_text(
+                                &mut stream,
+                                400,
+                                "Bad Request",
+                                "This is not the sign-in Oinas is waiting for. Go back to Oinas and sign in again.",
+                            );
+                        }
+                        LoopbackDecision::MissingCode => {
+                            send_loopback_text(
+                                &mut stream,
+                                400,
+                                "Bad Request",
+                                "The sign-in came back without a code.",
+                            );
+                        }
+                        LoopbackDecision::Denied => {
+                            let loc = official_page("/signin/app/?cancelled=1", self.zh);
+                            send_loopback_redirect(&mut stream, &loc);
+                            self.finish_cancelled();
+                            return;
+                        }
+                        LoopbackDecision::DeviceLimit => {
+                            let loc = official_page("/signin/app/?cancelled=1", self.zh);
+                            send_loopback_redirect(&mut stream, &loc);
+                            self.finish_failed("device-limit", true);
+                            return;
+                        }
+                        LoopbackDecision::Error => {
+                            send_loopback_text(&mut stream, 400, "Bad Request", failure_text);
+                            self.finish_failed("service", false);
+                            return;
+                        }
+                        LoopbackDecision::Code(code) => break (stream, code),
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(LOOPBACK_POLL_DELAY);
+                }
+                Err(_) => {
+                    self.finish_failed("local", false);
+                    return;
+                }
+            }
+        };
+
+        if cancelled.load(Ordering::Acquire) {
+            send_loopback_text(
+                &mut callback_stream,
+                410,
+                "Gone",
+                "Oinas stopped this sign-in.",
+            );
+            self.finish_cancelled();
+            return;
+        }
+
+        with_profile_state(&self.profile, |st| {
+            st.sign_in_phase = SignInPhase::Saving;
+        });
+
+        let exchanged = self.exchange_and_persist(&code, cancelled);
+        match exchanged {
+            Ok(()) => {
+                let loc = official_page("/signin/app/?done=1", self.zh);
+                send_loopback_redirect(&mut callback_stream, &loc);
+            }
+            Err(SignInPersistErr::Cancelled) => {
+                send_loopback_text(
+                    &mut callback_stream,
+                    410,
+                    "Gone",
+                    "Oinas stopped this sign-in.",
+                );
+                self.finish_cancelled();
+            }
+            Err(SignInPersistErr::Failed(reason)) => {
+                send_loopback_text(&mut callback_stream, 502, "Bad Gateway", failure_text);
+                self.finish_failed(reason, reason == "device-limit");
+            }
+        }
+    }
+
+    fn finish_cancelled(&self) {
+        with_profile_state(&self.profile, |st| {
+            st.sign_in_phase = SignInPhase::Idle;
+        });
+    }
+
+    fn finish_failed(&self, failure: &'static str, devices_url: bool) {
+        with_profile_state(&self.profile, |st| {
+            st.sign_in_phase = SignInPhase::Idle;
+            st.signed_out_reason = None;
+            st.signed_out_failure = Some(failure);
+            st.devices_url_available = devices_url;
+        });
+    }
+
+    fn exchange_and_persist(
+        &self,
+        code: &str,
+        cancelled: &AtomicBool,
+    ) -> Result<(), SignInPersistErr> {
+        let (client, _) =
+            build_https_client(&self.raw).map_err(|_| SignInPersistErr::Failed("network"))?;
+        let token_endpoint = validate_official_token_endpoint(OFFICIAL_TOKEN_ENDPOINT)
+            .map_err(|_| SignInPersistErr::Failed("local"))?;
+        let verifier_str = self
+            .verifier
+            .as_str()
+            .map_err(|_| SignInPersistErr::Failed("local"))?;
+        let form =
+            encode_code_exchange_form(DESKTOP_CLIENT_ID, code, &self.redirect_uri, verifier_str);
+        let mut resp = client
+            .post(token_endpoint)
+            .header(ACCEPT, "application/json")
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(form.as_bytes().to_vec())
+            .send()
+            .map_err(|_| SignInPersistErr::Failed("network"))?;
+        drop(form);
+        let status = resp.status();
+        if status.is_redirection() {
+            return Err(SignInPersistErr::Failed("service"));
+        }
+        let mut body = Vec::new();
+        if (&mut resp)
+            .take((MAX_TOKEN_RESPONSE_BYTES + 1) as u64)
+            .read_to_end(&mut body)
+            .is_err()
+            || body.len() > MAX_TOKEN_RESPONSE_BYTES
+        {
+            zero_bytes(&mut body);
+            return Err(SignInPersistErr::Failed("network"));
+        }
+        let http_resp = HttpResponse {
+            status: status.as_u16(),
+            body,
+        };
+        if !(200..300).contains(&http_resp.status) {
+            let failure = classify_sign_in_error(&http_resp);
+            return Err(SignInPersistErr::Failed(failure));
+        }
+        let tokens = parse_token_response(&http_resp, None, now_unix_ms())
+            .map_err(|_| SignInPersistErr::Failed("service"))?;
+        drop(http_resp);
+
+        if cancelled.load(Ordering::Acquire) {
+            let _ = revoke_token(&self.raw, &tokens.refresh_token);
+            return Err(SignInPersistErr::Cancelled);
+        }
+
+        let me_endpoint = validate_official_endpoint(OFFICIAL_ME_ENDPOINT, OFFICIAL_ME_PATH)
+            .map_err(|_| SignInPersistErr::Failed("local"))?;
+        let access_str = tokens
+            .access_token
+            .as_str()
+            .map_err(|_| SignInPersistErr::Failed("service"))?;
+        let me_res = client
+            .get(me_endpoint)
+            .header(ACCEPT, "application/json")
+            .bearer_auth(access_str)
+            .send();
+        let mut me_resp = match me_res {
+            Ok(r) if r.status().is_success() => r,
+            Ok(_) => {
+                let _ = revoke_token(&self.raw, &tokens.refresh_token);
+                return Err(SignInPersistErr::Failed("service"));
+            }
+            Err(_) => {
+                let _ = revoke_token(&self.raw, &tokens.refresh_token);
+                return Err(SignInPersistErr::Failed("network"));
+            }
+        };
+        let mut me_bytes = Vec::new();
+        if (&mut me_resp)
+            .take((MAX_ME_RESPONSE_BYTES + 1) as u64)
+            .read_to_end(&mut me_bytes)
+            .is_err()
+            || me_bytes.len() > MAX_ME_RESPONSE_BYTES
+        {
+            let _ = revoke_token(&self.raw, &tokens.refresh_token);
+            return Err(SignInPersistErr::Failed("network"));
+        }
+        let Ok(me) = serde_json::from_slice::<Value>(&me_bytes) else {
+            let _ = revoke_token(&self.raw, &tokens.refresh_token);
+            return Err(SignInPersistErr::Failed("service"));
+        };
+
+        if cancelled.load(Ordering::Acquire) {
+            let _ = revoke_token(&self.raw, &tokens.refresh_token);
+            return Err(SignInPersistErr::Cancelled);
+        }
+
+        match persist_new_sign_in(
+            &self.profile,
+            &me,
+            tokens,
+            &SystemCredentialCipher,
+            cancelled,
+        ) {
+            Ok(()) => Ok(()),
+            Err((err, maybe_refresh)) => {
+                if let Some(ref rt) = maybe_refresh {
+                    let _ = revoke_token(&self.raw, rt);
+                }
+                Err(err)
+            }
+        }
+    }
+}
+
+enum SignInPersistErr {
+    Cancelled,
+    Failed(&'static str),
+}
+
+fn classify_sign_in_error(resp: &HttpResponse) -> &'static str {
+    if let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(&resp.body) {
+        match obj.get("error").and_then(Value::as_str) {
+            Some("device_limit") => return "device-limit",
+            Some("account_disabled") => return "disabled",
+            _ => {}
+        }
+    }
+    "service"
+}
+
+fn persist_new_sign_in(
+    profile: &Path,
+    me: &Value,
+    tokens: ParsedTokenResponse,
+    cipher: &dyn CredentialCipher,
+    cancelled: &AtomicBool,
+) -> Result<(), (SignInPersistErr, Option<SecretBytes>)> {
+    let ParsedTokenResponse {
+        access_token,
+        refresh_token,
+        expires_at,
+    } = tokens;
+    let refresh_str = match refresh_token.as_str() {
+        Ok(s) => s,
+        Err(_) => return Err((SignInPersistErr::Failed("service"), Some(refresh_token))),
+    };
+    let sealed = match seal_account_token(refresh_str, cipher) {
+        Ok(s) => s,
+        Err(_) => return Err((SignInPersistErr::Failed("local"), Some(refresh_token))),
+    };
+    let name = match normalize_me_nullable_string(me["account"].get("name")) {
+        Ok(v) => v,
+        Err(_) => return Err((SignInPersistErr::Failed("service"), Some(refresh_token))),
+    };
+    let avatar_url = match normalize_me_nullable_string(me["account"].get("avatarUrl")) {
+        Ok(v) => v,
+        Err(_) => return Err((SignInPersistErr::Failed("service"), Some(refresh_token))),
+    };
+    let doc = json!({
+        "version": ACCOUNT_VERSION,
+        "profile": {
+            "id": me["account"]["id"],
+            "email": me["account"]["email"],
+            "name": name,
+            "avatarUrl": avatar_url,
+        },
+        "subscription": me["subscription"]["status"],
+        "token": sealed.token,
+        "encrypted": sealed.encrypted,
+        "plainText": sealed.plain_text,
+    });
+    let Some(parsed) = super::store::parse_stored_account(&doc) else {
+        return Err((SignInPersistErr::Failed("service"), Some(refresh_token)));
+    };
+    let limits = parse_me_limits(me);
+    let slot = profile_refresh_mutex(profile);
+    let mut cache = slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if cancelled.load(Ordering::Acquire) {
+        return Err((SignInPersistErr::Cancelled, Some(refresh_token)));
+    }
+    if ensure_private_dir(profile, &profile.join("remote")).is_err() {
+        return Err((SignInPersistErr::Failed("local"), Some(refresh_token)));
+    }
+    let _file_lock = match acquire_refresh_lock(profile, &LockOptions::default()) {
+        Ok(g) => g,
+        Err(_) => return Err((SignInPersistErr::Failed("local"), Some(refresh_token))),
+    };
+    let file = account_file(profile);
+    if check_profile_dir(profile).is_err() || check_store_file(&file).is_err() {
+        return Err((SignInPersistErr::Failed("local"), Some(refresh_token)));
+    }
+    let mut serialized = match serde_json::to_string_pretty(&doc) {
+        Ok(s) => s,
+        Err(_) => return Err((SignInPersistErr::Failed("local"), Some(refresh_token))),
+    };
+    serialized.push('\n');
+    let write_res = write_file_atomic(&file, serialized.as_bytes());
+    if !sealed.encrypted {
+        zero_string(&mut serialized);
+    }
+    if write_res.is_err() {
+        return Err((SignInPersistErr::Failed("local"), Some(refresh_token)));
+    }
+    let grant = sha256_hex(sealed.token.as_bytes());
+    *cache = Some(Arc::new(Access {
+        token: access_token,
+        expires_at,
+        account_id: parsed.profile.id.clone(),
+        grant,
+    }));
+    with_profile_state(profile, |st| {
+        st.sign_in_phase = SignInPhase::Idle;
+        st.signed_out_reason = None;
+        st.signed_out_failure = None;
+        st.devices_url_available = false;
+        st.limits = Some((parsed.profile.id, limits));
+        st.invalidate_sync_and_backends();
+    });
+    drop(refresh_token);
+    Ok(())
 }
 
 fn is_no_proxy_match(host: &str, port: Option<u16>, no_proxy: &str) -> bool {
@@ -603,7 +1577,7 @@ struct ParsedTokenResponse {
 
 fn parse_token_response(
     response: &HttpResponse,
-    expected_account_id: &str,
+    expected_account_id: Option<&str>,
     now_ms: i64,
 ) -> Result<ParsedTokenResponse, &'static str> {
     if (300..400).contains(&response.status) {
@@ -645,7 +1619,9 @@ fn parse_token_response(
         return Err(REQUEST_FAILED);
     }
 
-    validate_response_account(&obj, expected_account_id)?;
+    if let Some(expected) = expected_account_id {
+        validate_response_account(&obj, expected)?;
+    }
 
     let expires_in = obj
         .get("expires_in")

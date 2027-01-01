@@ -9,7 +9,7 @@
 //! - Refuses symlinks, Windows reparse points, hardlinks (`nlink != 1`), and non-regular
 //!   files for both target files and their `.tmp` siblings.
 //! - Atomic writes use unique sibling temporary files (`0600` on Unix), `sync_all`, and
-//!   Windows-safe retry rename, and never return `Err("needs_host")`.
+//!   Windows-safe retry rename.
 
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Read, Write};
@@ -18,14 +18,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use serde_json::{Map, Value};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-pub(crate) const NEEDS_HOST: &str = "needs_host";
 pub(crate) const INVALID_REQUEST: &str = "invalid_request";
 pub(crate) const OPERATION_RESTRICTED: &str = "operation_restricted";
 pub(crate) const REQUEST_FAILED: &str = "request_failed";
 pub(crate) const CONFLICT: &str = "conflict";
+pub(crate) const UNSUPPORTED_OP: &str = "unsupported_op";
 
 pub(crate) const ACCOUNT_VERSION: i64 = 1;
 pub(crate) const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
@@ -405,7 +407,7 @@ pub(crate) fn ensure_private_dir(profile: &Path, dir: &Path) -> Result<(), &'sta
 }
 
 /// Atomically writes `bytes` to `target` using a unique sibling temporary file (`0600` on Unix),
-/// `sync_all`, and Windows-safe retry rename. Never returns `Err("needs_host")`.
+/// `sync_all`, and Windows-safe retry rename.
 pub(crate) fn write_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), &'static str> {
     let Some(parent) = target.parent() else {
         return Err(REQUEST_FAILED);
@@ -620,6 +622,35 @@ pub fn read_device_id(profile: &Path) -> Result<Option<String>, &'static str> {
     Ok(obj.get("deviceId").and_then(normalize_device_id))
 }
 
+/// Reads or creates `<profile>/remote/device-id.json` without clobbering a concurrent writer.
+pub(crate) fn load_or_create_device_id(profile: &Path) -> Result<String, &'static str> {
+    if let Some(id) = read_device_id(profile)? {
+        return Ok(id);
+    }
+    let file = device_id_file(profile);
+    check_store_file(&file)?;
+    ensure_private_dir(profile, &profile.join("remote"))?;
+    let mut random = [0u8; 24];
+    getrandom::fill(&mut random).map_err(|_| REQUEST_FAILED)?;
+    let id = URL_SAFE_NO_PAD.encode(random);
+    let bytes = serde_json::to_vec(&json!({
+        "version": DEVICE_ID_VERSION,
+        "deviceId": id,
+    }))
+    .map_err(|_| REQUEST_FAILED)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(file.parent().ok_or(REQUEST_FAILED)?)
+        .map_err(|_| REQUEST_FAILED)?;
+    tmp.write_all(&bytes).map_err(|_| REQUEST_FAILED)?;
+    tmp.as_file().sync_all().map_err(|_| REQUEST_FAILED)?;
+    match tmp.persist_noclobber(&file) {
+        Ok(_) => Ok(id),
+        Err(err) if err.error.kind() == io::ErrorKind::AlreadyExists => {
+            read_device_id(profile)?.ok_or(REQUEST_FAILED)
+        }
+        Err(_) => Err(REQUEST_FAILED),
+    }
+}
+
 /// Validates a stable installation device ID (`^[A-Za-z0-9_-]{16,64}$`).
 pub(crate) fn normalize_device_id(val: &Value) -> Option<String> {
     let trimmed = val.as_str()?.trim();
@@ -644,6 +675,6 @@ pub(crate) fn opt_bool_field(
     match obj.get(key) {
         None | Some(Value::Null) => Ok(default),
         Some(Value::Bool(b)) => Ok(*b),
-        Some(_) => Err(NEEDS_HOST),
+        Some(_) => Err(REQUEST_FAILED),
     }
 }

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Value, json};
 
-use super::{GPUI_PROFILE_LOCK_FILE, NEEDS_HOST, SETTINGS_FILE_NAME, load_settings, service};
+use super::{GPUI_PROFILE_LOCK_FILE, SETTINGS_FILE_NAME, load_settings, service};
 
 struct TempProfile(PathBuf);
 
@@ -352,8 +352,8 @@ fn patch_validation_errors_match_live_settings_error_codes() {
 }
 
 #[test]
-fn side_effect_patches_and_host_actions_delegate_without_writing() {
-    let dir = TempProfile::new("delegate");
+fn side_effect_patches_apply_natively_and_unknown_actions_return_unsupported_op() {
+    let dir = TempProfile::new("native-patches");
     let custom_scratch = if cfg!(windows) {
         r"C:\work\scratch"
     } else {
@@ -364,6 +364,7 @@ fn side_effect_patches_and_host_actions_delegate_without_writing() {
         &json!({
             "version": 1,
             "promptSuggestionsDefaultOn": true,
+            "hosting": { "enabled": true, "name": "My Desk" },
             "desktopPreferences": { "scratchRoot": custom_scratch },
             "networkProxy": { "sealedUrl": "c2VhbGVk", "noProxy": "" },
             "onboarding": { "done": false, "step": "welcome" }
@@ -371,6 +372,7 @@ fn side_effect_patches_and_host_actions_delegate_without_writing() {
         .to_string(),
     );
     dir.write("composer-drafts.json", "{}");
+    dir.write("composer-drafts.json.tmp", "{}");
     dir.write(
         "state/sessions.json",
         &json!({
@@ -389,52 +391,92 @@ fn side_effect_patches_and_host_actions_delegate_without_writing() {
     dir.write("state/projects.json", "{corrupt");
     dir.write("remote/account.json", r#"{"version":1}"#);
 
-    let before = fs::read_to_string(dir.path().join(SETTINGS_FILE_NAME)).expect("before");
     let (raw, snap) = load_settings(dir.path(), false, None).expect("load");
 
-    let delegated_requests = [
-        // restoreLastSession toggle with composer-drafts.json present must purge drafts in Node
-        json!({ "action": "patch", "patch": { "general": { "restoreLastSession": false } } }),
-        // scratchSessionSubdirs=false with corrupt projects.json delegates project-overlap check
-        json!({ "action": "patch", "patch": { "general": { "scratchSessionSubdirs": false } } }),
-        // cloud.enabled toggle with remote/account.json triggers account/sync/hosting listeners
-        json!({ "action": "patch", "patch": { "cloud": { "enabled": false } } }),
-        // cli.agents.enabled=true starts CLI listener
-        json!({ "action": "patch", "patch": { "cli": { "agents": { "enabled": true } } } }),
-        // usage.fromComputer false -> true starts external log scanner
-        json!({ "action": "patch", "patch": { "usage": { "fromComputer": true } } }),
-        // continueAfterLimit / atLimit with a quota-limited session affects background wake
-        json!({ "action": "patch", "patch": { "general": { "continueAfterLimit": true } } }),
-        json!({ "action": "patch", "patch": { "atLimit": { "codex": { "mode": "wait", "to": [] } } } }),
-        // onboarding advancing to sign-in with remote/account.json activates cloud_effective
-        json!({ "action": "patch", "patch": { "onboarding": { "step": "sign-in" } } }),
-        // sealed proxy read & keepUrl write delegate
-        json!({ "action": "networkProxy" }),
-        json!({ "action": "setNetworkProxy", "mode": "custom", "url": "http://proxy.example:8080", "noProxy": "", "keepUrl": true }),
-        // privileged / host-owned actions delegate
+    // Corrupt projects.json fails closed on direct scratch safety check without mutating disk.
+    let before = fs::read_to_string(dir.path().join(SETTINGS_FILE_NAME)).expect("before");
+    assert_eq!(
+        service(
+            dir.path(),
+            &raw,
+            &snap,
+            &json!({ "action": "patch", "patch": { "general": { "scratchSessionSubdirs": false } } }),
+            false,
+            None,
+        ),
+        Err("request_failed")
+    );
+    assert_eq!(
+        before,
+        fs::read_to_string(dir.path().join(SETTINGS_FILE_NAME)).expect("unchanged")
+    );
+
+    // Unrecognized or externally routed actions return unsupported_op without mutating disk.
+    for unknown_req in [
         json!({ "action": "desktopPermissions" }),
         json!({ "action": "setDesktopPermission", "field": "enabled", "value": true }),
-        json!({ "action": "agentToggle", "agentId": "codex", "enabled": false }),
-        json!({ "action": "gitTools" }),
+        json!({ "action": "agentUnknownOperation", "agentId": "codex", "enabled": false }),
         json!({ "action": "desktopUpdate", "command": "status" }),
         json!({ "action": "today" }),
         json!({ "action": "agentsOverview" }),
-    ];
-
-    for req in delegated_requests {
+    ] {
         assert_eq!(
-            service(dir.path(), &raw, &snap, &req, false, None),
-            Err(NEEDS_HOST),
-            "expected needs_host for {req}"
+            service(dir.path(), &raw, &snap, &unknown_req, false, None),
+            Err("unsupported_op"),
+            "expected unsupported_op for {unknown_req}"
         );
     }
 
-    let after = fs::read_to_string(dir.path().join(SETTINGS_FILE_NAME)).expect("after");
-    assert_eq!(before, after, "delegated requests must never mutate disk");
+    // restoreLastSession=false commits natively even with hosting.enabled=true and purges drafts.
+    let (r1, next) = service(
+        dir.path(),
+        &raw,
+        &snap,
+        &json!({ "action": "patch", "patch": { "general": { "restoreLastSession": false } } }),
+        false,
+        None,
+    )
+    .expect("restoreLastSession native");
+    assert_eq!(r1["general"]["restoreLastSession"], json!(false));
+    let (raw, snap) = next.expect("persisted");
+    assert!(!dir.path().join("composer-drafts.json").exists());
+    assert!(!dir.path().join("composer-drafts.json.tmp").exists());
+    assert_eq!(raw["hosting"]["enabled"], json!(true));
+    assert_eq!(raw["hosting"]["name"], json!("My Desk"));
+
+    // cloud.enabled, cli.agents.enabled, usage.fromComputer, continueAfterLimit, atLimit, onboarding
+    // all commit natively while preserving unrelated host-only keys.
+    let (r2, next) = service(
+        dir.path(),
+        &raw,
+        &snap,
+        &json!({
+            "action": "patch",
+            "patch": {
+                "cloud": { "enabled": false },
+                "cli": { "agents": { "enabled": true } },
+                "usage": { "fromComputer": true },
+                "general": { "continueAfterLimit": true },
+                "atLimit": { "codex": { "mode": "wait", "to": [] } },
+                "onboarding": { "step": "sign-in" }
+            }
+        }),
+        false,
+        None,
+    )
+    .expect("native combined patch");
+    assert_eq!(r2["cloud"]["enabled"], json!(false));
+    assert_eq!(r2["cli"]["agents"]["enabled"], json!(true));
+    assert_eq!(r2["usage"]["fromComputer"], json!(true));
+    assert_eq!(r2["general"]["continueAfterLimit"], json!(true));
+    assert_eq!(r2["onboarding"]["step"], json!("sign-in"));
+    let (raw_after, _) = next.expect("combined persisted");
+    assert_eq!(raw_after["hosting"]["enabled"], json!(true));
+    assert_eq!(raw_after["networkProxy"]["sealedUrl"], json!("c2VhbGVk"));
 }
 
 #[test]
-fn write_failure_returns_request_failed_never_needs_host() {
+fn write_failure_returns_request_failed() {
     let dir = TempProfile::new("write-fail");
     let (raw, snap) = load_settings(dir.path(), false, None).expect("load");
 
@@ -1388,19 +1430,43 @@ fn theme_state_serves_clean_cold_profile_and_delegates_custom_themes_or_tweaks()
         "invalid_request"
     );
 
-    // Safe mode delegates to Node so `themeExitSafeMode` stays synchronized.
+    // Safe mode works natively and blocks non-exit actions until exited.
+    let (safe_resp, _) = service(
+        dir.path(),
+        &raw,
+        &snap,
+        &json!({ "action": "themeState", "safeMode": "flag" }),
+        false,
+        None,
+    )
+    .expect("themeState safeMode");
+    assert_eq!(
+        safe_resp["manifest"]["safeMode"],
+        json!({ "active": true, "reason": "flag" })
+    );
+    assert_eq!(safe_resp["manifest"]["chosen"], json!("kettu"));
     assert_eq!(
         service(
             dir.path(),
             &raw,
             &snap,
-            &json!({ "action": "themeState", "safeMode": "flag" }),
+            &json!({ "action": "themeChoose", "generation": 1, "id": "kettu" }),
             false,
             None,
         )
         .unwrap_err(),
-        NEEDS_HOST
+        "operation_restricted"
     );
+    let (exited, _) = service(
+        dir.path(),
+        &raw,
+        &snap,
+        &json!({ "action": "themeExitSafeMode", "generation": 1, "keepBuiltin": false }),
+        false,
+        None,
+    )
+    .expect("themeExitSafeMode");
+    assert!(exited["manifest"].get("safeMode").is_none());
 
     // Standalone custom JSON themes and plain tweaks now serve locally.
     dir.write(
@@ -1446,7 +1512,7 @@ fn theme_state_serves_clean_cold_profile_and_delegates_custom_themes_or_tweaks()
         json!("inter")
     );
 
-    // Packages or tweaks with CSS, HTML components, minKettuVersion, or corrupt JSON still delegate.
+    // Packages or tweaks with CSS, HTML components, minKettuVersion, or corrupt JSON return explicit domain errors.
     dir.write("theme-tweaks/kettu/theme.css", ":root { color: red; }");
     assert_eq!(
         service(
@@ -1458,7 +1524,7 @@ fn theme_state_serves_clean_cold_profile_and_delegates_custom_themes_or_tweaks()
             None,
         )
         .unwrap_err(),
-        NEEDS_HOST
+        "unsupported_op"
     );
     fs::remove_file(dir.path().join("theme-tweaks/kettu/theme.css")).expect("rm tweak css");
 
@@ -1477,7 +1543,7 @@ fn theme_state_serves_clean_cold_profile_and_delegates_custom_themes_or_tweaks()
             None,
         )
         .unwrap_err(),
-        NEEDS_HOST
+        "unsupported_op"
     );
     fs::remove_dir_all(dir.path().join("themes/with-css")).expect("rm with-css");
 
@@ -1496,7 +1562,7 @@ fn theme_state_serves_clean_cold_profile_and_delegates_custom_themes_or_tweaks()
             None,
         )
         .unwrap_err(),
-        NEEDS_HOST
+        "unsupported_op"
     );
     fs::remove_dir_all(dir.path().join("themes/with-comp")).expect("rm with-comp");
 
@@ -1514,7 +1580,7 @@ fn theme_state_serves_clean_cold_profile_and_delegates_custom_themes_or_tweaks()
             None,
         )
         .unwrap_err(),
-        NEEDS_HOST
+        "unsupported_version"
     );
     fs::remove_file(dir.path().join("themes/needs-ver.json")).expect("rm needs-ver");
 
@@ -1529,7 +1595,7 @@ fn theme_state_serves_clean_cold_profile_and_delegates_custom_themes_or_tweaks()
             None,
         )
         .unwrap_err(),
-        NEEDS_HOST
+        "request_failed"
     );
 }
 
@@ -1651,13 +1717,13 @@ fn git_tools_parses_classifies_projects_and_respects_proxy_boundary() {
         })
     );
 
-    // Custom network proxy delegates to Node so proxy transport is honored.
+    // Corrupt network proxy fails closed before spawning git/gh; valid proxies resolve cleanly.
     let dir = TempProfile::new("git-tools-proxy");
     dir.write(
         SETTINGS_FILE_NAME,
         &json!({
             "version": 1,
-            "networkProxy": { "url": "http://127.0.0.1:8080", "noProxy": "" }
+            "networkProxy": { "url": "not-a-valid-proxy", "noProxy": "" }
         })
         .to_string(),
     );
@@ -1672,7 +1738,7 @@ fn git_tools_parses_classifies_projects_and_respects_proxy_boundary() {
             None,
         )
         .unwrap_err(),
-        NEEDS_HOST
+        "request_failed"
     );
     assert_eq!(
         service(
@@ -1689,7 +1755,7 @@ fn git_tools_parses_classifies_projects_and_respects_proxy_boundary() {
 }
 
 #[test]
-fn diagnostics_status_reads_local_markers_and_delegates_stateful_or_debug_flows() {
+fn diagnostics_handles_recording_cleanup_debug_markers_and_validation_locally() {
     let dir = TempProfile::new("diag-status");
     let (raw, snap) = load_settings(dir.path(), false, None).expect("load cold");
 
@@ -1744,7 +1810,7 @@ fn diagnostics_status_reads_local_markers_and_delegates_stateful_or_debug_flows(
     .expect("diagnostics expired");
     assert_eq!(resp_expired["verboseUntil"], json!(0));
 
-    // Corrupt `detailed-until.json` or debug markers delegate to Node.
+    // Corrupt `detailed-until.json` returns request_failed.
     dir.write("logs/detailed-until.json", "not-a-number");
     assert_eq!(
         service(
@@ -1756,37 +1822,107 @@ fn diagnostics_status_reads_local_markers_and_delegates_stateful_or_debug_flows(
             None,
         )
         .unwrap_err(),
-        NEEDS_HOST
+        "request_failed"
     );
     fs::remove_file(dir.path().join("logs/detailed-until.json")).expect("cleanup detailed");
 
-    dir.write("logs/debug-ports.json", "{}");
-    assert_eq!(
-        service(
-            dir.path(),
-            &raw,
-            &snap,
-            &json!({ "action": "diagnostics", "command": "status" }),
-            false,
-            None,
-        )
-        .unwrap_err(),
-        NEEDS_HOST
-    );
+    // `debug-ports.json` is parsed locally to surface `inspectorPort`.
+    dir.write("logs/debug-ports.json", r#"{"inspectorPort":9229}"#);
+    let (with_port, _) = service(
+        dir.path(),
+        &raw,
+        &snap,
+        &json!({ "action": "diagnostics", "command": "status" }),
+        false,
+        None,
+    )
+    .expect("diagnostics with debug port");
+    assert_eq!(with_port["inspectorPort"], json!(9229));
     fs::remove_file(dir.path().join("logs/debug-ports.json")).expect("cleanup debug-ports");
 
-    // Non-status commands delegate to Node; unexpected fields on status fail validation.
+    // start -> stop -> delete -> prepareDebug -> drop all execute locally.
+    let (started, _) = service(
+        dir.path(),
+        &raw,
+        &snap,
+        &json!({ "action": "diagnostics", "command": "start" }),
+        false,
+        None,
+    )
+    .expect("diagnostics start");
+    assert!(started["recordingUntil"].as_u64().unwrap_or(0) > 0);
     assert_eq!(
         service(
             dir.path(),
             &raw,
             &snap,
-            &json!({ "action": "diagnostics", "command": "start" }),
+            &json!({ "action": "diagnostics", "command": "delete" }),
             false,
             None,
         )
         .unwrap_err(),
-        NEEDS_HOST
+        "operation_restricted"
+    );
+    let (stopped, _) = service(
+        dir.path(),
+        &raw,
+        &snap,
+        &json!({ "action": "diagnostics", "command": "stop" }),
+        false,
+        None,
+    )
+    .expect("diagnostics stop");
+    assert_eq!(stopped["recordingUntil"], json!(0));
+    assert_eq!(stopped["recorded"], json!(true));
+
+    dir.write("logs/gpui-2026-12-30.log", "{\"ok\":true}\n");
+    let (deleted, _) = service(
+        dir.path(),
+        &raw,
+        &snap,
+        &json!({ "action": "diagnostics", "command": "delete" }),
+        false,
+        None,
+    )
+    .expect("diagnostics delete");
+    assert_eq!(deleted["recorded"], json!(false));
+    assert!(!dir.path().join("logs/gpui-2026-12-30.log").exists());
+
+    service(
+        dir.path(),
+        &raw,
+        &snap,
+        &json!({ "action": "diagnostics", "command": "prepareDebug" }),
+        false,
+        None,
+    )
+    .expect("diagnostics prepareDebug");
+    assert!(dir.path().join("logs/debug-once.json").is_file());
+
+    // Unimplemented report bundling commands return unsupported_op; unknown commands return invalid_request.
+    assert_eq!(
+        service(
+            dir.path(),
+            &raw,
+            &snap,
+            &json!({ "action": "diagnostics", "command": "submit", "id": 1, "confirmed": true }),
+            false,
+            None,
+        )
+        .unwrap_err(),
+        "unsupported_op"
+    );
+    assert_eq!(
+        service(
+            dir.path(),
+            &raw,
+            &snap,
+            &json!({ "action": "diagnostics", "command": "bogus" }),
+            false,
+            None,
+        )
+        .unwrap_err(),
+        "invalid_request"
     );
     assert_eq!(
         service(
@@ -2366,18 +2502,18 @@ fn custom_themes_full_local_lifecycle_and_asset_paging() {
         json!(0.75)
     );
 
-    // `darken` delegates to Node.
+    // `darken` rejects invalid non-null value or themes with no contrast issues cleanly.
     assert_eq!(
         service(
             dir.path(),
             &raw,
             &snap,
-            &json!({ "action": "themeEdit", "generation": 1, "id": "glass", "mode": "dark", "field": "darken", "value": null }),
+            &json!({ "action": "themeEdit", "generation": 1, "id": "glass", "mode": "dark", "field": "darken", "value": true }),
             false,
             None,
         )
         .unwrap_err(),
-        NEEDS_HOST
+        "invalid_request"
     );
 
     // 8. themeExport works for standalone/builtin and rejects package with font faces.
@@ -2470,8 +2606,21 @@ fn custom_themes_full_local_lifecycle_and_asset_paging() {
         None,
     )
     .expect("themeRemove glass");
-    let (_, snap_after_rm) = next.expect("reverted to kettu");
+    let (raw_after_rm, snap_after_rm) = next.expect("reverted to kettu");
     assert_eq!(snap_after_rm["appearance"]["colorTheme"], json!("kettu"));
+    assert_eq!(
+        service(
+            dir.path(),
+            &raw,
+            &snap,
+            &json!({ "action": "themeCssOpen", "generation": 1, "id": "aurora" }),
+            false,
+            None,
+        )
+        .unwrap_err(),
+        "conflict"
+    );
+    let (raw, snap) = (raw_after_rm, snap_after_rm);
     assert_eq!(rm_resp["manifest"]["chosen"], json!("kettu"));
     assert!(!dir.path().join("themes/glass").exists());
     let sources_after: Value = serde_json::from_str(
@@ -2480,18 +2629,30 @@ fn custom_themes_full_local_lifecycle_and_asset_paging() {
     .expect("valid sources");
     assert!(sources_after.get("github").is_none());
 
-    // Host-only theme actions still delegate cleanly.
-    for delegated in [
+    // Unimplemented packaging/CSS/install theme actions return unsupported_op cleanly.
+    for unsupported in [
         json!({ "action": "themeInstall", "generation": 1, "path": "/tmp/a.json", "confirmed": true }),
         json!({ "action": "themeCssOpen", "generation": 1, "id": "aurora" }),
-        json!({ "action": "themeReveal", "generation": 1, "id": "aurora", "confirmed": true }),
         json!({ "action": "themePackagePrepare", "generation": 1, "id": "aurora" }),
     ] {
         assert_eq!(
-            service(dir.path(), &raw, &snap, &delegated, false, None).unwrap_err(),
-            NEEDS_HOST
+            service(dir.path(), &raw, &snap, &unsupported, false, None).unwrap_err(),
+            "unsupported_op"
         );
     }
+    // themeReveal requires confirmed=true and rejects builtin kettu with operation_restricted.
+    assert_eq!(
+        service(
+            dir.path(),
+            &raw,
+            &snap,
+            &json!({ "action": "themeReveal", "generation": 1, "id": "kettu", "confirmed": true }),
+            false,
+            None,
+        )
+        .unwrap_err(),
+        "operation_restricted"
+    );
 }
 
 #[test]
@@ -2601,7 +2762,7 @@ fn developer_paths_and_scratch_root_local_writes_and_safety_checks() {
 }
 
 #[test]
-fn proxy_writes_plain_and_delegates_credentials_and_sealed() {
+fn proxy_writes_plain_and_seals_credentials_natively() {
     let dir = TempProfile::new("proxy-writes");
     let (raw, snap) = load_settings(dir.path(), false, None).expect("load");
 
@@ -2651,7 +2812,7 @@ fn proxy_writes_plain_and_delegates_credentials_and_sealed() {
     assert_eq!(r6["url"], json!("socks5://[::1]:1080"));
     let (raw, snap) = next.expect("browser proxy persisted");
 
-    // Inline credentials delegate to Node without mutating settings.json.
+    // Inline credentials on SOCKS are rejected with invalid_request without mutating disk.
     let before = fs::read_to_string(dir.path().join(SETTINGS_FILE_NAME)).expect("before");
     assert_eq!(
         service(
@@ -2661,18 +2822,165 @@ fn proxy_writes_plain_and_delegates_credentials_and_sealed() {
             &json!({
                 "action": "setNetworkProxy",
                 "mode": "custom",
-                "url": "http://alice:secret@proxy.local:8080",
+                "url": "socks5://alice:secret@proxy.local:1080",
                 "noProxy": ""
             }),
             false,
             None,
         )
         .unwrap_err(),
-        NEEDS_HOST
+        "invalid_request"
     );
     assert_eq!(
         before,
         fs::read_to_string(dir.path().join(SETTINGS_FILE_NAME)).expect("after")
+    );
+
+    // Sealed authenticated proxy round-trip, keepUrl bypass edits, and unavailable-cipher checks.
+    struct XorCipher {
+        key: u8,
+        avail: bool,
+    }
+    impl crate::desktop::account::vault::CredentialCipher for XorCipher {
+        fn available(&self) -> bool {
+            self.avail
+        }
+        fn encrypt(&self, plaintext: &[u8]) -> Result<Vec<u8>, &'static str> {
+            Ok(plaintext.iter().map(|b| b ^ self.key).collect())
+        }
+        fn decrypt(&self, ciphertext: &[u8]) -> Result<Vec<u8>, &'static str> {
+            Ok(ciphertext.iter().map(|b| b ^ self.key).collect())
+        }
+    }
+
+    let cipher_on = XorCipher {
+        key: 0x5a,
+        avail: true,
+    };
+    let cipher_off = XorCipher {
+        key: 0x5a,
+        avail: false,
+    };
+
+    let auth_req = json!({
+        "action": "setNetworkProxy",
+        "mode": "custom",
+        "url": "http://alice:secret@Proxy.Local:8080/",
+        "noProxy": "localhost"
+    });
+    assert_eq!(
+        super::proxy::handle_proxy_write_with(
+            dir.path(),
+            &raw,
+            &snap,
+            auth_req.as_object().unwrap(),
+            false,
+            &cipher_off,
+        )
+        .unwrap_err(),
+        "operation_restricted"
+    );
+
+    let (sealed_reply, next) = super::proxy::handle_proxy_write_with(
+        dir.path(),
+        &raw,
+        &snap,
+        auth_req.as_object().unwrap(),
+        false,
+        &cipher_on,
+    )
+    .expect("seal authenticated proxy");
+    assert_eq!(
+        sealed_reply,
+        json!({
+            "mode": "custom",
+            "url": "http://proxy.local:8080",
+            "noProxy": "localhost",
+            "authenticated": true
+        })
+    );
+    let (raw, snap) = next.expect("sealed proxy persisted");
+    assert!(raw["networkProxy"].get("url").is_none());
+    assert!(raw["networkProxy"]["sealedUrl"].as_str().is_some());
+
+    // Read returns endpoint + authenticated=true without exposing credentials.
+    let read_req = json!({ "action": "networkProxy" });
+    let (read_reply, _) = super::proxy::handle_proxy_read_with(
+        &raw,
+        read_req.as_object().unwrap(),
+        false,
+        &cipher_on,
+    )
+    .expect("read sealed proxy");
+    assert_eq!(read_reply, sealed_reply);
+    assert_eq!(
+        super::proxy::handle_proxy_read_with(
+            &raw,
+            read_req.as_object().unwrap(),
+            false,
+            &cipher_off,
+        )
+        .unwrap_err(),
+        "operation_restricted"
+    );
+
+    // keepUrl=true preserves sealed credentials for the same endpoint and rejects host transplant.
+    let keep_ok = json!({
+        "action": "setNetworkProxy",
+        "mode": "custom",
+        "url": "http://proxy.local:8080",
+        "noProxy": "localhost,internal.local",
+        "keepUrl": true
+    });
+    let (kept_reply, next) = super::proxy::handle_proxy_write_with(
+        dir.path(),
+        &raw,
+        &snap,
+        keep_ok.as_object().unwrap(),
+        false,
+        &cipher_on,
+    )
+    .expect("keepUrl same endpoint");
+    assert_eq!(kept_reply["authenticated"], json!(true));
+    assert_eq!(kept_reply["noProxy"], json!("localhost,internal.local"));
+    let (raw_kept, snap_kept) = next.expect("kept persisted");
+    assert_eq!(
+        raw_kept["networkProxy"]["sealedUrl"],
+        raw["networkProxy"]["sealedUrl"]
+    );
+
+    let keep_wrong_host = json!({
+        "action": "setNetworkProxy",
+        "mode": "custom",
+        "url": "http://evil.example:8080",
+        "noProxy": "",
+        "keepUrl": true
+    });
+    assert_eq!(
+        super::proxy::handle_proxy_write_with(
+            dir.path(),
+            &raw_kept,
+            &snap_kept,
+            keep_wrong_host.as_object().unwrap(),
+            false,
+            &cipher_on,
+        )
+        .unwrap_err(),
+        "invalid_request"
+    );
+
+    let (resolved_url, resolved_no_proxy) =
+        super::proxy::resolve_network_proxy_env_with(&raw_kept, &cipher_on)
+            .expect("resolve sealed proxy env")
+            .expect("proxy present");
+    assert_eq!(
+        resolved_url.as_str().expect("utf8 url"),
+        "http://alice:secret@Proxy.Local:8080"
+    );
+    assert_eq!(resolved_no_proxy, "localhost,internal.local");
+    assert_eq!(
+        super::proxy::resolve_network_proxy_env_with(&raw_kept, &cipher_off).unwrap_err(),
+        "operation_restricted"
     );
 }
 

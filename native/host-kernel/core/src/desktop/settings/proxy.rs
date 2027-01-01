@@ -2,26 +2,43 @@
 //! `setBrowserProxy` handlers matching
 //! `native/desktop/preview/live-network-preferences.ts`.
 //!
-//! Sealed/authenticated proxies (inline `@` credentials or `keepUrl: true`
-//! against an existing `sealedUrl`) always delegate to the Node host via
-//! `Err("needs_host")` BEFORE any mutation so credentials stay protected by
-//! the OS vault cipher.
+//! Authenticated proxy URLs are sealed with the platform credential cipher
+//! before persisting to `settings.json`, and credentials are never returned
+//! in read/write replies.
 
-use std::net::Ipv6Addr;
 use std::path::Path;
+use std::sync::OnceLock;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64;
+use regex::Regex;
+use reqwest::Url;
 use serde_json::{Map, Value, json};
 
-use super::persist::{prepare_raw_for_write, write_settings_json};
-use super::{NEEDS_HOST, has_control_char, utf16_len};
+use crate::desktop::account::vault::{
+    CredentialCipher, SecretBytes, SystemCredentialCipher, zero_bytes,
+};
 
-const MAX_PROXY_URL_CHARS: usize = 2_048;
+use super::persist::{REQUEST_FAILED, prepare_raw_for_write, write_settings_json};
+use super::{has_control_char, utf16_len};
+
+const MAX_PROXY_URL_CHARS: usize = 4_096;
 const MAX_NO_PROXY_CHARS: usize = 4_096;
+const MAX_SEALED_ENVELOPE_BYTES: usize = 128 * 1024;
 
 pub(super) fn handle_proxy_read(
     raw: &Value,
     data: &Map<String, Value>,
     browser: bool,
+) -> Result<(Value, Option<(Value, Value)>), &'static str> {
+    handle_proxy_read_with(raw, data, browser, &SystemCredentialCipher)
+}
+
+pub(super) fn handle_proxy_read_with(
+    raw: &Value,
+    data: &Map<String, Value>,
+    browser: bool,
+    cipher: &dyn CredentialCipher,
 ) -> Result<(Value, Option<(Value, Value)>), &'static str> {
     if data.len() != 1 {
         return Err("unexpected_field");
@@ -35,31 +52,62 @@ pub(super) fn handle_proxy_read(
         let mode = if browser { "follow" } else { "environment" };
         return Ok((json!({ "mode": mode }), None));
     };
-    let obj = stored.as_object().ok_or(NEEDS_HOST)?;
-    if obj.contains_key("sealedUrl") {
-        // Sealed proxies hold encrypted credentials; delegate to Node host.
-        return Err(NEEDS_HOST);
-    }
+    let obj = stored.as_object().ok_or(REQUEST_FAILED)?;
     if browser && obj.get("mode").and_then(Value::as_str) == Some("direct") && obj.len() == 1 {
         return Ok((json!({ "mode": "direct" }), None));
     }
-    let url = obj.get("url").and_then(Value::as_str).ok_or(NEEDS_HOST)?;
+    for k in obj.keys() {
+        let allowed = match k.as_str() {
+            "url" | "sealedUrl" | "noProxy" => true,
+            "applyToBrowser" if !browser => true,
+            _ => false,
+        };
+        if !allowed {
+            return Err(REQUEST_FAILED);
+        }
+    }
+    if let Some(v) = obj.get("applyToBrowser")
+        && !v.is_boolean()
+    {
+        return Err(REQUEST_FAILED);
+    }
     let no_proxy = obj
         .get("noProxy")
         .and_then(Value::as_str)
-        .ok_or(NEEDS_HOST)?;
-    let endpoint = match parse_plain_proxy_endpoint(url) {
-        PlainProxyParse::Ok(ep) => ep,
-        PlainProxyParse::NeedsHost | PlainProxyParse::Invalid => return Err(NEEDS_HOST),
-    };
-    if !matches!(check_no_proxy(no_proxy), NoProxyCheck::Ok) {
-        return Err(NEEDS_HOST);
+        .ok_or(REQUEST_FAILED)?;
+    if !check_no_proxy(no_proxy) {
+        return Err(REQUEST_FAILED);
     }
+
+    let (endpoint, authenticated) = if let Some(sealed_val) = obj.get("sealedUrl") {
+        if obj.contains_key("url") {
+            return Err(REQUEST_FAILED);
+        }
+        let sealed = sealed_val.as_str().ok_or(REQUEST_FAILED)?;
+        let secret = unseal_proxy_url(sealed, cipher)?;
+        let url_str = secret.as_str().map_err(|_| REQUEST_FAILED)?;
+        let parsed = parse_proxy_url(url_str).ok_or(REQUEST_FAILED)?;
+        if !parsed.authenticated {
+            return Err(REQUEST_FAILED);
+        }
+        (parsed.endpoint, true)
+    } else {
+        let url = obj
+            .get("url")
+            .and_then(Value::as_str)
+            .ok_or(REQUEST_FAILED)?;
+        let parsed = parse_proxy_url(url).ok_or(REQUEST_FAILED)?;
+        if parsed.authenticated {
+            return Err(REQUEST_FAILED);
+        }
+        (parsed.endpoint, false)
+    };
+
     let mut out = Map::new();
     out.insert("mode".into(), Value::String("custom".into()));
     out.insert("url".into(), Value::String(endpoint));
     out.insert("noProxy".into(), Value::String(no_proxy.trim().to_owned()));
-    out.insert("authenticated".into(), Value::Bool(false));
+    out.insert("authenticated".into(), Value::Bool(authenticated));
     if !browser && obj.get("applyToBrowser") == Some(&Value::Bool(true)) {
         out.insert("applyToBrowser".into(), Value::Bool(true));
     }
@@ -72,6 +120,24 @@ pub(super) fn handle_proxy_write(
     snapshot: &Value,
     data: &Map<String, Value>,
     browser: bool,
+) -> Result<(Value, Option<(Value, Value)>), &'static str> {
+    handle_proxy_write_with(
+        profile,
+        raw,
+        snapshot,
+        data,
+        browser,
+        &SystemCredentialCipher,
+    )
+}
+
+pub(super) fn handle_proxy_write_with(
+    profile: &Path,
+    raw: &Value,
+    snapshot: &Value,
+    data: &Map<String, Value>,
+    browser: bool,
+    cipher: &dyn CredentialCipher,
 ) -> Result<(Value, Option<(Value, Value)>), &'static str> {
     let key = if browser {
         "browserProxy"
@@ -136,10 +202,8 @@ pub(super) fn handle_proxy_write(
         .get("noProxy")
         .and_then(Value::as_str)
         .ok_or("invalid_request")?;
-    match check_no_proxy(no_proxy) {
-        NoProxyCheck::Ok => {}
-        NoProxyCheck::NeedsHost => return Err(NEEDS_HOST),
-        NoProxyCheck::Invalid => return Err("invalid_request"),
+    if !check_no_proxy(no_proxy) {
+        return Err("invalid_request");
     }
 
     let keep_url = match data.get("keepUrl") {
@@ -153,53 +217,68 @@ pub(super) fn handle_proxy_write(
         .and_then(Value::as_str)
         .ok_or("invalid_request")?;
 
-    let effective_url: String = if keep_url {
+    enum StoredUrlField {
+        Plain(String),
+        Sealed(String),
+    }
+
+    let (stored_field, endpoint, authenticated) = if keep_url {
         let Some(stored) = raw.get(key).and_then(Value::as_object) else {
             return Err("invalid_request");
         };
-        if stored.contains_key("sealedUrl") {
-            // Preserving credentials on a sealed proxy requires the Node host cipher.
-            return Err(NEEDS_HOST);
+        if let Some(sealed_val) = stored.get("sealedUrl") {
+            let sealed = sealed_val.as_str().ok_or(REQUEST_FAILED)?;
+            let secret = unseal_proxy_url(sealed, cipher)?;
+            let url_str = secret.as_str().map_err(|_| REQUEST_FAILED)?;
+            let parsed = parse_proxy_url(url_str).ok_or(REQUEST_FAILED)?;
+            if !parsed.authenticated || requested_url != parsed.endpoint {
+                return Err("invalid_request");
+            }
+            (
+                StoredUrlField::Sealed(sealed.to_owned()),
+                parsed.endpoint,
+                true,
+            )
+        } else {
+            let Some(stored_url) = stored.get("url").and_then(Value::as_str) else {
+                return Err("invalid_request");
+            };
+            let parsed = parse_proxy_url(stored_url).ok_or("invalid_request")?;
+            if parsed.authenticated || requested_url != parsed.endpoint {
+                return Err("invalid_request");
+            }
+            (
+                StoredUrlField::Plain(parsed.normalized_url),
+                parsed.endpoint,
+                false,
+            )
         }
-        let Some(stored_url) = stored.get("url").and_then(Value::as_str) else {
-            return Err("invalid_request");
-        };
-        let stored_endpoint = match parse_plain_proxy_endpoint(stored_url) {
-            PlainProxyParse::Ok(ep) => ep,
-            PlainProxyParse::NeedsHost => return Err(NEEDS_HOST),
-            PlainProxyParse::Invalid => return Err("invalid_request"),
-        };
-        if requested_url != stored_endpoint {
-            return Err("invalid_request");
-        }
-        stored_url.trim().to_owned()
     } else {
-        if utf16_len(requested_url) > MAX_PROXY_URL_CHARS || has_control_char(requested_url) {
-            return Err("invalid_request");
+        let parsed = parse_proxy_url(requested_url).ok_or("invalid_request")?;
+        if parsed.authenticated {
+            let sealed = seal_proxy_url(&parsed.normalized_url, cipher)?;
+            (StoredUrlField::Sealed(sealed), parsed.endpoint, true)
+        } else {
+            (
+                StoredUrlField::Plain(parsed.normalized_url),
+                parsed.endpoint,
+                false,
+            )
         }
-        let trimmed = requested_url.trim();
-        if trimmed.contains('@') {
-            // Authenticated proxy URLs must be encrypted (or rejected for SOCKS) by Node.
-            return Err(NEEDS_HOST);
-        }
-        trimmed.to_owned()
     };
 
-    let endpoint = match parse_plain_proxy_endpoint(&effective_url) {
-        PlainProxyParse::Ok(ep) => ep,
-        PlainProxyParse::NeedsHost => return Err(NEEDS_HOST),
-        PlainProxyParse::Invalid => return Err("invalid_request"),
-    };
     let clean_no_proxy = no_proxy.trim().to_owned();
-
-    let stored_url = effective_url
-        .strip_suffix('/')
-        .unwrap_or(&effective_url)
-        .to_owned();
 
     let (mut next_raw, mut next_snap) = prepare_raw_for_write(profile, raw, snapshot)?;
     let mut stored_obj = Map::new();
-    stored_obj.insert("url".into(), Value::String(stored_url));
+    match stored_field {
+        StoredUrlField::Plain(url) => {
+            stored_obj.insert("url".into(), Value::String(url));
+        }
+        StoredUrlField::Sealed(sealed) => {
+            stored_obj.insert("sealedUrl".into(), Value::String(sealed));
+        }
+    }
     stored_obj.insert("noProxy".into(), Value::String(clean_no_proxy.clone()));
     if !browser && apply_to_browser {
         stored_obj.insert("applyToBrowser".into(), Value::Bool(true));
@@ -220,7 +299,7 @@ pub(super) fn handle_proxy_write(
     reply.insert("mode".into(), Value::String("custom".into()));
     reply.insert("url".into(), Value::String(endpoint));
     reply.insert("noProxy".into(), Value::String(clean_no_proxy));
-    reply.insert("authenticated".into(), Value::Bool(false));
+    reply.insert("authenticated".into(), Value::Bool(authenticated));
     if !browser && apply_to_browser {
         reply.insert("applyToBrowser".into(), Value::Bool(true));
     }
@@ -230,74 +309,170 @@ pub(super) fn handle_proxy_write(
     ))
 }
 
-enum NoProxyCheck {
-    Ok,
-    NeedsHost,
-    Invalid,
+/// Resolves an active custom `networkProxy` (plain or sealed) for local
+/// child-process environment configuration (such as `gh auth status`).
+/// Returns `Ok(None)` when no custom network proxy is configured.
+pub(super) fn resolve_network_proxy_env(
+    raw: &Value,
+) -> Result<Option<(SecretBytes, String)>, &'static str> {
+    resolve_network_proxy_env_with(raw, &SystemCredentialCipher)
 }
 
-fn check_no_proxy(raw: &str) -> NoProxyCheck {
+pub(super) fn resolve_network_proxy_env_with(
+    raw: &Value,
+    cipher: &dyn CredentialCipher,
+) -> Result<Option<(SecretBytes, String)>, &'static str> {
+    let Some(obj) = raw.get("networkProxy").and_then(Value::as_object) else {
+        return Ok(None);
+    };
+    if obj.is_empty() {
+        return Ok(None);
+    }
+    let no_proxy = obj
+        .get("noProxy")
+        .and_then(Value::as_str)
+        .ok_or(REQUEST_FAILED)?;
+    if !check_no_proxy(no_proxy) {
+        return Err(REQUEST_FAILED);
+    }
+    if let Some(sealed_val) = obj.get("sealedUrl") {
+        let sealed = sealed_val.as_str().ok_or(REQUEST_FAILED)?;
+        let secret = unseal_proxy_url(sealed, cipher)?;
+        let url_str = secret.as_str().map_err(|_| REQUEST_FAILED)?;
+        let parsed = parse_proxy_url(url_str).ok_or(REQUEST_FAILED)?;
+        if !parsed.authenticated {
+            return Err(REQUEST_FAILED);
+        }
+        return Ok(Some((secret, no_proxy.trim().to_owned())));
+    }
+    let url = obj
+        .get("url")
+        .and_then(Value::as_str)
+        .ok_or(REQUEST_FAILED)?;
+    let parsed = parse_proxy_url(url).ok_or(REQUEST_FAILED)?;
+    if parsed.authenticated {
+        return Err(REQUEST_FAILED);
+    }
+    Ok(Some((
+        SecretBytes::new(parsed.normalized_url.into_bytes()),
+        no_proxy.trim().to_owned(),
+    )))
+}
+
+fn ensure_protected(cipher: &dyn CredentialCipher) -> Result<(), &'static str> {
+    if cipher.plain_text() || !cipher.available() {
+        return Err("operation_restricted");
+    }
+    Ok(())
+}
+
+fn seal_proxy_url(url: &str, cipher: &dyn CredentialCipher) -> Result<String, &'static str> {
+    ensure_protected(cipher)?;
+    let mut raw_bytes = url.as_bytes().to_vec();
+    let encrypted = cipher.encrypt(&raw_bytes);
+    zero_bytes(&mut raw_bytes);
+    let protected = encrypted?;
+    if protected.is_empty() || protected.len() > MAX_SEALED_ENVELOPE_BYTES {
+        return Err(REQUEST_FAILED);
+    }
+    Ok(B64.encode(protected))
+}
+
+fn unseal_proxy_url(
+    sealed: &str,
+    cipher: &dyn CredentialCipher,
+) -> Result<SecretBytes, &'static str> {
+    if sealed.is_empty() || sealed.len() > MAX_SEALED_ENVELOPE_BYTES * 2 {
+        return Err(REQUEST_FAILED);
+    }
+    let bytes = B64.decode(sealed).map_err(|_| REQUEST_FAILED)?;
+    if bytes.is_empty() || bytes.len() > MAX_SEALED_ENVELOPE_BYTES || B64.encode(&bytes) != sealed {
+        return Err(REQUEST_FAILED);
+    }
+    ensure_protected(cipher)?;
+    let plain = cipher.decrypt(&bytes).map_err(|_| REQUEST_FAILED)?;
+    Ok(SecretBytes::new(plain))
+}
+
+fn check_no_proxy(raw: &str) -> bool {
     if utf16_len(raw) > MAX_NO_PROXY_CHARS || has_control_char(raw) {
-        return NoProxyCheck::Invalid;
+        return false;
     }
-    for ch in raw.chars() {
-        if ch.is_alphanumeric()
-            || matches!(
-                ch,
-                '*' | '.' | '_' | ',' | '[' | ']' | ':' | ' ' | '/' | '%' | '-'
-            )
-        {
-            continue;
-        }
-        if !ch.is_ascii() {
-            // Combining marks (\p{M}) are valid in JS; delegate rather than reject.
-            return NoProxyCheck::NeedsHost;
-        }
-        return NoProxyCheck::Invalid;
-    }
-    NoProxyCheck::Ok
+    static NO_PROXY_RE: OnceLock<Regex> = OnceLock::new();
+    let re = NO_PROXY_RE.get_or_init(|| {
+        Regex::new(r"^[\p{L}\p{M}\p{N}*._,\[\]: /%-]*$").expect("valid no_proxy regex")
+    });
+    re.is_match(raw)
 }
 
-enum PlainProxyParse {
-    Ok(String),
-    NeedsHost,
-    Invalid,
+struct ParsedProxyUrl {
+    normalized_url: String,
+    endpoint: String,
+    authenticated: bool,
 }
 
-/// Validates and normalizes a plain (unauthenticated) custom proxy URL to match
-/// `endpointUrl()` (`protocol + "//" + host`), supporting ASCII hostnames, IPv4,
-/// and bracketed IPv6 literals. Non-ASCII IDNs or inline credentials return
-/// `NeedsHost` so Node's WHATWG URL parser / vault cipher handles them.
-fn parse_plain_proxy_endpoint(raw: &str) -> PlainProxyParse {
+/// Validates and normalizes a custom proxy URL matching `checkCustomProxyUrl`
+/// and `endpointUrl` in `src/shared/settings.ts` and
+/// `native/desktop/preview/live-network-preferences.ts`.
+fn parse_proxy_url(raw: &str) -> Option<ParsedProxyUrl> {
+    if utf16_len(raw) > MAX_PROXY_URL_CHARS || has_control_char(raw) {
+        return None;
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty()
-        || utf16_len(trimmed) > MAX_PROXY_URL_CHARS
         || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+        || trimmed.contains(['?', '#', '\\'])
     {
-        return PlainProxyParse::Invalid;
+        return None;
     }
-    if trimmed.contains('@') {
-        return PlainProxyParse::NeedsHost;
+    let (scheme_raw, rest) = trimmed.split_once("://")?;
+    if scheme_raw.is_empty()
+        || !scheme_raw.as_bytes()[0].is_ascii_alphabetic()
+        || !scheme_raw.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        return None;
     }
-    if trimmed.contains('?') || trimmed.contains('#') || trimmed.contains('\\') {
-        return PlainProxyParse::Invalid;
-    }
-    let Some((scheme_raw, rest)) = trimmed.split_once("://") else {
-        return PlainProxyParse::Invalid;
-    };
     let scheme = scheme_raw.to_ascii_lowercase();
     if !matches!(
         scheme.as_str(),
         "http" | "https" | "socks" | "socks4" | "socks5"
     ) {
-        return PlainProxyParse::Invalid;
+        return None;
     }
     let authority = rest.strip_suffix('/').unwrap_or(rest);
     if authority.is_empty() || authority.contains('/') {
-        return PlainProxyParse::Invalid;
+        return None;
     }
-    if !authority.is_ascii() {
-        return PlainProxyParse::NeedsHost;
+
+    let parsed = Url::parse(trimmed).ok()?;
+    let host = parsed.host_str().filter(|h| !h.is_empty())?;
+    if parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || !(parsed.path().is_empty() || parsed.path() == "/")
+    {
+        return None;
+    }
+    if parsed.port() == Some(0) {
+        return None;
+    }
+    // Reject explicit `:0` even for non-special schemes if parser normalized it.
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    let explicit_port = if let Some(after) = host_port.strip_prefix('[') {
+        after.split_once("]:").map(|(_, p)| p)
+    } else {
+        host_port.rsplit_once(':').map(|(_, p)| p)
+    };
+    if let Some(p) = explicit_port
+        && (p.is_empty()
+            || !p.bytes().all(|b| b.is_ascii_digit())
+            || p.parse::<u16>().ok() == Some(0))
+    {
+        return None;
+    }
+
+    let authenticated = !parsed.username().is_empty() || parsed.password().is_some();
+    if authenticated && matches!(scheme.as_str(), "socks" | "socks4" | "socks5") {
+        return None;
     }
 
     let default_port = match scheme.as_str() {
@@ -305,69 +480,15 @@ fn parse_plain_proxy_endpoint(raw: &str) -> PlainProxyParse {
         "https" => Some(443u16),
         _ => None,
     };
-
-    if let Some(bracket_rest) = authority.strip_prefix('[') {
-        let Some((addr_raw, after)) = bracket_rest.split_once(']') else {
-            return PlainProxyParse::Invalid;
-        };
-        let Ok(addr) = addr_raw.parse::<Ipv6Addr>() else {
-            return PlainProxyParse::Invalid;
-        };
-        let port_opt = if after.is_empty() {
-            None
-        } else if let Some(port_str) = after.strip_prefix(':') {
-            if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
-                return PlainProxyParse::Invalid;
-            }
-            let Ok(port) = port_str.parse::<u16>() else {
-                return PlainProxyParse::Invalid;
-            };
-            if port == 0 {
-                return PlainProxyParse::Invalid;
-            }
-            Some(port)
-        } else {
-            return PlainProxyParse::Invalid;
-        };
-        let host = format!("[{addr}]");
-        let formatted_host = match port_opt {
-            Some(port) if default_port != Some(port) => format!("{host}:{port}"),
-            _ => host,
-        };
-        return PlainProxyParse::Ok(format!("{scheme}://{formatted_host}"));
-    }
-
-    if authority.contains(['[', ']']) {
-        return PlainProxyParse::Invalid;
-    }
-
-    let (host_raw, port_opt) = match authority.rsplit_once(':') {
-        Some((h, p)) => {
-            if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
-                return PlainProxyParse::Invalid;
-            }
-            let Ok(port) = p.parse::<u16>() else {
-                return PlainProxyParse::Invalid;
-            };
-            if port == 0 {
-                return PlainProxyParse::Invalid;
-            }
-            (h, Some(port))
-        }
-        None => (authority, None),
+    let port_opt = parsed.port().filter(|p| default_port != Some(*p));
+    let endpoint = match port_opt {
+        Some(port) => format!("{scheme}://{host}:{port}"),
+        None => format!("{scheme}://{host}"),
     };
-
-    if host_raw.is_empty()
-        || !host_raw
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
-    {
-        return PlainProxyParse::Invalid;
-    }
-    let host = host_raw.to_ascii_lowercase();
-    let formatted_host = match port_opt {
-        Some(port) if default_port != Some(port) => format!("{host}:{port}"),
-        _ => host,
-    };
-    PlainProxyParse::Ok(format!("{scheme}://{formatted_host}"))
+    let normalized_url = trimmed.strip_suffix('/').unwrap_or(trimmed).to_owned();
+    Some(ParsedProxyUrl {
+        normalized_url,
+        endpoint,
+        authenticated,
+    })
 }

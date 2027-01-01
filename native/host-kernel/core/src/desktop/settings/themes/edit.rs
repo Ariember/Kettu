@@ -8,7 +8,7 @@ use serde_json::{Map, Value};
 
 use super::colors::{
     INLINE_CODE_PRESETS, ThemeMode, builtin_token_value, color_to_picker_hex, is_code_preset,
-    parse_color,
+    parse_color, theme_contrast,
 };
 use super::store::{
     BUNDLED_PROSE_FONTS, LoadedThemeStore, THEME_BACKGROUND_FITS, Theme, ThemeBackgroundRegion,
@@ -203,6 +203,76 @@ pub(super) fn apply_theme_edit(
                 set_inline_code_colors(&mut draft, mode, Some(color), None, false);
             } else {
                 set_inline_code_colors(&mut draft, mode, None, Some(color), false);
+            }
+        }
+        "darken" => {
+            if !value.is_null() {
+                return Err("invalid_request");
+            }
+            let filter_region = match data.get("region") {
+                None => None,
+                Some(v) => Some(
+                    v.as_str()
+                        .and_then(ThemeBackgroundRegion::parse)
+                        .ok_or("invalid_request")?,
+                ),
+            };
+            let issues: Vec<_> = theme_contrast(effective.as_ref())
+                .into_iter()
+                .filter(|i| i.mode == mode)
+                .collect();
+            if issues.is_empty() {
+                return Err("invalid_request");
+            }
+            let layers = effective
+                .as_ref()
+                .and_then(|t| t.resolve_backgrounds(mode))
+                .ok_or("invalid_request")?;
+            let surface = effective_surface(effective.as_ref(), mode);
+            let default_overlay = if parse_color(&surface).is_some() {
+                surface.clone()
+            } else {
+                color_to_picker_hex(&surface, "#ffffff")
+            };
+            let variant = draft.variant_mut(mode);
+            let mut applied = 0usize;
+            for region in ThemeBackgroundRegion::ALL {
+                if filter_region.is_some_and(|r| r != region) {
+                    continue;
+                }
+                let Some(layer) = layers.get(&region) else {
+                    continue;
+                };
+                let cur_opacity = if layer.overlay.is_some() {
+                    layer.overlay_opacity.unwrap_or(0.5)
+                } else {
+                    0.0
+                };
+                let next_opacity = ((cur_opacity + 0.2).max(0.6)).min(0.92);
+                if next_opacity <= cur_opacity + f64::EPSILON {
+                    continue;
+                }
+                let overlay = layer
+                    .overlay
+                    .as_deref()
+                    .filter(|o| parse_color(o).is_some())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| default_overlay.clone());
+                let mut patch = variant
+                    .backgrounds
+                    .get(&region)
+                    .and_then(|opt| opt.clone())
+                    .unwrap_or_default();
+                if patch.src.is_none() {
+                    patch.src = Some(layer.src.clone());
+                }
+                patch.overlay = Some(Some(overlay));
+                patch.overlay_opacity = Some((next_opacity * 100.0).round() / 100.0);
+                variant.backgrounds.insert(region, Some(patch));
+                applied += 1;
+            }
+            if applied == 0 {
+                return Err("invalid_request");
             }
         }
         "resetPicture" => {

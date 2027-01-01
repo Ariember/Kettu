@@ -103,6 +103,10 @@ impl Backend for Server {
             revision: 42,
         })
     }
+
+    fn reset(&mut self) -> ResultOf<(u64, u64)> {
+        Ok((6, 0))
+    }
 }
 
 #[test]
@@ -175,13 +179,13 @@ fn authenticates_remote_changes_without_overwriting_concurrent_edits() {
             200,
             || true
         ),
-        Err(NEEDS_HOST)
+        Err("sync")
     ));
     server.payload.as_mut().unwrap()["fields"]["general.restoreLastSession"] =
         json!({"value":false});
     assert!(matches!(
         settings::exchange(&binding, &local, &mut server, 200, || true),
-        Err(NEEDS_HOST)
+        Err("sync")
     ));
     assert!(server.uploads.is_empty());
     assert_eq!(binding.state["cursor"], 40);
@@ -271,6 +275,13 @@ impl Backend for Vault {
             etag: self.cursor.to_string(),
             revision: self.cursor,
         })
+    }
+
+    fn reset(&mut self) -> ResultOf<(u64, u64)> {
+        self.items.clear();
+        self.generation += 1;
+        self.cursor = 0;
+        Ok((self.generation, 0))
     }
 }
 
@@ -494,7 +505,7 @@ fn fresh_dialog_prepares_exactly_the_available_default_domains() {
     let mut session = Session::default();
     assert!(matches!(
         task.execute(&mut session, &AtomicBool::new(false)),
-        Err(NEEDS_HOST)
+        Err("sync")
     ));
     assert!(session.0.is_none());
     assert!(
@@ -765,4 +776,124 @@ fn offline_restore_uses_a_revision_bound_snapshot_and_keeps_a_new_rollback_point
         Task::prepare(profile, &raw, &settings, Some(&request)),
         Err(CONFLICT)
     ));
+}
+
+#[test]
+fn cloud_off_sign_out_task_removes_account_offline_and_vault_reset_validates_status() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = root.path();
+    let mut raw = json!({"version":1,"cloud":{"enabled":false}});
+    fs::write(profile.join("settings.json"), raw.to_string()).unwrap();
+    let (_, mut settings) = crate::desktop::settings::load_settings(profile, false, None).unwrap();
+    fs::create_dir(profile.join("remote")).unwrap();
+    fs::write(
+        store::account_file(profile),
+        json!({
+            "version":1,
+            "profile":{"id":"acct-signout","email":"out@example.invalid","name":null,"avatarUrl":null},
+            "subscription":"active",
+            "token":"synthetic",
+            "encrypted":false,
+            "plainText":true
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let task = Task::prepare(
+        profile,
+        &raw,
+        &settings,
+        Some(&json!({"action":"sign-out"})),
+    )
+    .unwrap();
+    let mut session = Session::default();
+    let outcome = task
+        .run(&mut session, Arc::new(AtomicBool::new(false)))
+        .commit(&mut raw, &mut settings, false, None)
+        .unwrap();
+    assert!(session.0.is_none());
+    assert!(outcome.signed_out);
+    assert_eq!(outcome.response["account"]["state"], "signed-out");
+    assert_eq!(outcome.response["problem"], "revoke");
+    assert!(!store::account_file(profile).exists());
+
+    // Remote reset status validation enforces pro/enabled and positive vault generation.
+    assert_eq!(
+        validate_remote_reset_status(
+            &json!({"enabled":false,"vaultGeneration":1,"cursor":0,"usedBytes":0})
+        ),
+        Err(OPERATION_RESTRICTED)
+    );
+    assert_eq!(
+        validate_remote_reset_status(
+            &json!({"enabled":true,"proRequired":true,"vaultGeneration":1,"cursor":0,"usedBytes":0})
+        ),
+        Err(OPERATION_RESTRICTED)
+    );
+    assert_eq!(
+        validate_remote_reset_status(
+            &json!({"enabled":true,"vaultGeneration":0,"cursor":0,"usedBytes":0})
+        ),
+        Err(REQUEST_FAILED)
+    );
+    assert_eq!(
+        validate_remote_reset_status(
+            &json!({"enabled":true,"vaultGeneration":3,"cursor":12,"usedBytes":512,"itemCount":4})
+        ),
+        Ok((3, 12, 512, Some(4)))
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn remote_enabled_does_not_block_official_cloud_sync_or_reset_prepare() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = root.path();
+    let raw = json!({"version":1,"cloud":{"enabled":true},"remote":{"enabled":true},"hosting":{"enabled":true}});
+    fs::write(profile.join("settings.json"), raw.to_string()).unwrap();
+    let (_, settings) = crate::desktop::settings::load_settings(profile, false, None).unwrap();
+    fs::create_dir(profile.join("remote")).unwrap();
+    let encrypted = SystemCredentialCipher
+        .encrypt(b"synthetic-refresh")
+        .unwrap();
+    fs::write(
+        store::account_file(profile),
+        json!({
+            "version":1,
+            "profile":{"id":"acct-rem","email":"rem@example.invalid","name":null,"avatarUrl":null},
+            "subscription":"active",
+            "token":STANDARD.encode(encrypted),
+            "encrypted":true,
+            "plainText":false
+        })
+        .to_string(),
+    )
+    .unwrap();
+    bootstrap::install(profile, "acct-rem", &binding().key, &SystemCredentialCipher).unwrap();
+    assert!(handles_sync(profile, &raw));
+    let status = service(profile, &raw, &json!({"action":"syncStatus"})).unwrap();
+    assert_eq!(status["state"], "ready");
+    let rev = status["revision"].as_u64().unwrap();
+
+    // syncResetVault without a prior syncResetReview fails closed with conflict.
+    assert!(matches!(
+        Task::prepare(
+            profile,
+            &raw,
+            &settings,
+            Some(&json!({"action":"syncResetVault","confirmed":true,"revision":rev})),
+        ),
+        Err(CONFLICT)
+    ));
+    // syncResetReview prepares cleanly even when remote/hosting are enabled.
+    assert!(
+        Task::prepare(
+            profile,
+            &raw,
+            &settings,
+            Some(&json!({"action":"syncResetReview","confirmed":true,"revision":rev})),
+        )
+        .is_ok()
+    );
 }

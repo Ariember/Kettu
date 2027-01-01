@@ -794,7 +794,7 @@ impl MigrationState {
                 let hide_imported = optional_bool(obj.get("hideImported"))?.unwrap_or(false);
                 let include_unregistered =
                     optional_bool(obj.get("includeUnregistered"))?.unwrap_or(true);
-                let _include_protocol = optional_bool(obj.get("includeProtocol"))?.unwrap_or(true);
+                let include_protocol = optional_bool(obj.get("includeProtocol"))?.unwrap_or(true);
                 let limit = match obj.get("limit") {
                     None => default_discover_limit(),
                     Some(v) => {
@@ -819,6 +819,7 @@ impl MigrationState {
                         hide_empty,
                         hide_imported,
                         include_unregistered,
+                        include_protocol,
                         limit,
                         cursor,
                     },
@@ -1373,6 +1374,8 @@ impl MigrationState {
                                 "agent_unavailable" => "agent_unavailable",
                                 "session_busy" => "busy",
                                 "invalid_request" => "invalid_params",
+                                "operation_restricted" => "restricted",
+                                "unsupported_version" => "unsupported_version",
                                 _ => "internal",
                             };
                             results.push(json!({

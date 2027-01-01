@@ -37,7 +37,7 @@ pub(super) fn logical(wire: &str) -> ResultOf<String> {
     let owner = wire
         .strip_prefix(WIRE_TWEAK)
         .filter(|s| valid_owner(s))
-        .ok_or(NEEDS_HOST)?;
+        .ok_or("sync")?;
     Ok(format!("{TWEAK}{owner}"))
 }
 
@@ -53,9 +53,9 @@ fn only_file(dir: &Path, name: &str) -> ResultOf<std::path::PathBuf> {
         return Err("conflict");
     }
     let mut entries = fs::read_dir(dir).map_err(|_| "storage")?;
-    let first = entries.next().ok_or(NEEDS_HOST)?.map_err(|_| "storage")?;
+    let first = entries.next().ok_or("sync")?.map_err(|_| "storage")?;
     if first.file_name() != name || entries.next().is_some() {
-        return Err(NEEDS_HOST);
+        return Err("sync");
     }
     Ok(first.path())
 }
@@ -110,7 +110,7 @@ pub(super) fn scan(profile: &Path) -> ResultOf<Files> {
             } else if !tweak && let Some(id) = name.strip_suffix(".json").filter(|s| valid_id(s)) {
                 (id.to_owned(), entry.path())
             } else {
-                return Err(NEEDS_HOST);
+                return Err("sync");
             };
             if out.contains_key(&id) {
                 return Err("conflict");
@@ -120,16 +120,16 @@ pub(super) fn scan(profile: &Path) -> ResultOf<Files> {
                 .ok_or("conflict")?;
             total += bytes.len();
             if out.len() >= LIMIT || total > 512 * 1024 {
-                return Err(NEEDS_HOST);
+                return Err("storage");
             }
             let file = serde_json::from_slice(&bytes).map_err(|_| "storage")?;
             let item = if tweak {
                 if !valid_tweak(&file) {
-                    return Err(NEEDS_HOST);
+                    return Err("sync");
                 }
                 json!({"kind":"tweak","themeId":name,"tweak":file})
             } else {
-                let theme = sync_theme_manifest(&file).ok_or(NEEDS_HOST)?;
+                let theme = sync_theme_manifest(&file).ok_or("sync")?;
                 json!({"kind":"custom","id":id,"theme":theme})
             };
             out.insert(id, item);
@@ -146,7 +146,7 @@ fn manifest(id: &str, item: &Value) -> ResultOf<Value> {
             || item.as_object().is_none_or(|m| m.len() != 3)
             || !valid_tweak(&item["tweak"])
         {
-            return Err(NEEDS_HOST);
+            return Err("sync");
         }
         return Ok(item["tweak"].clone());
     }
@@ -155,7 +155,7 @@ fn manifest(id: &str, item: &Value) -> ResultOf<Value> {
         || item["kind"] != "custom"
         || item.as_object().is_none_or(|m| m.len() != 3)
     {
-        return Err(NEEDS_HOST);
+        return Err("sync");
     }
     let mut file = item["theme"].clone();
     let format = file
@@ -165,7 +165,7 @@ fn manifest(id: &str, item: &Value) -> ResultOf<Value> {
         .ok_or("sync")?;
     file["kettuTheme"] = format;
     if sync_theme_manifest(&file).as_ref() != Some(&item["theme"]) {
-        return Err(NEEDS_HOST);
+        return Err("sync");
     }
     Ok(file)
 }

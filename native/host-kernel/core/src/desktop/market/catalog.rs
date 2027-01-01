@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -14,9 +15,11 @@ use sha2::{Digest, Sha256};
 use crate::desktop::agents::catalog::harness_of;
 
 use super::storage::{
-    MarketSettings, McpServerRun, McpServerSpec, McpSpecValue, McpToolsServerEntry, NEEDS_HOST,
-    StoredMcpServer, current_epoch_ms, has_active_mcp_terminal_takeover, load_mcp_catalog_file,
-    load_mcp_tools_state, load_skills_catalog_file, market_keys_file_exists, query_mcp_calls,
+    MarketKeysSummary, MarketSettings, McpServerRun, McpServerSpec, McpSpecValue,
+    McpToolsServerEntry, StoredMcpServer, accept_mcp_tools_in_state, current_epoch_ms,
+    deterministic_project_handle, load_market_keys_summary, load_mcp_catalog_file,
+    load_mcp_terminal_summary, load_mcp_tools_state, load_profile_project_handles,
+    load_skills_catalog_file, query_mcp_calls, random_hex_handle,
 };
 use super::text::{
     MAX_DESC_CHARS, MAX_ID_CHARS, MAX_TITLE_CHARS, SKILL_REPOSITORIES, display_title,
@@ -1042,7 +1045,6 @@ pub(crate) fn load_profile_workflow_cards(
         &json!({ "action": "list" }),
     ) {
         Ok(v) => v,
-        Err(NEEDS_HOST) => return Err(NEEDS_HOST),
         Err(_) => return Ok(Vec::new()),
     };
 
@@ -1125,11 +1127,31 @@ pub(crate) fn load_profile_workflow_cards(
 // Installed MCP servers status & detail (`state/mcp-tools.json` + `settings.json`)
 // ---------------------------------------------------------------------------
 
+const DIFF_REVIEW_TTL_MS: i64 = 10 * 60_000;
+const MAX_STAGED_REVIEWS: usize = 64;
+const MAX_SCHEMA_PREVIEW_CHARS: usize = 16_384;
+
+#[derive(Clone, Debug)]
+struct StagedToolDiffReview {
+    server_id: String,
+    digest: String,
+    pending_names: HashSet<String>,
+    created_at: i64,
+}
+
+fn staged_diff_reviews() -> &'static Mutex<HashMap<String, StagedToolDiffReview>> {
+    static REVIEWS: OnceLock<Mutex<HashMap<String, StagedToolDiffReview>>> = OnceLock::new();
+    REVIEWS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 struct ComputedToolDiff {
     guard: &'static str,
     added: Vec<String>,
     changed: Vec<String>,
     removed: Vec<String>,
+    wire_diffs: Vec<Value>,
+    truncated: bool,
+    digest: String,
 }
 
 struct ComputedServerView {
@@ -1138,49 +1160,193 @@ struct ComputedServerView {
     diff: Option<ComputedToolDiff>,
 }
 
-fn server_needs_key_store(server: &StoredMcpServer) -> bool {
-    server.spec.has_oauth() || !server.spec.inputs().is_empty()
+fn stage_tool_diff_review(
+    prefix: &str,
+    server_id: &str,
+    diff: &ComputedToolDiff,
+) -> Result<String, &'static str> {
+    let handle = random_hex_handle(prefix)?;
+    let now = current_epoch_ms();
+    let mut pending = HashSet::new();
+    for name in diff.added.iter().chain(diff.changed.iter()) {
+        pending.insert(name.clone());
+    }
+    let mut guard = staged_diff_reviews().lock().map_err(|_| "request_failed")?;
+    guard.retain(|_, v| now.saturating_sub(v.created_at) < DIFF_REVIEW_TTL_MS);
+    while guard.len() >= MAX_STAGED_REVIEWS {
+        if let Some(oldest) = guard
+            .iter()
+            .min_by_key(|(_, v)| v.created_at)
+            .map(|(k, _)| k.clone())
+        {
+            guard.remove(&oldest);
+        } else {
+            break;
+        }
+    }
+    guard.insert(
+        handle.clone(),
+        StagedToolDiffReview {
+            server_id: server_id.to_owned(),
+            digest: diff.digest.clone(),
+            pending_names: pending,
+            created_at: now,
+        },
+    );
+    Ok(handle)
+}
+
+/// Validates a staged one-shot `mcpdiff_` / `srvdiff_` review handle against live
+/// `<profile>/state/mcp-tools.json` and promotes the accepted tools atomically.
+pub(crate) fn accept_staged_mcp_tools(
+    profile: &Path,
+    settings: &MarketSettings,
+    server_id: &str,
+    handle: &str,
+    names: &[String],
+) -> Result<(), &'static str> {
+    if settings.hosting_enabled {
+        return Err("operation_restricted");
+    }
+    let server = settings
+        .mcp_servers
+        .iter()
+        .find(|s| s.id == server_id)
+        .ok_or("not_found")?;
+
+    let staged = {
+        let mut guard = staged_diff_reviews().lock().map_err(|_| "request_failed")?;
+        guard.remove(handle)
+    }
+    .ok_or("not_found")?;
+
+    let now = current_epoch_ms();
+    if now.saturating_sub(staged.created_at) >= DIFF_REVIEW_TTL_MS {
+        return Err("not_found");
+    }
+    if staged.server_id != server_id {
+        return Err("conflict");
+    }
+
+    let mut deduped = Vec::new();
+    let mut seen = HashSet::new();
+    for raw_name in names {
+        let exact = strict_tool_name(raw_name).ok_or("invalid_request")?;
+        if !staged.pending_names.contains(exact) {
+            return Err("invalid_request");
+        }
+        if seen.insert(exact.to_owned()) {
+            deduped.push(exact.to_owned());
+        }
+    }
+    if deduped.is_empty() {
+        return Err("invalid_request");
+    }
+
+    let tools_state = load_mcp_tools_state(profile)?;
+    let keys_summary = load_market_keys_summary(profile)?;
+    let view = compute_server_view(server, tools_state.get(server_id), &keys_summary, settings);
+    let Some(live_diff) = view.diff else {
+        return Err("conflict");
+    };
+    if live_diff.digest != staged.digest {
+        return Err("conflict");
+    }
+
+    accept_mcp_tools_in_state(profile, server_id, &deduped)
 }
 
 /// Computes `WireMcpServerStatus[]` for all installed MCP servers in
-/// `settings.marketplace.mcp`. Fails closed with `Err("needs_host")` if
-/// `<profile>/market-keys.json` exists and any server depends on OAuth or
-/// input keys so we never fabricate `connectionState` or `keysSetCount`.
+/// `settings.marketplace.mcp`.
 pub(crate) fn project_mcp_server_statuses(
     profile: &Path,
     settings: &MarketSettings,
 ) -> Result<Vec<Value>, &'static str> {
     if settings.mcp_servers.len() != settings.mcp_server_ids.len() {
-        // Unrecognized persisted MCP server spec schema: delegate instead of dropping.
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     }
-    let keys_present = market_keys_file_exists(profile)?;
-    if keys_present && settings.mcp_servers.iter().any(server_needs_key_store) {
-        return Err(NEEDS_HOST);
-    }
+    let keys_summary = load_market_keys_summary(profile)?;
     let tools_state = load_mcp_tools_state(profile)?;
     let mut out = Vec::with_capacity(settings.mcp_servers.len());
     for server in &settings.mcp_servers {
         if !is_safe_mcp_id(&server.id) {
             continue;
         }
-        let view = compute_server_view(server, tools_state.get(&server.id), settings);
+        let view =
+            compute_server_view(server, tools_state.get(&server.id), &keys_summary, settings);
         out.push(view.wire_status);
     }
     Ok(out)
 }
 
-/// Handles top-level `detail(kind="mcp", id)` directly when the installed MCP
-/// server needs no secret keystore decryption and has no pending tool diff
-/// review handle to stage in Node.
+/// Computes a single server's projected wire status for top-level MCP lifecycle replies.
+pub(crate) fn project_single_mcp_server_status(
+    profile: &Path,
+    settings: &MarketSettings,
+    server_id: &str,
+) -> Result<Option<Value>, &'static str> {
+    let Some(server) = settings.mcp_servers.iter().find(|s| s.id == server_id) else {
+        return Ok(None);
+    };
+    let keys_summary = load_market_keys_summary(profile)?;
+    let tools_state = load_mcp_tools_state(profile)?;
+    let view = compute_server_view(server, tools_state.get(server_id), &keys_summary, settings);
+    Ok(Some(view.wire_status))
+}
+
+/// Searches cached MCP catalog entries locally by id, title, publisher, or description.
+pub(crate) fn search_local_mcp_catalog(
+    profile: &Path,
+    query: &str,
+    now_ms: i64,
+) -> Result<Vec<Value>, &'static str> {
+    let needle = query.trim().to_ascii_lowercase();
+    let catalog = load_mcp_catalog_cache(profile, now_ms)?;
+    let mut matches = Vec::new();
+    for item in catalog.servers_by_id.values() {
+        let hay = format!(
+            "{} {} {} {}",
+            item.id, item.title, item.publisher, item.description
+        )
+        .to_ascii_lowercase();
+        if !hay.contains(&needle) {
+            continue;
+        }
+        let inputs = item.spec.inputs();
+        matches.push(json!({
+            "id": item.id,
+            "title": sanitize_plain_text(&item.title, MAX_TITLE_CHARS),
+            "publisher": sanitize_plain_text(&item.publisher, 80),
+            "official": item.official,
+            "description": sanitize_plain_text(&item.description, MAX_DESC_CHARS),
+            "version": item.version,
+            "updated": item.updated.as_deref().and_then(safe_date_string),
+            "brand": item.brand,
+            "transport": item.spec.wire_transport(),
+            "requiresAuth": item.spec.has_oauth(),
+            "requiredInputsCount": inputs.iter().filter(|i| i.required).count(),
+            "hasSecretInputs": inputs.iter().any(|i| i.secret),
+        }));
+    }
+    matches.sort_by(|a, b| {
+        a["title"]
+            .as_str()
+            .unwrap_or("")
+            .to_lowercase()
+            .cmp(&b["title"].as_str().unwrap_or("").to_lowercase())
+    });
+    matches.truncate(60);
+    Ok(matches)
+}
+
+/// Handles top-level `detail(kind="mcp", id)` directly from local settings,
+/// vault key summary, and `state/mcp-tools.json` (staging `mcpdiff_` handles
+/// when pending tool diffs exist).
 pub(crate) fn handle_top_mcp_detail(
     profile: &Path,
     settings: &MarketSettings,
     server_id: &str,
 ) -> Result<Value, &'static str> {
-    if settings.hosting_enabled {
-        return Err(NEEDS_HOST);
-    }
     let Some(server) = settings.mcp_servers.iter().find(|s| s.id == server_id) else {
         return Ok(json!({
             "action": "detail",
@@ -1190,23 +1356,45 @@ pub(crate) fn handle_top_mcp_detail(
             "detail": Value::Null,
         }));
     };
-    if market_keys_file_exists(profile)? && server_needs_key_store(server) {
-        return Err(NEEDS_HOST);
-    }
+    let keys_summary = load_market_keys_summary(profile)?;
     let tools_state = load_mcp_tools_state(profile)?;
-    let view = compute_server_view(server, tools_state.get(server_id), settings);
-    let has_pending = view
-        .diff
-        .as_ref()
-        .is_some_and(|d| !d.added.is_empty() || !d.changed.is_empty());
-    if has_pending {
-        // Pending tool diffs require Node's one-shot `mcpdiff_` review handle.
-        return Err(NEEDS_HOST);
-    }
+    let view = compute_server_view(server, tools_state.get(server_id), &keys_summary, settings);
 
-    let (tool_guard, removed_tools) = match view.diff {
-        Some(d) => (Value::String(d.guard.to_owned()), d.removed),
-        None => (Value::Null, Vec::new()),
+    let (
+        tool_guard,
+        added_tools,
+        changed_tools,
+        removed_tools,
+        tool_diffs,
+        truncated,
+        review_handle,
+    ) = match view.diff {
+        Some(ref d) => {
+            let has_pending = !d.added.is_empty() || !d.changed.is_empty();
+            let handle = if has_pending {
+                Some(stage_tool_diff_review("mcpdiff", server_id, d)?)
+            } else {
+                None
+            };
+            (
+                Value::String(d.guard.to_owned()),
+                d.added.clone(),
+                d.changed.clone(),
+                d.removed.clone(),
+                d.wire_diffs.clone(),
+                d.truncated,
+                handle,
+            )
+        }
+        None => (
+            Value::Null,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            false,
+            None,
+        ),
     };
 
     Ok(json!({
@@ -1219,12 +1407,12 @@ pub(crate) fn handle_top_mcp_detail(
             "status": view.wire_status,
             "tools": view.wire_tools,
             "toolGuard": tool_guard,
-            "addedTools": [],
-            "changedTools": [],
+            "addedTools": added_tools,
+            "changedTools": changed_tools,
             "removedTools": removed_tools,
-            "toolDiffs": [],
-            "toolDiffTruncated": false,
-            "diffReviewHandle": Value::Null,
+            "toolDiffs": tool_diffs,
+            "toolDiffTruncated": truncated,
+            "diffReviewHandle": review_handle,
             "instances": [],
             "instancesError": false,
             "sessionState": Value::Null,
@@ -1233,38 +1421,31 @@ pub(crate) fn handle_top_mcp_detail(
     }))
 }
 
-/// Handles `servers.detail` for cached catalog servers or clean installed
-/// servers without active terminal takeovers, pending tool diffs, or keystore
-/// dependencies.
+/// Handles `servers.detail` for installed servers, cached catalog servers, or
+/// missing entries directly in Rust.
 pub(crate) fn handle_servers_detail(
     profile: &Path,
     settings: &MarketSettings,
     server_id: &str,
-    refresh_catalog: bool,
+    _refresh_catalog: bool,
 ) -> Result<Value, &'static str> {
-    if refresh_catalog || settings.hosting_enabled || server_id.starts_with("kettu:") {
-        return Err(NEEDS_HOST);
-    }
-    if has_active_mcp_terminal_takeover(profile)? {
-        return Err(NEEDS_HOST);
+    if server_id.starts_with("kettu:") && !settings.cloud_enabled {
+        return Err("operation_restricted");
     }
 
     let now_ms = current_epoch_ms();
     let catalog = load_mcp_catalog_cache(profile, now_ms)?;
     let cat_item = catalog.servers_by_id.get(server_id);
     let installed = settings.mcp_servers.iter().find(|s| s.id == server_id);
-
-    let terminal_summary = json!({
-        "activeCount": 0,
-        "totalCount": 0,
-        "activeTargets": [],
-    });
+    let (_, terminal_summary) = load_mcp_terminal_summary(profile)?;
+    let project_handles = load_profile_project_handles(profile)?;
+    let available_projects: Vec<Value> = project_handles
+        .iter()
+        .map(|(handle, name, _)| json!({ "handle": handle, "name": name }))
+        .collect();
+    let can_mutate = !settings.hosting_enabled;
 
     let Some(inst) = installed else {
-        let Some(cat) = cat_item else {
-            // Missing from local cache: let Node check live registry.
-            return Err(NEEDS_HOST);
-        };
         let available_agents: Vec<Value> = settings
             .agents
             .iter()
@@ -1277,6 +1458,38 @@ pub(crate) fn handle_servers_detail(
                 })
             })
             .collect();
+        let Some(cat) = cat_item else {
+            return Ok(json!({
+                "action": "servers.detail",
+                "kind": "missing",
+                "serverId": server_id,
+                "listingId": Value::Null,
+                "title": sanitize_plain_text(server_id, MAX_TITLE_CHARS),
+                "publisher": "",
+                "official": false,
+                "description": "",
+                "version": Value::Null,
+                "updated": Value::Null,
+                "brand": Value::Null,
+                "websiteHost": Value::Null,
+                "repositoryHost": Value::Null,
+                "spec": Value::Null,
+                "installed": Value::Null,
+                "status": Value::Null,
+                "tools": Value::Null,
+                "toolChanges": Value::Null,
+                "instances": [],
+                "sessionState": Value::Null,
+                "oauth": Value::Null,
+                "availableAgents": available_agents,
+                "availableProjects": available_projects,
+                "terminalSummary": terminal_summary,
+                "hasBundle": false,
+                "bundle": Value::Null,
+                "canMutate": can_mutate,
+            }));
+        };
+        let empty_keys: HashSet<&str> = HashSet::new();
         return Ok(json!({
             "action": "servers.detail",
             "kind": "catalog",
@@ -1291,7 +1504,7 @@ pub(crate) fn handle_servers_detail(
             "brand": cat.brand,
             "websiteHost": cat.website.as_deref().and_then(url_hostname),
             "repositoryHost": cat.repository.as_deref().and_then(url_hostname),
-            "spec": project_spec_summary(&cat.spec, false),
+            "spec": project_spec_summary(&cat.spec, false, &empty_keys),
             "installed": Value::Null,
             "status": Value::Null,
             "tools": Value::Null,
@@ -1300,29 +1513,38 @@ pub(crate) fn handle_servers_detail(
             "sessionState": Value::Null,
             "oauth": Value::Null,
             "availableAgents": available_agents,
-            "availableProjects": [],
+            "availableProjects": available_projects,
             "terminalSummary": terminal_summary,
             "hasBundle": false,
             "bundle": Value::Null,
-            "canMutate": true,
+            "canMutate": can_mutate,
         }));
     };
-    if market_keys_file_exists(profile)? && server_needs_key_store(inst) {
-        return Err(NEEDS_HOST);
-    }
-    if inst.projects_mode != "all" {
-        // Project-scoped servers require stateful `srvproj_` handles from Node.
-        return Err(NEEDS_HOST);
-    }
+
+    let keys_summary = load_market_keys_summary(profile)?;
     let tools_state = load_mcp_tools_state(profile)?;
-    let view = compute_server_view(inst, tools_state.get(server_id), settings);
-    if view
-        .diff
-        .as_ref()
-        .is_some_and(|d| !d.added.is_empty() || !d.changed.is_empty() || !d.removed.is_empty())
-    {
-        return Err(NEEDS_HOST);
-    }
+    let view = compute_server_view(inst, tools_state.get(server_id), &keys_summary, settings);
+
+    let tool_changes_val = match view.diff {
+        Some(ref d) => {
+            let has_pending = !d.added.is_empty() || !d.changed.is_empty();
+            let handle = if has_pending {
+                Some(stage_tool_diff_review("srvdiff", server_id, d)?)
+            } else {
+                None
+            };
+            json!({
+                "guard": d.guard,
+                "added": d.added,
+                "changed": d.changed,
+                "removed": d.removed,
+                "diffs": d.wire_diffs,
+                "truncated": d.truncated,
+                "diffReviewHandle": handle,
+            })
+        }
+        None => Value::Null,
+    };
 
     let recent_calls = query_mcp_calls(
         profile,
@@ -1391,6 +1613,29 @@ pub(crate) fn handle_servers_detail(
         })
         .collect();
 
+    let declared_inputs: HashSet<&str> =
+        inst.spec.inputs().iter().map(|i| i.name.as_str()).collect();
+    let keys_set: Vec<String> = keys_summary
+        .keys_set
+        .get(&inst.id)
+        .map(|names| {
+            names
+                .iter()
+                .filter(|n| declared_inputs.contains(n.as_str()))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    let keys_set_lookup: HashSet<&str> = keys_set.iter().map(String::as_str).collect();
+    let selected_handles: Vec<String> = if inst.projects_mode == "all" {
+        Vec::new()
+    } else {
+        inst.projects_paths
+            .iter()
+            .map(|p| deterministic_project_handle(p))
+            .collect()
+    };
+
     Ok(json!({
         "action": "servers.detail",
         "kind": "installed",
@@ -1405,7 +1650,7 @@ pub(crate) fn handle_servers_detail(
         "brand": cat_item.and_then(|c| c.brand.as_deref()),
         "websiteHost": cat_item.and_then(|c| c.website.as_deref()).and_then(url_hostname),
         "repositoryHost": cat_item.and_then(|c| c.repository.as_deref()).and_then(url_hostname),
-        "spec": project_spec_summary(&inst.spec, can_edit_endpoint),
+        "spec": project_spec_summary(&inst.spec, can_edit_endpoint, &keys_set_lookup),
         "installed": {
             "id": inst.id,
             "name": inst.name,
@@ -1421,14 +1666,14 @@ pub(crate) fn handle_servers_detail(
             },
             "toolsOff": inst.tools_off,
             "projects": {
-                "mode": "all",
-                "selectedHandles": [],
+                "mode": inst.projects_mode,
+                "selectedHandles": selected_handles,
             },
             "terminal": inst.terminal,
             "fromPlugin": from_plugin,
             "canEditEndpoint": can_edit_endpoint,
             "canUninstall": can_uninstall,
-            "keysSet": [],
+            "keysSet": keys_set,
             "updateVersion": Value::Null,
         },
         "status": {
@@ -1445,20 +1690,24 @@ pub(crate) fn handle_servers_detail(
             "lastUsedAgentId": last_call.and_then(|c| c.agent_id.as_deref()),
         },
         "tools": view.wire_tools,
-        "toolChanges": Value::Null,
+        "toolChanges": tool_changes_val,
         "instances": [],
         "sessionState": Value::Null,
         "oauth": Value::Null,
         "availableAgents": available_agents,
-        "availableProjects": [],
+        "availableProjects": available_projects,
         "terminalSummary": terminal_summary,
         "hasBundle": false,
         "bundle": Value::Null,
-        "canMutate": true,
+        "canMutate": can_mutate,
     }))
 }
 
-fn project_spec_summary(spec: &McpServerSpec, can_edit_endpoint: bool) -> Value {
+fn project_spec_summary(
+    spec: &McpServerSpec,
+    can_edit_endpoint: bool,
+    keys_set: &HashSet<&str>,
+) -> Value {
     let inputs: Vec<Value> = spec
         .inputs()
         .into_iter()
@@ -1470,7 +1719,7 @@ fn project_spec_summary(spec: &McpServerSpec, can_edit_endpoint: bool) -> Value 
                 "required": input.required,
                 "description": input.description.as_deref().map(|d| sanitize_plain_text(d, 280)).unwrap_or_default(),
                 "prefix": input.prefix.as_deref().filter(|p| !p.is_empty()).map(|p| p.chars().take(64).collect::<String>()),
-                "isSet": false,
+                "isSet": keys_set.contains(input.name.as_str()),
             })
         })
         .collect();
@@ -1534,6 +1783,7 @@ fn project_spec_summary(spec: &McpServerSpec, can_edit_endpoint: bool) -> Value 
 fn compute_server_view(
     server: &StoredMcpServer,
     tools_entry: Option<&McpToolsServerEntry>,
+    keys_summary: &MarketKeysSummary,
     settings: &MarketSettings,
 ) -> ComputedServerView {
     let guard = tool_guard_for(server);
@@ -1542,11 +1792,16 @@ fn compute_server_view(
             let (added, changed, removed) = summarize_tool_changes(entry);
             let pending = added.len() + changed.len();
             let diff_opt = if pending > 0 || !removed.is_empty() {
+                let (wire_diffs, truncated, digest) =
+                    build_wire_tool_diffs(entry, &added, &changed, &removed);
                 Some(ComputedToolDiff {
                     guard,
                     added: added.clone(),
                     changed: changed.clone(),
                     removed,
+                    wire_diffs,
+                    truncated,
+                    digest,
                 })
             } else {
                 None
@@ -1609,13 +1864,35 @@ fn compute_server_view(
         };
 
     let by_agent = matches!(server.spec, McpServerSpec::Stdio { .. }) && server.run.mode == "agent";
+    let oauth_connected =
+        server.spec.has_oauth() && keys_summary.oauth_servers.contains(&server.id);
     let (run_state, connection_state) = if server.spec.has_oauth() {
-        ("needs-sign-in", Value::String("disconnected".to_owned()))
+        if oauth_connected {
+            ("idle", Value::String("connected".to_owned()))
+        } else {
+            ("needs-sign-in", Value::String("disconnected".to_owned()))
+        }
     } else if by_agent {
         ("by-agent", Value::Null)
     } else {
         ("idle", Value::Null)
     };
+    let declared_inputs: HashSet<&str> = server
+        .spec
+        .inputs()
+        .iter()
+        .map(|i| i.name.as_str())
+        .collect();
+    let keys_set_count = keys_summary
+        .keys_set
+        .get(&server.id)
+        .map(|names| {
+            names
+                .iter()
+                .filter(|n| declared_inputs.contains(n.as_str()))
+                .count()
+        })
+        .unwrap_or(0);
 
     let agents: Vec<Value> = settings
         .agents
@@ -1658,7 +1935,7 @@ fn compute_server_view(
         "checkState": Value::Null,
         "checkReason": Value::Null,
         "pendingToolChanges": pending_changes,
-        "keysSetCount": 0,
+        "keysSetCount": keys_set_count,
         "agents": agents,
     });
 
@@ -1667,6 +1944,100 @@ fn compute_server_view(
         wire_tools,
         diff,
     }
+}
+
+fn format_schema_preview(schema: Option<&Value>) -> (Option<String>, bool) {
+    let Some(val) = schema else {
+        return (None, false);
+    };
+    if val.is_null() {
+        return (None, false);
+    }
+    let text = serde_json::to_string_pretty(&canonicalize_json(val)).unwrap_or_default();
+    if text.len() <= MAX_SCHEMA_PREVIEW_CHARS {
+        (Some(text), false)
+    } else {
+        let clipped: String = text.chars().take(MAX_SCHEMA_PREVIEW_CHARS).collect();
+        (Some(clipped), true)
+    }
+}
+
+fn build_wire_tool_diffs(
+    entry: &McpToolsServerEntry,
+    added: &[String],
+    changed: &[String],
+    removed: &[String],
+) -> (Vec<Value>, bool, String) {
+    let mut diffs = Vec::new();
+    let mut any_truncated = false;
+    let mut hasher = Sha256::new();
+
+    for (kind, names) in [("added", added), ("changed", changed), ("removed", removed)] {
+        for name in names {
+            let Some(valid_name) = strict_tool_name(name) else {
+                any_truncated = true;
+                continue;
+            };
+            let before = entry.accepted.get(valid_name);
+            let after = entry.latest.get(valid_name);
+            let before_desc = before.map(|d| {
+                sanitize_market_text(
+                    d.get("description").and_then(Value::as_str).unwrap_or(""),
+                    2_000,
+                )
+            });
+            let after_desc = after.map(|d| {
+                sanitize_market_text(
+                    d.get("description").and_then(Value::as_str).unwrap_or(""),
+                    2_000,
+                )
+            });
+            let (before_schema, b_trunc) =
+                format_schema_preview(before.and_then(|d| d.get("inputSchema")));
+            let (after_schema, a_trunc) =
+                format_schema_preview(after.and_then(|d| d.get("inputSchema")));
+            let item_trunc = b_trunc || a_trunc;
+            if item_trunc {
+                any_truncated = true;
+            }
+            let desc_changed =
+                before_desc.as_deref().unwrap_or("") != after_desc.as_deref().unwrap_or("");
+            let schema_changed = before_schema != after_schema || item_trunc;
+
+            hasher.update(kind.as_bytes());
+            hasher.update(b"\0");
+            hasher.update(valid_name.as_bytes());
+            hasher.update(b"\0");
+            if let Some(d) = before {
+                hasher.update(tool_definition_digest(d));
+            }
+            hasher.update(b"\0");
+            if let Some(d) = after {
+                hasher.update(tool_definition_digest(d));
+            }
+            hasher.update(b"\n");
+
+            diffs.push(json!({
+                "name": valid_name,
+                "kind": kind,
+                "descriptionChanged": desc_changed,
+                "beforeDescription": before_desc,
+                "afterDescription": after_desc,
+                "schemaChanged": schema_changed,
+                "beforeSchema": before_schema,
+                "afterSchema": after_schema,
+                "truncated": item_trunc,
+            }));
+        }
+    }
+
+    let raw_digest = hasher.finalize();
+    let mut digest = String::with_capacity(64);
+    for b in raw_digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut digest, "{b:02x}");
+    }
+    (diffs, any_truncated, digest)
 }
 
 fn tool_guard_for(server: &StoredMcpServer) -> &'static str {

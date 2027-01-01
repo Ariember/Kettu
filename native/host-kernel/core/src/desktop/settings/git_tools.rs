@@ -4,8 +4,7 @@
 //!
 //! Runs only fixed read-only version and GitHub CLI auth-status probes from
 //! sanitized `PATH` executables with bounded output and timeouts. Custom
-//! network proxies or Windows script shims delegate to the Node host so
-//! behavior stays faithful and no credentials ever cross into settings output.
+//! network proxies are applied to `gh` probes without exposing credentials.
 
 use std::fs;
 use std::io::{ErrorKind, Read};
@@ -17,7 +16,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 
-use super::NEEDS_HOST;
+use crate::desktop::account::vault::SecretBytes;
+
+use super::proxy::resolve_network_proxy_env;
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(10);
 const GH_TIMEOUT: Duration = Duration::from_secs(10);
@@ -86,7 +87,6 @@ pub(super) enum AuthClass {
 enum ResolveOutcome {
     Found(PathBuf),
     NotFound,
-    NeedsHost,
 }
 
 struct ProbeOutput {
@@ -103,36 +103,26 @@ pub(super) fn handle_git_tools(
     if data.len() != 1 {
         return Err("unexpected_field");
     }
-    // Custom or sealed network proxies affect `gh auth status` transport; let
-    // the Node host apply its proxy configuration.
-    if has_custom_network_proxy(raw) {
-        return Err(NEEDS_HOST);
-    }
+    let proxy_env = resolve_network_proxy_env(raw)?;
 
-    let path_env = std::env::var("PATH").map_err(|_| NEEDS_HOST)?;
-    let pathext_env = match std::env::var("PATHEXT") {
-        Ok(val) => Some(val),
-        Err(std::env::VarError::NotPresent) => None,
-        Err(std::env::VarError::NotUnicode(_)) => return Err(NEEDS_HOST),
-    };
+    let path_env = std::env::var_os("PATH")
+        .map(|v| v.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let pathext_env = std::env::var_os("PATHEXT").map(|v| v.to_string_lossy().into_owned());
 
-    let git_exe = resolve_tool_exe("git", &path_env, pathext_env.as_deref(), cfg!(windows));
-    let gh_exe = resolve_tool_exe("gh", &path_env, pathext_env.as_deref(), cfg!(windows));
-
-    let git_path = match git_exe {
+    let git_path = match resolve_tool_exe("git", &path_env, pathext_env.as_deref(), cfg!(windows)) {
         ResolveOutcome::Found(p) => Some(p),
         ResolveOutcome::NotFound => None,
-        ResolveOutcome::NeedsHost => return Err(NEEDS_HOST),
     };
-    let gh_path = match gh_exe {
+    let gh_path = match resolve_tool_exe("gh", &path_env, pathext_env.as_deref(), cfg!(windows)) {
         ResolveOutcome::Found(p) => Some(p),
         ResolveOutcome::NotFound => None,
-        ResolveOutcome::NeedsHost => return Err(NEEDS_HOST),
     };
 
+    let proxy_ref = proxy_env.as_ref();
     let probed = thread::scope(|scope| {
         let git_handle = scope.spawn(|| probe_git(git_path.as_deref()));
-        let gh_handle = scope.spawn(|| probe_gh(gh_path.as_deref()));
+        let gh_handle = scope.spawn(|| probe_gh(gh_path.as_deref(), proxy_ref));
         let (git_found, git_version) = git_handle.join().unwrap_or((false, None));
         let (gh_state, gh_version, gh_account) =
             gh_handle
@@ -150,17 +140,11 @@ pub(super) fn handle_git_tools(
     Ok((project_git_tools(&probed), None))
 }
 
-fn has_custom_network_proxy(raw: &Value) -> bool {
-    raw.get("networkProxy")
-        .and_then(Value::as_object)
-        .is_some_and(|obj| !obj.is_empty())
-}
-
 fn probe_git(exe: Option<&Path>) -> (bool, Option<String>) {
     let Some(exe) = exe else {
         return (false, None);
     };
-    let Some(out) = run_tool(exe, &["--version"], GIT_TIMEOUT, true) else {
+    let Some(out) = run_tool(exe, &["--version"], GIT_TIMEOUT, true, None) else {
         return (true, None);
     };
     let version = if !out.timed_out && out.code == Some(0) {
@@ -171,11 +155,14 @@ fn probe_git(exe: Option<&Path>) -> (bool, Option<String>) {
     (true, version)
 }
 
-fn probe_gh(exe: Option<&Path>) -> (GhState, Option<String>, Option<String>) {
+fn probe_gh(
+    exe: Option<&Path>,
+    proxy: Option<&(SecretBytes, String)>,
+) -> (GhState, Option<String>, Option<String>) {
     let Some(exe) = exe else {
         return (GhState::NotInstalled, None, None);
     };
-    let version = run_tool(exe, &["--version"], GH_TIMEOUT, true)
+    let version = run_tool(exe, &["--version"], GH_TIMEOUT, true, None)
         .filter(|out| !out.timed_out && out.code == Some(0))
         .and_then(|out| parse_gh_version(&out.stdout));
 
@@ -191,6 +178,7 @@ fn probe_gh(exe: Option<&Path>) -> (GhState, Option<String>, Option<String>) {
         ],
         GH_TIMEOUT,
         true,
+        proxy,
     ) else {
         return (GhState::Ready, version, None);
     };
@@ -204,6 +192,7 @@ fn probe_gh(exe: Option<&Path>) -> (GhState, Option<String>, Option<String>) {
             &["auth", "status", "--hostname", "github.com"],
             GH_TIMEOUT,
             true,
+            proxy,
         )
     {
         auth = fallback;
@@ -226,6 +215,7 @@ fn probe_gh(exe: Option<&Path>) -> (GhState, Option<String>, Option<String>) {
                     &["auth", "token", "--hostname", "github.com", "--no-refresh"],
                     AUTH_TOKEN_TIMEOUT,
                     false,
+                    proxy,
                 )
                 && !tok.timed_out
                 && tok.code != Some(0)
@@ -589,6 +579,7 @@ fn resolve_tool_exe(
     let dirs = parse_safe_path_dirs(path_env, is_windows);
     if is_windows {
         let exts = windows_pathext_entries(pathext_env);
+        let mut shim_fallback: Option<PathBuf> = None;
         for dir in &dirs {
             for ext in &exts {
                 let candidate = Path::new(dir).join(format!("{tool}{ext}"));
@@ -604,11 +595,15 @@ fn resolve_tool_exe(
                 if is_windows_native_exe(&canon) {
                     return ResolveOutcome::Found(candidate);
                 }
-                // Delegate script shims (`.cmd`, `.bat`, etc.) to the Node host.
-                return ResolveOutcome::NeedsHost;
+                if shim_fallback.is_none() && is_safe_windows_batch_shim(&candidate) {
+                    shim_fallback = Some(candidate);
+                }
             }
         }
-        ResolveOutcome::NotFound
+        match shim_fallback {
+            Some(path) => ResolveOutcome::Found(path),
+            None => ResolveOutcome::NotFound,
+        }
     } else {
         for dir in &dirs {
             let candidate = Path::new(dir).join(tool);
@@ -716,18 +711,38 @@ fn parse_safe_path_dirs(raw: &str, is_windows: bool) -> Vec<String> {
         .collect()
 }
 
+fn is_safe_windows_batch_shim(path: &Path) -> bool {
+    let Some(s) = path.to_str() else {
+        return false;
+    };
+    let lower = s.to_ascii_lowercase();
+    (lower.ends_with(".cmd") || lower.ends_with(".bat"))
+        && !s
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '&' | '|' | '<' | '>' | '^' | '%' | '!' | '"'))
+}
+
 fn run_tool(
     exe: &Path,
     args: &[&str],
     timeout: Duration,
     capture_stdout: bool,
+    proxy: Option<&(SecretBytes, String)>,
 ) -> Option<ProbeOutput> {
     let safe_cwd = exe
         .parent()
         .filter(|d| fs::metadata(d).is_ok_and(|m| m.is_dir()))?;
-    let mut cmd = Command::new(exe);
+    let mut cmd = if cfg!(windows) && is_safe_windows_batch_shim(exe) {
+        let comspec = std::env::var_os("COMSPEC").unwrap_or_else(|| "cmd.exe".into());
+        let mut c = Command::new(comspec);
+        c.arg("/d").arg("/c").arg(exe).args(args);
+        c
+    } else {
+        let mut c = Command::new(exe);
+        c.args(args);
+        c
+    };
     cmd.current_dir(safe_cwd)
-        .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GCM_INTERACTIVE", "never")
         .env("GH_PROMPT_DISABLED", "1")
@@ -743,6 +758,25 @@ fn run_tool(
         .stderr(Stdio::piped());
     for key in REMOVED_ENV {
         cmd.env_remove(key);
+    }
+    if let Some((proxy_url, no_proxy)) = proxy
+        && let Ok(url_str) = proxy_url.as_str()
+    {
+        for key in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+        ] {
+            cmd.env(key, url_str);
+        }
+        if no_proxy.is_empty() {
+            cmd.env_remove("NO_PROXY").env_remove("no_proxy");
+        } else {
+            cmd.env("NO_PROXY", no_proxy).env("no_proxy", no_proxy);
+        }
     }
     #[cfg(windows)]
     {

@@ -4,8 +4,6 @@ use std::sync::OnceLock;
 
 use serde_json::{Map, Value, json};
 
-use super::NEEDS_HOST;
-
 const WINDOWS_11_MIN_BUILD: u64 = 22_000;
 const MAX_SYSTEM_NAME_BYTES: usize = 256;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -17,7 +15,7 @@ pub(super) fn handle_system_name(
     if data.len() != 1 {
         return Err("unexpected_field");
     }
-    let name = cached_system_name().ok_or(NEEDS_HOST)?;
+    let name = cached_system_name().ok_or("request_failed")?;
     Ok((json!({ "system": name }), None))
 }
 
@@ -50,7 +48,7 @@ fn node_arch(rust_arch: &str) -> &str {
 
 #[cfg(windows)]
 fn detect_platform_name(arch: &str) -> Option<String> {
-    let version = windows_rtl_version()?;
+    let version = windows_rtl_version().unwrap_or_default();
     let product = windows_product_name();
     Some(format_system_name(
         "win32",

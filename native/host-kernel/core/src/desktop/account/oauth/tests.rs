@@ -6,15 +6,21 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use reqwest::Url;
 use serde_json::{Value, json};
+use std::sync::atomic::AtomicBool;
 
 use super::super::store::{AccountLoadState, account_file, read_account_state, write_file_atomic};
 use super::super::vault::{CredentialCipher, SecretBytes, open_account_token, seal_account_token};
+use super::super::{AccountLimits, with_profile_state};
 use super::{
-    EXPIRY_MARGIN_MS, HttpResponse, LockOptions, MAX_TOKEN_RESPONSE_BYTES, OFFICIAL_TOKEN_ENDPOINT,
-    TokenTransport, encode_refresh_form, refresh_lock_file, refresh_with,
-    validate_official_token_endpoint,
+    EXPIRY_MARGIN_MS, HttpResponse, LockOptions, LoopbackDecision, MAX_TOKEN_RESPONSE_BYTES,
+    OFFICIAL_TOKEN_ENDPOINT, ParsedTokenResponse, ProxyRoute, TokenTransport, build_authorize_url,
+    encode_code_exchange_form, encode_refresh_form, encode_revoke_form, new_pkce, new_state,
+    parse_loopback_callback, parse_me_limits, persist_new_sign_in, refresh_lock_file, refresh_with,
+    resolve_proxy_for_host, validate_official_page_url, validate_official_token_endpoint,
 };
 
 struct TestXorCipher {
@@ -69,6 +75,7 @@ impl CredentialCipher for TestXorCipher {
 
 struct RecordedCall {
     url: String,
+    proxy: Option<String>,
     client_id: String,
     refresh_token: String,
 }
@@ -104,6 +111,15 @@ where
             .map(|c| (c.url.clone(), c.client_id.clone(), c.refresh_token.clone()))
             .collect()
     }
+
+    fn proxies(&self) -> Vec<Option<String>> {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|c| c.proxy.clone())
+            .collect()
+    }
 }
 
 impl<F> TokenTransport for FakeTransport<F>
@@ -113,12 +129,18 @@ where
     fn post_refresh(
         &self,
         endpoint: &Url,
+        proxy: &ProxyRoute,
         client_id: &str,
         refresh_token: &SecretBytes,
     ) -> Result<HttpResponse, &'static str> {
         let token = refresh_token.as_str().unwrap().to_owned();
+        let proxy_val = match proxy {
+            ProxyRoute::Direct => None,
+            ProxyRoute::Proxy(secret) => Some(secret.as_str().unwrap().to_owned()),
+        };
         self.calls.lock().unwrap().push(RecordedCall {
             url: endpoint.as_str().to_owned(),
+            proxy: proxy_val,
             client_id: client_id.to_owned(),
             refresh_token: token.clone(),
         });
@@ -425,7 +447,7 @@ fn error_classification_redirects_limits_and_response_account_mismatch() {
     let alive = |_: u32| false;
     let opts = test_lock_options(&now, &alive);
 
-    // Explicit 4xx revocation/expiry -> operation_restricted (never needs_host).
+    // Explicit 4xx revocation/expiry -> operation_restricted.
     for (status, body) in [
         (
             400,
@@ -447,7 +469,7 @@ fn error_classification_redirects_limits_and_response_account_mismatch() {
 
     // Redirects, transient 5xx/408/429, transport error, oversized body, malformed JSON,
     // non-bearer token_type, control-char tokens, and mismatched response account IDs all fail
-    // with request_failed (never needs_host) and preserve original disk state.
+    // with request_failed and preserve original disk state.
     let failure_cases: Vec<Result<HttpResponse, &'static str>> = vec![
         Err("request_failed"),
         Ok(HttpResponse {
@@ -536,7 +558,7 @@ fn error_classification_redirects_limits_and_response_account_mismatch() {
 }
 
 #[test]
-fn preflight_endpoint_allowlist_proxy_and_config_delegate_only_before_effects() {
+fn preflight_endpoint_allowlist_proxy_and_config_enforce_bounds_before_effects() {
     // Endpoint allowlist strictly permits only https://www.kettu.sh/api/oauth/token.
     assert!(validate_official_token_endpoint(OFFICIAL_TOKEN_ENDPOINT).is_ok());
     for bad_url in [
@@ -598,40 +620,34 @@ fn preflight_endpoint_allowlist_proxy_and_config_delegate_only_before_effects() 
         "operation_restricted"
     );
 
-    // Unsupported settings / proxy modes -> needs_host before any network or lock effect.
-    for needs_host_raw in [
+    // Malformed settings or unsupported proxy modes -> request_failed before any network or lock effect.
+    for invalid_raw in [
         json!("bad"),
         json!({ "version": 2 }),
         json!({ "version": 1, "unread": true }),
         json!({ "version": 1, "cloud": "yes" }),
         json!({ "version": 1, "proxy": "http://proxy:8080" }),
-        json!({ "version": 1, "proxy": { "mode": "custom", "url": "http://127.0.0.1:8080" } }),
         json!({ "version": 1, "proxy": { "mode": "pac" } }),
+        json!({ "version": 1, "proxy": { "mode": "custom", "url": "socks5://127.0.0.1:1080" } }),
     ] {
         assert_eq!(
             refresh_with(
                 &profile,
-                &needs_host_raw,
+                &invalid_raw,
                 &cipher,
                 &transport,
                 &env_from(&[]),
                 &opts,
             )
             .unwrap_err(),
-            "needs_host",
-            "expected needs_host for {needs_host_raw}"
+            "request_failed",
+            "expected request_failed for {invalid_raw}"
         );
     }
 
-    // Active env proxies with environment mode -> needs_host before any effect.
+    // Non-official KETTU_ACCOUNT_URL overrides are restricted; unsupported env proxy schemes fail cleanly.
     let cloud_on = json!({ "version": 1, "cloud": { "enabled": true } });
     for env_vars in [
-        &[("HTTPS_PROXY", "http://127.0.0.1:8080")][..],
-        &[("all_proxy", "socks5://127.0.0.1:1080")][..],
-        &[
-            ("HTTPS_PROXY", "http://127.0.0.1:8080"),
-            ("NO_PROXY", "example.com,www.kettu.sh:8443"),
-        ][..],
         &[("KETTU_ACCOUNT_URL", "https://staging.kettu.sh")][..],
         &[("KETTU_ACCOUNT_URL", "http://www.kettu.sh")][..],
     ] {
@@ -645,10 +661,22 @@ fn preflight_endpoint_allowlist_proxy_and_config_delegate_only_before_effects() 
                 &opts,
             )
             .unwrap_err(),
-            "needs_host",
-            "expected needs_host for env {env_vars:?}"
+            "operation_restricted",
+            "expected operation_restricted for env {env_vars:?}"
         );
     }
+    assert_eq!(
+        refresh_with(
+            &profile,
+            &cloud_on,
+            &cipher,
+            &transport,
+            &env_from(&[("all_proxy", "socks5://127.0.0.1:1080")]),
+            &opts,
+        )
+        .unwrap_err(),
+        "request_failed"
+    );
     assert_eq!(transport.call_count(), 0);
     assert!(!refresh_lock_file(&profile).exists());
 
@@ -668,7 +696,7 @@ fn preflight_endpoint_allowlist_proxy_and_config_delegate_only_before_effects() 
     );
     assert_eq!(transport.call_count(), 0);
 
-    // proxy.mode == "off" ignores env proxy; official KETTU_ACCOUNT_URL and NO_PROXY bypass work.
+    // proxy.mode == "off" ignores env proxy; official KETTU_ACCOUNT_URL works directly.
     let proxy_off = json!({
         "version": 1,
         "cloud": { "enabled": true },
@@ -687,9 +715,23 @@ fn preflight_endpoint_allowlist_proxy_and_config_delegate_only_before_effects() 
     )
     .unwrap();
     assert_eq!(access.token.as_str().unwrap(), "access-pre-2");
-    assert_eq!(transport.call_count(), 1);
 
-    // NO_PROXY bypass with environment mode succeeds locally.
+    // Active HTTP env proxy is forwarded to the transport when not bypassed by NO_PROXY.
+    let access_env_proxy = refresh_with(
+        &profile,
+        &cloud_on,
+        &cipher,
+        &transport,
+        &env_from(&[
+            ("HTTPS_PROXY", "http://127.0.0.1:8080"),
+            ("NO_PROXY", "example.com,www.kettu.sh:8443"),
+        ]),
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(access_env_proxy.token.as_str().unwrap(), "access-pre-2");
+
+    // NO_PROXY bypass with environment mode goes direct.
     let access2 = refresh_with(
         &profile,
         &cloud_on,
@@ -703,7 +745,47 @@ fn preflight_endpoint_allowlist_proxy_and_config_delegate_only_before_effects() 
     )
     .unwrap();
     assert_eq!(access2.token.as_str().unwrap(), "access-pre-2");
-    assert_eq!(transport.call_count(), 2);
+
+    // Custom plain and sealed networkProxy URLs are resolved locally with noProxy respected.
+    let sealed_proxy = STANDARD.encode(cipher.encrypt(b"http://user:pass@127.0.0.1:8888").unwrap());
+    let custom_sealed = json!({
+        "version": 1,
+        "cloud": { "enabled": true },
+        "networkProxy": { "sealedUrl": sealed_proxy, "noProxy": "localhost" },
+    });
+    let access3 = refresh_with(
+        &profile,
+        &custom_sealed,
+        &cipher,
+        &transport,
+        &env_from(&[]),
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(access3.token.as_str().unwrap(), "access-pre-2");
+
+    assert_eq!(
+        transport.proxies(),
+        vec![
+            None,
+            Some("http://127.0.0.1:8080".to_owned()),
+            None,
+            Some("http://user:pass@127.0.0.1:8888".to_owned()),
+        ]
+    );
+
+    // Sealed proxy without an available OS cipher fails closed with operation_restricted.
+    assert_eq!(
+        resolve_proxy_for_host(
+            &custom_sealed,
+            "www.kettu.sh",
+            443,
+            &disabled_cipher,
+            &env_from(&[]),
+        )
+        .unwrap_err(),
+        "operation_restricted"
+    );
 }
 
 #[test]
@@ -1137,11 +1219,28 @@ fn signed_out_corrupt_and_relative_profiles_fail_without_side_effects() {
 }
 
 #[test]
-fn poisoned_tmp_sibling_fails_without_needs_host_and_form_encodes_special_chars() {
+fn poisoned_tmp_sibling_fails_closed_and_form_encodes_special_chars() {
     let encoded = encode_refresh_form("kettu-desktop", "tok+a/b=c&d");
     assert_eq!(
         encoded.as_str().unwrap(),
         "grant_type=refresh_token&client_id=kettu-desktop&refresh_token=tok%2Ba%2Fb%3Dc%26d"
+    );
+    let revoke = encode_revoke_form("kettu-desktop", "tok+1");
+    assert_eq!(
+        revoke.as_str().unwrap(),
+        "token=tok%2B1&token_type_hint=refresh_token&client_id=kettu-desktop"
+    );
+    let code_form = encode_code_exchange_form(
+        "kettu-desktop",
+        "code+1",
+        "http://127.0.0.1:4321/callback",
+        "verif_1",
+    );
+    assert!(
+        code_form
+            .as_str()
+            .unwrap()
+            .contains("grant_type=authorization_code")
     );
 
     let dir = tempfile::tempdir().unwrap();
@@ -1288,4 +1387,150 @@ fn concurrent_refreshes_on_distinct_profiles_do_not_block_each_other() {
     }
     let res_a = ha.join().unwrap().unwrap();
     assert_eq!(res_a.token.as_str().unwrap(), "access-a-2");
+}
+
+#[test]
+fn pkce_authorize_url_and_loopback_callback_parsing_enforces_official_origins() {
+    let (verifier, challenge) = new_pkce().unwrap();
+    assert_eq!(verifier.as_str().unwrap().len(), 43);
+    assert_eq!(challenge.len(), 43);
+    let state = new_state().unwrap();
+    assert_eq!(state.len(), 32);
+
+    let url = build_authorize_url(
+        "http://127.0.0.1:9999/callback",
+        &challenge,
+        &state,
+        r#"{"kind":"desktop"}"#,
+        true,
+    )
+    .unwrap();
+    assert_eq!(url.scheme(), "https");
+    assert_eq!(url.host_str(), Some("www.kettu.sh"));
+    assert_eq!(url.path(), "/zh-CN/signin/app/");
+
+    assert!(validate_official_page_url("https://www.kettu.sh/account/").is_ok());
+    assert!(validate_official_page_url("https://www.kettu.sh/zh-CN/account/points/").is_ok());
+    assert_eq!(
+        validate_official_page_url("https://evil.example/account/").unwrap_err(),
+        "operation_restricted"
+    );
+    assert_eq!(
+        validate_official_page_url("https://www.kettu.sh/other").unwrap_err(),
+        "operation_restricted"
+    );
+
+    assert_eq!(
+        parse_loopback_callback(b"POST /callback HTTP/1.1\r\n\r\n", &state),
+        LoopbackDecision::NotFound
+    );
+    assert_eq!(
+        parse_loopback_callback(b"GET /other HTTP/1.1\r\n\r\n", &state),
+        LoopbackDecision::NotFound
+    );
+    assert_eq!(
+        parse_loopback_callback(
+            b"GET /callback?state=wrong&code=abc HTTP/1.1\r\n\r\n",
+            &state
+        ),
+        LoopbackDecision::WrongState
+    );
+    assert_eq!(
+        parse_loopback_callback(
+            format!("GET /callback?state={state} HTTP/1.1\r\n\r\n").as_bytes(),
+            &state
+        ),
+        LoopbackDecision::MissingCode
+    );
+    assert_eq!(
+        parse_loopback_callback(
+            format!("GET /callback?state={state}&error=access_denied HTTP/1.1\r\n\r\n").as_bytes(),
+            &state
+        ),
+        LoopbackDecision::Denied
+    );
+    assert_eq!(
+        parse_loopback_callback(
+            format!("GET /callback?state={state}&error=device_limit HTTP/1.1\r\n\r\n").as_bytes(),
+            &state
+        ),
+        LoopbackDecision::DeviceLimit
+    );
+    assert_eq!(
+        parse_loopback_callback(
+            format!("GET /callback?state={state}&code=auth-code-123 HTTP/1.1\r\n\r\n").as_bytes(),
+            &state
+        ),
+        LoopbackDecision::Code("auth-code-123".to_owned())
+    );
+}
+
+#[test]
+fn persist_new_sign_in_seals_token_populates_limits_and_respects_cancel() {
+    let dir = tempfile::tempdir().unwrap();
+    let profile = dir.path().join("Oinas");
+    fs::create_dir(&profile).unwrap();
+    let cipher = TestXorCipher::enabled();
+    let me = json!({
+        "account": {
+            "id": "acct-new-1",
+            "email": "new@example.test",
+            "name": "Ada",
+            "avatarUrl": null,
+        },
+        "subscription": { "status": "active" },
+        "plan": { "id": "pro", "name": "Pro", "maxDevices": 5, "storageBytes": 1048576 },
+        "usage": { "devices": 2, "storageBytes": 2048 },
+        "points": { "balance": 150 },
+    });
+
+    assert_eq!(
+        parse_me_limits(&me),
+        AccountLimits {
+            plan_name: Some("Pro".to_owned()),
+            max_devices: Some(5),
+            max_storage_bytes: Some(1_048_576),
+            devices: Some(2),
+            storage_bytes: Some(2048),
+            points: Some(150),
+        }
+    );
+
+    // Cancelled sign-in never writes account.json to disk.
+    let cancelled = AtomicBool::new(true);
+    let tokens_cancelled = ParsedTokenResponse {
+        access_token: SecretBytes::new(b"access-1".to_vec()),
+        refresh_token: SecretBytes::new(b"refresh-1".to_vec()),
+        expires_at: 2_000_000_000_000,
+    };
+    assert!(persist_new_sign_in(&profile, &me, tokens_cancelled, &cipher, &cancelled).is_err());
+    assert!(!account_file(&profile).exists());
+
+    // Active sign-in seals refresh token, writes account.json, and caches limits.
+    let active = AtomicBool::new(false);
+    let tokens = ParsedTokenResponse {
+        access_token: SecretBytes::new(b"access-2".to_vec()),
+        refresh_token: SecretBytes::new(b"refresh-2".to_vec()),
+        expires_at: 2_000_000_000_000,
+    };
+    assert!(
+        persist_new_sign_in(&profile, &me, tokens, &cipher, &active).is_ok(),
+        "active sign-in must persist the sealed account"
+    );
+    let AccountLoadState::SignedIn(stored) = read_account_state(&profile) else {
+        panic!("expected signed-in account");
+    };
+    assert_eq!(stored.profile.id, "acct-new-1");
+    assert!(stored.encrypted);
+    assert_eq!(
+        open_account_token(&stored, &cipher)
+            .unwrap()
+            .as_str()
+            .unwrap(),
+        "refresh-2"
+    );
+    let cached_points = with_profile_state(&profile, |st| {
+        st.limits.as_ref().and_then(|(_, l)| l.points)
+    });
+    assert_eq!(cached_points, Some(150));
 }

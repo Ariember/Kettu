@@ -11,8 +11,8 @@ type ResultOf<T> = Result<T, &'static str>;
 fn installed(profile: &Path, raw: &Value, agent: &str) -> ResultOf<Vec<StoredSkill>> {
     let mut settings = storage::load_effective_settings(profile, raw)?;
     if let Some(managed) = settings.raw_obj.get("managedSkills") {
-        for row in managed["skills"].as_array().ok_or("needs_host")? {
-            let skill = storage::parse_stored_skill(row).ok_or("needs_host")?;
+        for row in managed["skills"].as_array().ok_or("request_failed")? {
+            let skill = storage::parse_stored_skill(row).ok_or("request_failed")?;
             if settings.skills.iter().any(|s| s.id == skill.id) {
                 return Err("conflict");
             }

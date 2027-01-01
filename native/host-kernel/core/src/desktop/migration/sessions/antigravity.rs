@@ -7,15 +7,17 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde_json::Value;
+
+use crate::desktop::account::store::{is_symlink_or_reparse, read_checked_file};
 
 use super::super::contract::normalize_local_path;
 use super::sqlite::{sqlite_tables, value_ref_raw_text, value_ref_text, with_readonly_sqlite};
 use super::{
-    DiskSessionRecord, MAX_SCAN_FILES_PER_TARGET, ParsedLine, extract_block_text, non_empty_str,
-    parse_timestamp_ms, scan_jsonl_file,
+    DiskSessionRecord, MAX_SCAN_FILES_PER_TARGET, MAX_TITLE_CHARS, ParsedLine, extract_block_text,
+    non_empty_str, parse_timestamp_ms, sanitize_snippet, scan_jsonl_file,
 };
 
 pub(super) const AGY_APP_DATA_DIRS: &[&str] = &[
@@ -27,6 +29,33 @@ pub(super) const AGY_APP_DATA_DIRS: &[&str] = &[
 
 const MAX_WORKSPACE_URIS_BYTES: usize = 64 * 1024;
 const MAX_WORKSPACE_INHERIT_DEPTH: usize = 16;
+const MAX_ANNOTATION_BYTES: u64 = 64 * 1024;
+
+fn is_safe_agy_segment(name: &str, max_len: usize) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && name.len() <= max_len
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn real_file_inside(root: &Path, candidate: &Path) -> bool {
+    let Ok(lmeta) = fs::symlink_metadata(candidate) else {
+        return false;
+    };
+    if is_symlink_or_reparse(&lmeta) || !lmeta.is_file() {
+        return false;
+    }
+    let Ok(canon_root) = fs::canonicalize(root) else {
+        return false;
+    };
+    let Ok(canon_file) = fs::canonicalize(candidate) else {
+        return false;
+    };
+    canon_file.starts_with(&canon_root)
+}
 
 pub(super) fn agy_gemini_dir(config_dir: &str, is_windows: bool) -> PathBuf {
     let norm = normalize_local_path(config_dir, is_windows);
@@ -104,7 +133,7 @@ fn percent_decode_utf8(raw: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-fn decode_workspace_uri(raw: &str, is_windows: bool) -> Option<String> {
+pub(super) fn decode_workspace_uri(raw: &str, is_windows: bool) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -455,25 +484,149 @@ pub(super) fn find_agy_transcript(
     }
     let gemini_dir = agy_gemini_dir(config_dir, is_windows);
     for app_dir in AGY_APP_DATA_DIRS {
-        let candidate = gemini_dir
-            .join(app_dir)
-            .join("brain")
+        let brain_root = gemini_dir.join(app_dir).join("brain");
+        let candidate = brain_root
             .join(native_session_id)
             .join(".system_generated")
             .join("logs")
             .join("transcript.jsonl");
-        if fs::metadata(&candidate).is_ok_and(|m| m.is_file()) {
+        if real_file_inside(&brain_root, &candidate) {
             return Some(candidate);
         }
     }
     None
 }
 
-fn list_agy_transcripts(config_dir: &str, is_windows: bool) -> Vec<(String, PathBuf)> {
+fn parse_pbtxt_title(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("title:") else {
+            continue;
+        };
+        let rest = rest.trim();
+        if rest.len() >= 2 && rest.starts_with('"') && rest.ends_with('"') {
+            let inner = &rest[1..rest.len() - 1];
+            let mut unescaped = String::with_capacity(inner.len());
+            let mut chars = inner.chars();
+            while let Some(ch) = chars.next() {
+                if ch == '\\' {
+                    match chars.next() {
+                        Some('n') => unescaped.push(' '),
+                        Some('t') => unescaped.push(' '),
+                        Some('"') => unescaped.push('"'),
+                        Some('\\') => unescaped.push('\\'),
+                        Some(other) => unescaped.push(other),
+                        None => break,
+                    }
+                } else {
+                    unescaped.push(ch);
+                }
+            }
+            if let Some(clean) = sanitize_snippet(Some(&unescaped), MAX_TITLE_CHARS) {
+                return Some(clean);
+            }
+        }
+    }
+    None
+}
+
+fn read_agy_annotation_title(gemini_dir: &Path, app_dir: &str, session_id: &str) -> Option<String> {
+    if !is_safe_agy_segment(session_id, 128) || !is_safe_agy_segment(app_dir, 64) {
+        return None;
+    }
+    let annotations_root = gemini_dir.join(app_dir).join("annotations");
+    let file = annotations_root.join(format!("{session_id}.pbtxt"));
+    if !real_file_inside(&annotations_root, &file) {
+        return None;
+    }
+    let bytes = read_checked_file(&file, MAX_ANNOTATION_BYTES).ok()??;
+    let text = std::str::from_utf8(&bytes).ok()?;
+    parse_pbtxt_title(text)
+}
+
+fn has_agy_store_session(gemini_dir: &Path, app_dir: &str, session_id: &str) -> bool {
+    let store_root = gemini_dir.join(app_dir);
+    let conv_root = store_root.join("conversations");
+    for ext in [".db", ".pb"] {
+        let candidate = conv_root.join(format!("{session_id}{ext}"));
+        if real_file_inside(&conv_root, &candidate) {
+            return true;
+        }
+    }
+    let brain_root = store_root.join("brain");
+    let transcript = brain_root
+        .join(session_id)
+        .join(".system_generated")
+        .join("logs")
+        .join("transcript.jsonl");
+    real_file_inside(&brain_root, &transcript)
+}
+
+/// Resolves which Antigravity product store (`antigravity-cli`, `antigravity`,
+/// `antigravity-ide`, `antigravity-idea`) owns `native_session_id` without creating sidecars.
+pub(in super::super) fn resolve_agy_app_data_dir(
+    config_dir: &str,
+    native_session_id: &str,
+    is_windows: bool,
+) -> Option<String> {
+    if !is_safe_agy_segment(native_session_id, 128) {
+        return None;
+    }
+    let gemini_dir = agy_gemini_dir(config_dir, is_windows);
+    let cli_db = gemini_dir
+        .join("antigravity-cli")
+        .join("conversation_summaries.db");
+    let db_dir = with_readonly_sqlite(&cli_db, is_windows, |conn| {
+        if !sqlite_tables(conn).contains("conversation_summaries") {
+            return Ok(None);
+        }
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT app_data_dir FROM conversation_summaries WHERE conversation_id = ?1 LIMIT 1",
+        ) else {
+            return Ok(None);
+        };
+        let mut rows = stmt.query([native_session_id])?;
+        if let Some(row) = rows.next()?
+            && let Some(dir) = row.get_ref(0).ok().and_then(value_ref_text)
+            && is_safe_agy_segment(&dir, 64)
+        {
+            return Ok(Some(dir));
+        }
+        Ok(None)
+    })
+    .value
+    .flatten();
+
+    if let Some(ref from_db) = db_dir {
+        if has_agy_store_session(&gemini_dir, from_db, native_session_id) {
+            return Some(from_db.clone());
+        }
+        for &candidate in AGY_APP_DATA_DIRS {
+            if candidate != from_db
+                && has_agy_store_session(&gemini_dir, candidate, native_session_id)
+            {
+                return Some(candidate.to_owned());
+            }
+        }
+        return Some(from_db.clone());
+    }
+
+    for &candidate in AGY_APP_DATA_DIRS {
+        if has_agy_store_session(&gemini_dir, candidate, native_session_id) {
+            return Some(candidate.to_owned());
+        }
+    }
+    None
+}
+
+fn list_agy_transcripts(
+    config_dir: &str,
+    is_windows: bool,
+) -> Vec<(String, &'static str, PathBuf)> {
     let gemini_dir = agy_gemini_dir(config_dir, is_windows);
     let mut out = Vec::new();
     let mut seen = HashSet::new();
-    for app_dir in AGY_APP_DATA_DIRS {
+    for &app_dir in AGY_APP_DATA_DIRS {
         if out.len() >= MAX_SCAN_FILES_PER_TARGET {
             break;
         }
@@ -497,10 +650,9 @@ fn list_agy_transcripts(config_dir: &str, is_windows: bool) -> Vec<(String, Path
                 .join(".system_generated")
                 .join("logs")
                 .join("transcript.jsonl");
-            if fs::metadata(&transcript).is_ok_and(|m| m.is_file())
-                && seen.insert(name.to_ascii_lowercase())
+            if real_file_inside(&brain_root, &transcript) && seen.insert(name.to_ascii_lowercase())
             {
-                out.push((name, transcript));
+                out.push((name, app_dir, transcript));
             }
         }
     }
@@ -512,9 +664,10 @@ pub(super) fn list_agy_sessions(config_dir: &str, is_windows: bool) -> Vec<DiskS
     if items.is_empty() {
         return Vec::new();
     }
+    let gemini_dir = agy_gemini_dir(config_dir, is_windows);
     let workspaces = read_agy_workspace_map(config_dir, is_windows);
     let mut out = Vec::new();
-    for (session_id, file) in items {
+    for (session_id, app_dir, file) in items {
         let Some(mut rec) = scan_jsonl_file(&file, &session_id, None, is_windows, parse_agy_line)
         else {
             continue;
@@ -523,6 +676,9 @@ pub(super) fn list_agy_sessions(config_dir: &str, is_windows: bool) -> Vec<DiskS
             && let Some(mapped) = workspaces.get(&session_id.to_ascii_lowercase())
         {
             rec.cwd = Some(mapped.clone());
+        }
+        if rec.title.is_none() {
+            rec.title = read_agy_annotation_title(&gemini_dir, app_dir, &session_id);
         }
         out.push(rec);
     }

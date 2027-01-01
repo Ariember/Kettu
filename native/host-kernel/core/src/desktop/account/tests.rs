@@ -175,7 +175,7 @@ fn signed_out_profile_status_cancel_and_authorization_guards() {
     let cloud_on = json!({ "version": 1, "cloud": { "enabled": true } });
     assert_eq!(
         service(&profile, &cloud_on, &json!({ "action": "sign-in" })),
-        Err("needs_host")
+        Err("unsupported_op")
     );
     for action in ["sign-out", "refresh", "manage", "devices", "points"] {
         assert_eq!(
@@ -242,11 +242,11 @@ fn cached_signed_in_profile_projects_public_fields_and_redacts_secrets() {
         service(&profile, &raw, &json!({ "action": "points" })),
         Err("operation_restricted")
     );
-    for host_action in ["refresh", "manage", "sign-out"] {
+    for worker_action in ["refresh", "manage", "sign-out"] {
         assert_eq!(
-            service(&profile, &raw, &json!({ "action": host_action })),
-            Err("needs_host"),
-            "cloud-on signed-in {host_action} must delegate to host"
+            service(&profile, &raw, &json!({ "action": worker_action })),
+            Err("unsupported_op"),
+            "cloud-on signed-in {worker_action} requires async cloud worker"
         );
     }
     assert!(account_file(&profile).is_file());
@@ -574,7 +574,7 @@ fn sync_status_and_offline_configure_lifecycle() {
         Err("conflict")
     );
 
-    // Enabling sync delegates to host BEFORE writing desktop-preferences.json.
+    // Enabling sync requires async cloud worker BEFORE writing desktop-preferences.json.
     let mut prefs_enable = prefs_offline.clone();
     prefs_enable["enabled"] = json!(true);
     assert_eq!(
@@ -589,7 +589,7 @@ fn sync_status_and_offline_configure_lifecycle() {
             }),
             &cipher,
         ),
-        Err("needs_host")
+        Err("unsupported_op")
     );
     assert!(!data_dir.join("desktop-preferences.json").exists());
 
@@ -623,7 +623,7 @@ fn sync_status_and_offline_configure_lifecycle() {
     assert_eq!(reread["preferences"]["layout"], json!(true));
     assert_eq!(reread["preferences"]["collections"]["themes"], json!(true));
 
-    // When persisted grant has `enabled: true`, syncStatus delegates to host.
+    // When persisted grant has `enabled: true`, syncStatus returns ready locally.
     save_local_grant(
         &data_dir.join("desktop-preferences.json"),
         &cipher,
@@ -631,19 +631,19 @@ fn sync_status_and_offline_configure_lifecycle() {
         &prefs_enable,
     )
     .unwrap();
-    assert_eq!(
-        service_with_cipher(
-            &profile,
-            &cloud_on,
-            &json!({ "action": "syncStatus" }),
-            &cipher,
-        ),
-        Err("needs_host")
-    );
+    let enabled_status = service_with_cipher(
+        &profile,
+        &cloud_on,
+        &json!({ "action": "syncStatus" }),
+        &cipher,
+    )
+    .unwrap();
+    assert_eq!(enabled_status["state"], json!("ready"));
+    assert_eq!(enabled_status["preferences"]["enabled"], json!(true));
 }
 
 #[test]
-fn sync_backends_official_flow_and_own_relay_delegation() {
+fn sync_backends_official_flow_and_own_relay_listing() {
     let dir = tempfile::tempdir().unwrap();
     let profile = dir.path().join("Oinas");
     fs::create_dir(&profile).unwrap();
@@ -706,7 +706,7 @@ fn sync_backends_official_flow_and_own_relay_delegation() {
         Err("operation_restricted")
     );
 
-    // Enabled own relay delegates to host before any mutation.
+    // Enabled own relays appear in syncBackends with reason while official remains selected.
     let with_relay = json!({
         "version": 1,
         "cloud": { "enabled": true },
@@ -715,34 +715,49 @@ fn sync_backends_official_flow_and_own_relay_delegation() {
             "ownRelays": [{ "id": "relay-1", "url": "https://relay.example.invalid", "enabled": true }],
         },
     });
+    let relay_list = service_with_cipher(
+        &profile,
+        &with_relay,
+        &json!({ "action": "syncBackends" }),
+        &cipher,
+    )
+    .unwrap();
+    assert_eq!(relay_list["selected"], json!(0));
+    assert_eq!(relay_list["items"][1]["kind"], json!("relay"));
+    assert_eq!(
+        relay_list["items"][1]["reason"],
+        json!("missing_access_key")
+    );
+    let relay_rev = relay_list["revision"].as_u64().unwrap();
     assert_eq!(
         service_with_cipher(
             &profile,
             &with_relay,
-            &json!({ "action": "syncBackends" }),
+            &json!({ "action": "syncBackends", "index": 1, "revision": relay_rev }),
             &cipher,
         ),
-        Err("needs_host")
+        Err("operation_restricted")
     );
-    assert_eq!(
-        service_with_cipher(
-            &profile,
-            &with_relay,
-            &json!({ "action": "syncStatus" }),
-            &cipher,
-        ),
-        Err("needs_host")
-    );
+
+    // Official syncStatus still works when an own relay is merely configured.
+    let status = service_with_cipher(
+        &profile,
+        &with_relay,
+        &json!({ "action": "syncStatus" }),
+        &cipher,
+    )
+    .unwrap();
+    assert_eq!(status["state"], json!("no-key"));
 }
 
 #[test]
-fn sync_wire_validation_and_host_delegation() {
+fn sync_wire_validation_and_domain_error_guards() {
     let dir = tempfile::tempdir().unwrap();
     let profile = dir.path().join("Oinas");
     fs::create_dir(&profile).unwrap();
     let raw = json!({ "version": 1, "cloud": { "enabled": true } });
 
-    // Invalid payloads reject before delegating.
+    // Invalid payloads reject before state checks.
     for invalid in [
         json!({ "action": "syncStatus", "extra": true }),
         json!({ "action": "syncCreate", "confirmed": false, "revision": 1 }),
@@ -766,8 +781,24 @@ fn sync_wire_validation_and_host_delegation() {
         );
     }
 
-    // Valid host-owned sync/takeover/compare actions delegate cleanly before mutation.
-    for delegated in [
+    // Valid sync/compare/takeover requests return precise domain errors without mutating disk.
+    assert_eq!(
+        service(
+            &profile,
+            &raw,
+            &json!({ "action": "syncCompare", "revision": 1, "ticket": "a".repeat(32), "entries": [{ "index": 0, "reference": "deadbeef" }] }),
+        ),
+        Err("conflict")
+    );
+    assert_eq!(
+        service(
+            &profile,
+            &raw,
+            &json!({ "action": "takeoverBot", "botId": "bot-abc123" })
+        ),
+        Err("operation_restricted")
+    );
+    for signed_out_sync in [
         json!({ "action": "syncCreate", "confirmed": true, "revision": 1 }),
         json!({ "action": "syncCopy", "confirmed": true, "revision": 1 }),
         json!({ "action": "syncRestore", "confirmed": true, "revision": 1, "recoveryCode": "KTSK-1234" }),
@@ -778,13 +809,11 @@ fn sync_wire_validation_and_host_delegation() {
         json!({ "action": "syncReview", "confirmed": true, "revision": 1, "choice": "approve", "index": [0, 2] }),
         json!({ "action": "syncResetReview", "confirmed": true, "revision": 1 }),
         json!({ "action": "syncResetVault", "confirmed": true, "revision": 1 }),
-        json!({ "action": "syncCompare", "revision": 1, "ticket": "a".repeat(32), "entries": [{ "index": 0, "reference": "deadbeef" }] }),
-        json!({ "action": "takeoverBot", "botId": "bot-abc123" }),
     ] {
         assert_eq!(
-            service(&profile, &raw, &delegated),
-            Err("needs_host"),
-            "expected needs_host for {delegated}"
+            service(&profile, &raw, &signed_out_sync),
+            Err("operation_restricted"),
+            "expected operation_restricted for signed-out {signed_out_sync}"
         );
     }
     assert!(fs::read_dir(&profile).unwrap().next().is_none());

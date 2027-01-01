@@ -12,12 +12,9 @@
 //! `native/desktop/preview/live-sync-start.ts`.
 //!
 //! Invariants:
-//! - Strict wire validation runs before any disk I/O or `Err("needs_host")` delegation.
-//! - Networked sync operations, active auto-sync (`preferences.enabled == true`),
-//!   own-relay backends, key creation/restore/copy/reset, and live RemoteHub handoffs
-//!   return `Err("needs_host")` BEFORE any mutation.
-//! - Once a local write begins (`syncConfigure` offline preferences or `syncBackends`
-//!   selection), errors return safe static error codes and never `Err("needs_host")`.
+//! - Strict wire validation runs before any disk I/O or state checks.
+//! - Read-only paths never mutate files or quarantine corrupt records.
+//! - Errors return safe static domain error codes.
 
 pub mod cloud;
 
@@ -29,16 +26,16 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value, json};
 
 use super::store::{
-    AccountLoadState, CONFLICT, INVALID_REQUEST, NEEDS_HOST, OPERATION_RESTRICTED, REQUEST_FAILED,
-    check_dir_or_missing, check_profile_dir, check_regular_file_or_missing, check_store_file,
-    ensure_private_dir, is_permission_error, json_i64_opt, json_safe_u64, read_checked_file,
-    sha256_hex, utf16_len,
+    AccountLoadState, CONFLICT, INVALID_REQUEST, OPERATION_RESTRICTED, REQUEST_FAILED,
+    UNSUPPORTED_OP, check_dir_or_missing, check_profile_dir, check_regular_file_or_missing,
+    check_store_file, ensure_private_dir, is_permission_error, json_i64_opt, json_safe_u64,
+    read_checked_file, sha256_hex, utf16_len,
 };
 use super::vault::{
     CredentialCipher, GrantReadError, SyncKeyInspection, inspect_sync_key_readonly,
     read_local_grant_detailed, save_local_grant, sync_account_dir_hash, sync_key_hash,
 };
-use super::{AccountSettings, ProfileState, with_profile_state};
+use super::{AccountSettings, OwnRelayEntry, ProfileState, with_profile_state};
 
 const OFFICIAL_SYNC_BACKEND_ID: &str = "kettu-cloud";
 const SYNC_MAX_BACKUPS: usize = 10;
@@ -260,7 +257,10 @@ pub(crate) enum ParsedSyncRequest {
         revision: u64,
         preferences: SyncPreferences,
     },
-    DelegateToHost,
+    SyncOp {
+        action: &'static str,
+        revision: u64,
+    },
 }
 
 pub(crate) fn validate_sync_preferences(raw: &Value) -> Result<SyncPreferences, &'static str> {
@@ -460,9 +460,10 @@ fn has_exact_keys(obj: &Map<String, Value>, expected: &[&str]) -> bool {
     obj.len() == expected.len() && expected.iter().all(|key| obj.contains_key(*key))
 }
 
-/// Validates a `syncCompare` request envelope matching `live-sync-comparison.ts`,
-/// then delegates valid requests to `Err("needs_host")`.
-pub(crate) fn validate_sync_compare_and_delegate(
+/// Validates a `syncCompare` request envelope matching `live-sync-comparison.ts`.
+/// Without an active workspace comparison review ticket, valid requests fail with `conflict`.
+pub(crate) fn handle_sync_compare(
+    profile: &Path,
     obj: &Map<String, Value>,
 ) -> Result<Value, &'static str> {
     if !has_exact_keys(obj, &["action", "revision", "ticket", "entries"]) {
@@ -511,12 +512,13 @@ pub(crate) fn validate_sync_compare_and_delegate(
         }
         prev = idx as i64;
     }
-    Err(NEEDS_HOST)
+    check_profile_dir(profile)?;
+    Err(CONFLICT)
 }
 
-/// Validates a `takeoverBot` request envelope matching `live-account-sync.ts`,
-/// then delegates valid requests to `Err("needs_host")`.
-pub(crate) fn validate_takeover_bot_and_delegate(
+/// Validates a `takeoverBot` request envelope matching `live-account-sync.ts`.
+pub(crate) fn handle_takeover_bot(
+    profile: &Path,
     obj: &Map<String, Value>,
 ) -> Result<Value, &'static str> {
     let has_fallback = obj.contains_key("fallback");
@@ -564,7 +566,8 @@ pub(crate) fn validate_takeover_bot_and_delegate(
             }
         }
     }
-    Err(NEEDS_HOST)
+    check_profile_dir(profile)?;
+    Err(OPERATION_RESTRICTED)
 }
 
 fn is_takeover_bot_id(id: &str) -> bool {
@@ -724,6 +727,77 @@ fn backend_owner(settings: &AccountSettings, account: &AccountLoadState) -> Opti
     }
 }
 
+fn relay_has_stored_access_key(profile: &Path, relay_id: &str) -> bool {
+    let file = profile.join("remote").join("relay-access-key.json");
+    let Ok(Some(bytes)) = read_checked_file(&file, 64 * 1024) else {
+        return false;
+    };
+    let Ok(raw) = serde_json::from_slice::<Value>(&bytes) else {
+        return false;
+    };
+    let Some(obj) = raw.as_object() else {
+        return false;
+    };
+    match json_i64_opt(obj.get("version")) {
+        Some(1) => {
+            relay_id == "default"
+                && obj
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+        }
+        Some(2) => obj
+            .get("keys")
+            .and_then(Value::as_object)
+            .and_then(|keys| keys.get(relay_id))
+            .is_some_and(|entry| !entry.is_null()),
+        _ => false,
+    }
+}
+
+fn relay_location(entry: &OwnRelayEntry) -> BackendLocation {
+    let payload = serde_json::to_string(&json!([entry.url, entry.pin])).unwrap_or_default();
+    BackendLocation {
+        id: format!("own-relay:{}", entry.id),
+        destination: sha256_hex(payload.as_bytes()),
+    }
+}
+
+fn backend_menu_items(
+    profile: &Path,
+    settings: &AccountSettings,
+    current: &BackendLocation,
+) -> (Vec<Value>, Value) {
+    let mut items = vec![json!({ "kind": "official", "name": "" })];
+    let mut selected = if current.is_official() {
+        json!(0)
+    } else {
+        Value::Null
+    };
+    for relay in &settings.own_relays {
+        if !is_own_relay_id(&relay.id) {
+            continue;
+        }
+        let loc = relay_location(relay);
+        let idx = items.len();
+        if loc == *current {
+            selected = json!(idx);
+        }
+        let reason = if relay_has_stored_access_key(profile, &relay.id) {
+            "sync_unsupported"
+        } else {
+            "missing_access_key"
+        };
+        items.push(json!({
+            "kind": "relay",
+            "name": relay.name,
+            "hint": relay.url,
+            "reason": reason,
+        }));
+    }
+    (items, selected)
+}
+
 /// Handles `service: "account"`, `action: "syncBackends"`.
 pub(crate) fn handle_sync_backends(
     profile: &Path,
@@ -733,11 +807,6 @@ pub(crate) fn handle_sync_backends(
     cipher: &dyn CredentialCipher,
 ) -> Result<Value, &'static str> {
     check_profile_dir(profile)?;
-
-    // Enabled own relays require relay access keys and live capability probes on the host.
-    if settings.has_enabled_own_relays {
-        return Err(NEEDS_HOST);
-    }
 
     let owner = backend_owner(settings, account).ok_or(OPERATION_RESTRICTED)?;
     let mut current = load_effective_backend(profile, owner.as_deref(), cipher)?;
@@ -749,17 +818,13 @@ pub(crate) fn handle_sync_backends(
                 st.last_backends_owner = Some(owner.clone());
                 st.backends_revision
             });
-            let selected = if current.location.is_official() {
-                json!(0)
-            } else {
-                Value::Null
-            };
+            let (items, selected) = backend_menu_items(profile, settings, &current.location);
             Ok(json!({
                 "action": "syncBackends",
                 "revision": revision,
                 "selected": selected,
                 "relayPush": current.relay_push,
-                "items": [{ "kind": "official", "name": "" }],
+                "items": items,
             }))
         }
         BackendRequest::SetRelayPush {
@@ -786,18 +851,24 @@ pub(crate) fn handle_sync_backends(
                 st.last_backends_owner = Some(owner.clone());
                 st.backends_revision
             });
+            let (items, selected) = backend_menu_items(profile, settings, &current.location);
             Ok(json!({
                 "action": "syncBackends",
                 "revision": next_rev,
-                "selected": 0,
+                "selected": selected,
                 "relayPush": current.relay_push,
-                "items": [{ "kind": "official", "name": "" }],
+                "items": items,
             }))
         }
         BackendRequest::Select { index, revision } => {
             check_backends_revision(profile, revision, &owner)?;
-            if index != 0 {
+            let (items, _) = backend_menu_items(profile, settings, &current.location);
+            let idx = usize::try_from(index).map_err(|_| CONFLICT)?;
+            let Some(chosen) = items.get(idx) else {
                 return Err(CONFLICT);
+            };
+            if chosen.get("reason").is_some() || idx != 0 {
+                return Err(OPERATION_RESTRICTED);
             }
             let target = BackendLocation::official();
             if current.location != target {
@@ -816,12 +887,13 @@ pub(crate) fn handle_sync_backends(
                 st.last_backends_owner = Some(owner.clone());
                 st.backends_revision
             });
+            let (items, selected) = backend_menu_items(profile, settings, &current.location);
             Ok(json!({
                 "action": "syncBackends",
                 "revision": next_rev,
-                "selected": 0,
+                "selected": selected,
                 "relayPush": current.relay_push,
-                "items": [{ "kind": "official", "name": "" }],
+                "items": items,
             }))
         }
     }
@@ -953,11 +1025,27 @@ pub(crate) fn parse_sync_wire_request(
         });
     }
 
-    Ok(ParsedSyncRequest::DelegateToHost)
+    let static_action = match action {
+        "syncCreate" => "syncCreate",
+        "syncEnableFresh" => "syncEnableFresh",
+        "syncCopy" => "syncCopy",
+        "syncRestore" => "syncRestore",
+        "syncNow" => "syncNow",
+        "syncRollback" => "syncRollback",
+        "syncHandoff" => "syncHandoff",
+        "syncReview" => "syncReview",
+        "syncResetReview" => "syncResetReview",
+        "syncResetVault" => "syncResetVault",
+        _ => return Err(INVALID_REQUEST),
+    };
+    Ok(ParsedSyncRequest::SyncOp {
+        action: static_action,
+        revision,
+    })
 }
 
-/// Dispatches validated sync actions (`syncStatus`, `syncConfigure`, and delegated
-/// network/live sync actions).
+/// Dispatches synchronous sync actions (`syncStatus`, offline `syncConfigure`, and
+/// revision/state checks for worker-owned sync operations).
 pub(crate) fn handle_sync_action(
     profile: &Path,
     settings: &AccountSettings,
@@ -971,9 +1059,32 @@ pub(crate) fn handle_sync_action(
             revision,
             preferences,
         } => handle_sync_configure(profile, settings, account, revision, preferences, cipher),
-        // All other sync mutations (create, enableFresh, copy, restore, syncNow, rollback,
-        // handoff, review, resetReview, resetVault) require network, clipboard, or live host state.
-        ParsedSyncRequest::DelegateToHost => Err(NEEDS_HOST),
+        ParsedSyncRequest::SyncOp { action, revision } => {
+            check_profile_dir(profile)?;
+            if !settings.cloud {
+                return Err(OPERATION_RESTRICTED);
+            }
+            let Some(account_id) = (match account {
+                AccountLoadState::SignedIn(stored) => normalize_account_id(&stored.profile.id),
+                AccountLoadState::SignedOut | AccountLoadState::Unavailable => None,
+            }) else {
+                return Err(OPERATION_RESTRICTED);
+            };
+            let matches_rev = with_profile_state(profile, |st| {
+                revision != 0
+                    && st.sync_revision == revision
+                    && st.last_sync_cloud == Some(true)
+                    && st.last_sync_account_hash == Some(sync_account_dir_hash(&account_id))
+            });
+            if !matches_rev {
+                return Err(CONFLICT);
+            }
+            match action {
+                "syncReview" => Err(CONFLICT),
+                "syncHandoff" => Err(OPERATION_RESTRICTED),
+                _ => Err(UNSUPPORTED_OP),
+            }
+        }
     }
 }
 
@@ -983,9 +1094,6 @@ fn check_official_backend_for_sync(
     account: &AccountLoadState,
     cipher: &dyn CredentialCipher,
 ) -> Result<bool, &'static str> {
-    if settings.has_enabled_own_relays {
-        return Err(NEEDS_HOST);
-    }
     let Some(owner) = backend_owner(settings, account) else {
         // Unavailable account behaves as signed-out for official cloud sync.
         return Ok(true);
@@ -993,7 +1101,10 @@ fn check_official_backend_for_sync(
     let (file, _) = backend_store_paths(profile, owner.as_deref())?;
     let has_override = match check_regular_file_or_missing(&file) {
         Ok(exists) => exists,
-        Err(_) => return Err(NEEDS_HOST),
+        Err(err) if err.kind() == io::ErrorKind::InvalidInput => {
+            return Err(OPERATION_RESTRICTED);
+        }
+        Err(_) => return Err(REQUEST_FAILED),
     };
     if !has_override {
         // Check optional guest initial relayPush override when signed in.
@@ -1004,7 +1115,7 @@ fn check_official_backend_for_sync(
             return match read_saved_backend(profile, None, cipher) {
                 Ok(Some(guest)) => Ok(guest.relay_push),
                 Ok(None) => Ok(true),
-                Err(_) => Err(NEEDS_HOST),
+                Err(err) => Err(err),
             };
         }
         return Ok(true);
@@ -1012,8 +1123,8 @@ fn check_official_backend_for_sync(
     match read_saved_backend(profile, owner.as_deref(), cipher) {
         Ok(Some(saved)) if saved.location.is_official() => Ok(saved.relay_push),
         Ok(None) => Ok(true),
-        // Alternative own-relay backend or unreadable grant delegates to host.
-        Ok(Some(_)) | Err(_) => Err(NEEDS_HOST),
+        Ok(Some(_)) => Err(OPERATION_RESTRICTED),
+        Err(err) => Err(err),
     }
 }
 
@@ -1107,9 +1218,6 @@ fn handle_sync_status(
             false,
         )),
         SyncKeyInspection::Corrupt(problem) => {
-            if settings.remote_enabled && problem == "key" {
-                return Err(NEEDS_HOST);
-            }
             let ok_meta = match meta {
                 LocalMetaResult::Ok(m) => Some(m),
                 LocalMetaResult::Corrupt(_) => None,
@@ -1140,23 +1248,18 @@ fn handle_sync_status(
                 None,
                 false,
             )),
-            LocalMetaResult::Ok(m) => {
-                if settings.remote_enabled {
-                    return Err(NEEDS_HOST);
-                }
-                Ok(issue_sync_snapshot(
-                    profile,
-                    true,
-                    Some(account_id),
-                    "no-key",
-                    false,
-                    None,
-                    Some(&m),
-                    None,
-                    None,
-                    true,
-                ))
-            }
+            LocalMetaResult::Ok(m) => Ok(issue_sync_snapshot(
+                profile,
+                true,
+                Some(account_id),
+                "no-key",
+                false,
+                None,
+                Some(&m),
+                None,
+                None,
+                true,
+            )),
         },
         SyncKeyInspection::Present => match meta {
             LocalMetaResult::Corrupt(problem) => Ok(issue_sync_snapshot(
@@ -1190,20 +1293,23 @@ fn handle_sync_status(
                         ));
                     }
                 };
-                if saved.as_ref().is_some_and(|p| p.enabled) || settings.remote_enabled {
-                    // Active sync owns AutoSync, relay push, live statistics, and workspace review.
-                    return Err(NEEDS_HOST);
-                }
                 let effective_prefs =
                     saved.unwrap_or_else(|| SyncPreferences::desktop_default(initial_relay_push));
+                let problem =
+                    if effective_prefs.enabled && !cloud::eligible_for_sync(&effective_prefs) {
+                        Some("sync")
+                    } else {
+                        None
+                    };
+                let state_name = if problem.is_some() { "error" } else { "ready" };
                 let supported = supported_collections(profile);
                 Ok(issue_sync_snapshot(
                     profile,
                     true,
                     Some(account_id),
-                    "ready",
+                    state_name,
                     true,
-                    None,
+                    problem,
                     Some(&m),
                     Some(&effective_prefs),
                     Some(&supported),
@@ -1237,20 +1343,12 @@ fn handle_sync_configure(
         None
     };
 
-    let (issued_rev, matches_state) = with_profile_state(profile, |st| {
-        (
-            st.sync_revision,
-            st.sync_revision != 0
-                && st.sync_revision == revision
-                && st.last_sync_cloud == Some(settings.cloud)
-                && st.last_sync_account_hash
-                    == current_account_id.as_deref().map(sync_account_dir_hash),
-        )
+    let matches_state = with_profile_state(profile, |st| {
+        st.sync_revision != 0
+            && st.sync_revision == revision
+            && st.last_sync_cloud == Some(settings.cloud)
+            && st.last_sync_account_hash == current_account_id.as_deref().map(sync_account_dir_hash)
     });
-    if issued_rev == 0 {
-        // Revision was not issued by cold Rust; delegate before any mutation.
-        return Err(NEEDS_HOST);
-    }
     if !matches_state {
         return Err(CONFLICT);
     }
@@ -1284,9 +1382,9 @@ fn handle_sync_configure(
         ));
     };
 
-    // Enabling sync triggers immediate network sync (`executeSyncNow`) and `AutoSync`.
-    if preferences.enabled || settings.remote_enabled {
-        return Err(NEEDS_HOST);
+    // Enabling sync performs an initial network exchange via `cloud::Task`.
+    if preferences.enabled {
+        return Err(UNSUPPORTED_OP);
     }
 
     if !cipher.available() || cipher.plain_text() {
@@ -1343,13 +1441,7 @@ fn handle_sync_configure(
 
     let prefs_file = sync_preferences_file(profile, &account_id);
     let previous = match read_sync_preferences_file(&prefs_file, cipher, &account_id) {
-        Ok(Some(p)) => {
-            if p.enabled {
-                // Turning off an already-active sync must stop host AutoSync/relay listeners.
-                return Err(NEEDS_HOST);
-            }
-            p
-        }
+        Ok(Some(p)) => p,
         Ok(None) => SyncPreferences::desktop_default(initial_relay_push),
         Err(problem) => {
             return Ok(issue_sync_snapshot(
@@ -1377,7 +1469,7 @@ fn handle_sync_configure(
         }
     }
 
-    // Mutation phase starts here: never return `Err("needs_host")` from this point onward.
+    // Mutation phase starts here.
     let data_dir = sync_account_data_dir(profile, &account_id);
     if ensure_private_dir(profile, &data_dir).is_err()
         || check_sync_paths_readonly(profile, &account_id).is_err()

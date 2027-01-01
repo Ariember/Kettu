@@ -8,7 +8,16 @@
 mod antigravity;
 mod cursor;
 mod outside;
+mod protocol;
 mod sqlite;
+
+#[cfg(test)]
+pub(super) use antigravity::resolve_agy_app_data_dir;
+#[cfg(test)]
+pub(super) use protocol::{
+    AcpCommandSpec, fork_acp_session_with_command, install_test_acp_resolver,
+    list_sessions_with_command,
+};
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
@@ -188,6 +197,7 @@ pub struct DiscoverParams {
     pub hide_empty: bool,
     pub hide_imported: bool,
     pub include_unregistered: bool,
+    pub include_protocol: bool,
     pub limit: usize,
     pub cursor: Option<String>,
 }
@@ -2107,20 +2117,49 @@ fn extract_turns_detailed(
     };
 
     if name_lower.ends_with(".jsonl") || name_lower.ends_with(".jsonl.zst") {
+        let mut head_first_user: Option<String> = None;
+        let mut truncated_head = false;
         let text = if name_lower.ends_with(".zst") {
             let Some((t, _, _)) = read_zstd_text(&file, 8 * 1024 * 1024) else {
                 return empty;
             };
             t
         } else {
-            let Ok(Some(bytes)) = read_checked_file(&file, 8 * 1024 * 1024) else {
-                return empty;
-            };
-            String::from_utf8_lossy(&bytes).into_owned()
+            match read_checked_file(&file, 8 * 1024 * 1024) {
+                Ok(Some(bytes)) => String::from_utf8_lossy(&bytes).into_owned(),
+                _ => {
+                    // Large transcript (> 8 MiB): read bounded head for firstPrompt + 4 MiB tail for newest turns.
+                    let Some(slice) = read_head_tail(&file, DEFAULT_HEAD_BYTES, 4 * 1024 * 1024)
+                    else {
+                        return empty;
+                    };
+                    if !slice.whole {
+                        truncated_head = true;
+                        for line in slice.head.lines() {
+                            if let Some(p) = parser(line)
+                                && p.role == Some("user")
+                                && let Some(txt) = p.text
+                                && !txt.trim().is_empty()
+                            {
+                                head_first_user = Some(txt);
+                                break;
+                            }
+                        }
+                        slice.tail
+                    } else {
+                        slice.head
+                    }
+                }
+            }
         };
 
         let mut all_turns = Vec::new();
-        for line in text.lines() {
+        let line_iter = if truncated_head {
+            text.lines().skip(1)
+        } else {
+            text.lines().skip(0)
+        };
+        for line in line_iter {
             let Some(p) = parser(line) else {
                 continue;
             };
@@ -2135,11 +2174,16 @@ fn extract_turns_detailed(
                 });
             }
         }
-        let first_user_before = all_turns
-            .iter()
-            .find(|t| t.role == "user")
-            .map(|t| t.text.clone());
-        let turns = trim_replica_turns(all_turns);
+        let first_user_before = head_first_user.or_else(|| {
+            all_turns
+                .iter()
+                .find(|t| t.role == "user")
+                .map(|t| t.text.clone())
+        });
+        let mut turns = trim_replica_turns(all_turns);
+        if truncated_head && let Some(first) = turns.first_mut() {
+            first.older_omitted = true;
+        }
         let first_prompt_override = turns
             .first()
             .is_some_and(|t| t.older_omitted)
@@ -2626,6 +2670,84 @@ fn matches_query(session: &DiscoveredSession, raw_query: &str) -> bool {
     words.iter().all(|w| haystack.contains(w))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_protocol_discovered_session(
+    sessions_index: &Value,
+    harness_id: &str,
+    agent_id: &str,
+    config_dir: Option<&str>,
+    canonical_config_dir: &str,
+    item: &protocol::ProtocolListedSession,
+    attributor: &mut WorktreeAttributor,
+    is_windows: bool,
+) -> DiscoveredSession {
+    let attr = item
+        .cwd
+        .as_deref()
+        .map(|c| attributor.attribute(c, is_windows));
+    let cwd_exists = attr.as_ref().is_some_and(|a| a.cwd_exists);
+    let attributed_project_path = attr
+        .as_ref()
+        .map(|a| a.attributed_project_path.clone())
+        .or_else(|| item.cwd.clone());
+    let tier = if !item.can_load && item.can_resume {
+        "resumable".to_owned()
+    } else {
+        "native".to_owned()
+    };
+    let history_in_original_tool = tier == "resumable";
+    let dedupe_key = session_import_dedupe_key(
+        harness_id,
+        (!canonical_config_dir.is_empty()).then_some(canonical_config_dir),
+        &item.session_id,
+        is_windows,
+    );
+    let imported_match = find_imported_session_in_index_with_default(
+        sessions_index,
+        harness_id,
+        Some(agent_id),
+        canonical_config_dir,
+        &item.session_id,
+        None,
+        None,
+        None,
+        is_windows,
+    );
+    DiscoveredSession {
+        dedupe_key,
+        harness_id: harness_id.to_owned(),
+        agent_id: Some(agent_id.to_owned()),
+        acp_session_id: item.session_id.clone(),
+        remote_session_id: None,
+        title: sanitize_snippet(item.title.as_deref(), MAX_TITLE_CHARS),
+        first_prompt: None,
+        created_at: None,
+        updated_at: item.updated_at.clone(),
+        model: None,
+        message_count: None,
+        cwd: item.cwd.clone(),
+        cwd_exists,
+        attributed_project_path,
+        worktree_path: attr.as_ref().and_then(|a| a.worktree_path.clone()),
+        worktree_branch: attr.as_ref().and_then(|a| a.branch.clone()),
+        external_worktree: attr.as_ref().is_some_and(|a| a.external_worktree),
+        config_dir: config_dir.map(str::to_owned),
+        canonical_config_dir: canonical_config_dir.to_owned(),
+        unregistered_config_dir: false,
+        can_register_config_dir: false,
+        suggested_agent_name: None,
+        tier,
+        history_in_original_tool,
+        channel: "protocol".to_owned(),
+        cache: None,
+        held: false,
+        imported: imported_match.is_some(),
+        imported_session_id: imported_match.as_ref().map(|m| m.0.clone()),
+        imported_project_path: imported_match.map(|m| m.1),
+        source_file: None,
+    }
+}
+
 pub fn discover_importable(
     profile: &Path,
     raw_settings: &Value,
@@ -2682,7 +2804,7 @@ pub fn discover_importable_at(
     let mut attributor = WorktreeAttributor::default();
     let mut by_key: HashMap<String, DiscoveredSession> = HashMap::new();
     let mut unregistered_dirs: HashMap<String, UnregisteredConfigDir> = HashMap::new();
-    let warnings = Vec::new();
+    let mut warnings = Vec::new();
 
     for target in targets {
         let default_dir_key = canonical_config_dir_key(
@@ -2794,6 +2916,86 @@ pub fn discover_importable_at(
                 source_file: raw.source_file,
             };
             by_key.entry(dedupe_key).or_insert(session);
+        }
+    }
+
+    if params.include_protocol {
+        let explicit_filter = params.harness_ids.as_ref().filter(|list| !list.is_empty());
+        for agent in registered_agents_from_raw(raw_settings) {
+            if agent.disabled
+                || supports_disk_discovery(&agent.harness_id)
+                || !protocol::supports_acp_launch(&agent.harness_id)
+            {
+                continue;
+            }
+            if let Some(list) = explicit_filter
+                && !list.iter().any(|h| h == &agent.harness_id)
+            {
+                continue;
+            }
+            let cfg_opt = agent
+                .config_dir
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let canonical_cfg = cfg_opt
+                .map(|d| {
+                    canonical_config_dir_key(
+                        Some(&canonicalize_existing_ancestor(d, is_win)),
+                        is_win,
+                    )
+                })
+                .unwrap_or_default();
+            match protocol::list_protocol_sessions(
+                raw_settings,
+                env,
+                &agent.harness_id,
+                &agent.id,
+                cfg_opt,
+                params.project_path.as_deref(),
+                params.project_path.as_deref(),
+            ) {
+                Ok(listed) => {
+                    for item in listed {
+                        let sess = build_protocol_discovered_session(
+                            &sessions_index,
+                            &agent.harness_id,
+                            &agent.id,
+                            cfg_opt,
+                            &canonical_cfg,
+                            &item,
+                            &mut attributor,
+                            is_win,
+                        );
+                        by_key
+                            .entry(sess.dedupe_key.clone())
+                            .and_modify(|existing| {
+                                if existing.channel != sess.channel {
+                                    existing.channel = "merged".to_owned();
+                                }
+                                if existing.title.is_none() {
+                                    existing.title = sess.title.clone();
+                                }
+                                if existing.cwd.is_none() {
+                                    existing.cwd = sess.cwd.clone();
+                                    existing.cwd_exists = sess.cwd_exists;
+                                    existing.attributed_project_path =
+                                        sess.attributed_project_path.clone();
+                                }
+                            })
+                            .or_insert(sess);
+                    }
+                }
+                Err(code) => {
+                    if explicit_filter.is_some() {
+                        warnings.push(json!({
+                            "harnessId": agent.harness_id,
+                            "agentId": agent.id,
+                            "message": code,
+                        }));
+                    }
+                }
+            }
         }
     }
 
@@ -3204,7 +3406,42 @@ pub fn preview_importable_with_own_pids(
     } else {
         None
     };
-    let effective_known = known.or(disk_candidate.as_ref());
+    let protocol_candidate = if known.is_none() && !supports_disk_discovery(harness_id) {
+        let eff_agent = agent_id
+            .or(source.owner_agent_id.as_deref())
+            .unwrap_or(harness_id);
+        let cfg_opt = (!source.config_dir.is_empty()).then_some(source.config_dir.as_str());
+        match protocol::find_protocol_session(
+            raw_settings,
+            env,
+            harness_id,
+            eff_agent,
+            cfg_opt,
+            cwd_hint,
+            native_session_id,
+        )? {
+            Some(listed) => {
+                let mut attributor = WorktreeAttributor::default();
+                let sessions_index = read_sessions_index(profile)?;
+                Some(build_protocol_discovered_session(
+                    &sessions_index,
+                    harness_id,
+                    eff_agent,
+                    cfg_opt,
+                    &source.canonical_config_dir,
+                    &listed,
+                    &mut attributor,
+                    is_win,
+                ))
+            }
+            None => return Err("not_found"),
+        }
+    } else {
+        None
+    };
+    let effective_known = known
+        .or(disk_candidate.as_ref())
+        .or(protocol_candidate.as_ref());
 
     let source_hint = effective_known.and_then(|k| k.source_file.as_deref());
     let extracted = extract_turns_detailed(
@@ -3434,7 +3671,7 @@ fn seed_imported_thread(
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(|_| "request_failed")?;
     if user_version != THREAD_DB_SCHEMA_VERSION {
-        return Err("needs_host");
+        return Err("unsupported_version");
     }
 
     let mut entries: Vec<Value> = Vec::new();
@@ -3771,6 +4008,51 @@ pub fn import_session_with_own_pids(
             now_ms as i64,
             own_pids,
         );
+    } else if candidate.is_none()
+        && !supports_disk_discovery(source_harness)
+        && params.replica_turns.is_none()
+    {
+        let cwd_hint = params
+            .override_cwd
+            .as_deref()
+            .or_else(|| params.project_path.as_ref().and_then(|o| o.as_deref()));
+        let cfg_opt = (!source.config_dir.is_empty()).then_some(source.config_dir.as_str());
+        let listed = protocol::find_protocol_session(
+            raw_settings,
+            env,
+            source_harness,
+            &params.agent_id,
+            cfg_opt,
+            cwd_hint,
+            &params.acp_session_id,
+        )
+        .map_err(|code| {
+            ImportSessionError::Code(
+                code,
+                format!("Agent {source_harness} is unavailable for session lookup"),
+            )
+        })?;
+        let Some(item) = listed else {
+            return Err(ImportSessionError::Code(
+                "not_found",
+                format!(
+                    "Session {} was not found in {source_harness}",
+                    params.acp_session_id
+                ),
+            ));
+        };
+        let mut attributor = WorktreeAttributor::default();
+        let empty_idx = json!({ "version": 1, "sessions": [] });
+        candidate = Some(build_protocol_discovered_session(
+            &empty_idx,
+            source_harness,
+            source.owner_agent_id.as_deref().unwrap_or(&params.agent_id),
+            cfg_opt,
+            &source.canonical_config_dir,
+            &item,
+            &mut attributor,
+            is_win,
+        ));
     }
 
     let unregistered = source.unregistered;
@@ -3821,11 +4103,19 @@ pub fn import_session_with_own_pids(
         effective_tier = "replica".to_owned();
     }
 
-    // Native Tier A fork requires upstream agent RPC (`copySession`), unless replica.
-    if params.fork && effective_tier == "native" && !no_project {
+    if params.fork && effective_tier == "resumable" {
         return Err(ImportSessionError::Code(
-            "needs_host",
-            "Native fork requires a live agent connection".to_owned(),
+            "agent_unavailable",
+            format!("{source_harness} does not support native session fork"),
+        ));
+    }
+    if params.fork
+        && effective_tier == "native"
+        && !protocol::target_supports_native_fork(&target_agent_id, source_harness)
+    {
+        return Err(ImportSessionError::Code(
+            "agent_unavailable",
+            format!("{target_agent_id} does not support native session fork"),
         ));
     }
 
@@ -4096,16 +4386,10 @@ pub fn import_session_with_own_pids(
             )
         });
         if !has_explicit_turns && candidate.is_none() && turns.is_empty() {
-            if !supports_disk_discovery(source_harness) {
-                return Err(ImportSessionError::Code(
-                    "needs_host",
-                    format!("Session history for {source_harness} requires a live host connection"),
-                ));
-            }
             return Err(ImportSessionError::Code(
                 "not_found",
                 format!(
-                    "Session {} was not found on disk for {source_harness}",
+                    "Session {} was not found for {source_harness}",
                     params.acp_session_id
                 ),
             ));
@@ -4113,47 +4397,36 @@ pub fn import_session_with_own_pids(
         prepared_replica_turns = Some(turns);
     } else if effective_tier == "resumable" {
         if candidate.is_none() {
-            if !supports_disk_discovery(source_harness) {
-                return Err(ImportSessionError::Code(
-                    "needs_host",
-                    format!(
-                        "Resumable import for {source_harness} requires a live host connection"
-                    ),
-                ));
-            }
             return Err(ImportSessionError::Code(
                 "not_found",
                 format!(
-                    "Session {} was not found on disk for {source_harness}",
+                    "Session {} was not found for {source_harness}",
                     params.acp_session_id
                 ),
             ));
         }
-        let turns = extract_turns_from_disk(
-            source_harness,
-            Some(&source.config_dir),
-            &remote_resume_id,
-            params
-                .source_file_hint
-                .as_deref()
-                .or_else(|| candidate.as_ref().and_then(|k| k.source_file.as_deref())),
-            env,
-        );
+        let turns = if supports_disk_discovery(source_harness) {
+            extract_turns_from_disk(
+                source_harness,
+                Some(&source.config_dir),
+                &remote_resume_id,
+                params
+                    .source_file_hint
+                    .as_deref()
+                    .or_else(|| candidate.as_ref().and_then(|k| k.source_file.as_deref())),
+                env,
+            )
+        } else {
+            Vec::new()
+        };
         prepared_resumable_turns = Some(turns);
     } else {
-        // Tier A: native hot resume. Must be confirmed on disk; never simulate success for
-        // missing sessions or protocol-only harnesses without a live host connection.
+        // Tier A: native hot resume. Must be confirmed on disk or via protocol; never simulate success.
         if candidate.is_none() {
-            if !supports_disk_discovery(source_harness) {
-                return Err(ImportSessionError::Code(
-                    "needs_host",
-                    format!("Native import for {source_harness} requires a live agent connection"),
-                ));
-            }
             return Err(ImportSessionError::Code(
                 "not_found",
                 format!(
-                    "Session {} was not found on disk for {source_harness}",
+                    "Session {} was not found for {source_harness}",
                     params.acp_session_id
                 ),
             ));
@@ -4213,7 +4486,80 @@ pub fn import_session_with_own_pids(
         (resolved_project_path.unwrap_or_default(), None)
     };
 
+    let mut effective_acp_session_id = params.acp_session_id.clone();
+    let mut created_fork_file: Option<PathBuf> = None;
+    if params.fork && effective_tier == "native" {
+        if harness_of(&target_agent_id) == "claude-code" && source_harness == "claude-code" {
+            let source_hint = candidate
+                .as_ref()
+                .and_then(|c| c.source_file.as_deref())
+                .or(params.source_file_hint.as_deref());
+            match protocol::fork_claude_transcript(
+                &source.config_dir,
+                exec_cwd_for_lookup.as_deref(),
+                &params.acp_session_id,
+                source_hint,
+            ) {
+                Ok(forked) => {
+                    effective_acp_session_id = forked.session_id;
+                    created_fork_file = Some(forked.file_path);
+                }
+                Err(code) => {
+                    if let Some(ref dir) = created_scratch_dir {
+                        let _ = fs::remove_dir(dir);
+                    }
+                    return Err(ImportSessionError::Code(
+                        code,
+                        format!("Failed to fork Claude Code session ({code})"),
+                    ));
+                }
+            }
+        } else {
+            let target_harness = harness_of(&target_agent_id);
+            let fork_cwd = exec_cwd_for_lookup
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(project_path.as_str());
+            let agy_store = (target_harness == "antigravity")
+                .then(|| {
+                    antigravity::resolve_agy_app_data_dir(
+                        &source.config_dir,
+                        &params.acp_session_id,
+                        is_win,
+                    )
+                })
+                .flatten();
+            let cfg_opt = (!source.config_dir.is_empty()).then_some(source.config_dir.as_str());
+            match protocol::fork_acp_session(
+                raw_settings,
+                env,
+                target_harness,
+                &target_agent_id,
+                cfg_opt,
+                fork_cwd,
+                &params.acp_session_id,
+                agy_store.as_deref(),
+            ) {
+                Ok(new_id) => {
+                    effective_acp_session_id = new_id;
+                }
+                Err(code) => {
+                    if let Some(ref dir) = created_scratch_dir {
+                        let _ = fs::remove_dir(dir);
+                    }
+                    return Err(ImportSessionError::Code(
+                        code,
+                        format!("Failed to fork {target_agent_id} session ({code})"),
+                    ));
+                }
+            }
+        }
+    }
+
     let session_id = random_uuid_v4().map_err(|c| {
+        if let Some(ref file) = created_fork_file {
+            let _ = fs::remove_file(file);
+        }
         if let Some(ref dir) = created_scratch_dir {
             let _ = fs::remove_dir(dir);
         }
@@ -4383,7 +4729,7 @@ pub fn import_session_with_own_pids(
         seeded_thread = true;
     } else {
         // Tier A: native hot resume with Claude Code prompt-cache & outside settings preservation.
-        record.insert("acpSessionId".to_owned(), json!(params.acp_session_id));
+        record.insert("acpSessionId".to_owned(), json!(effective_acp_session_id));
         if harness_of(&target_agent_id) == "claude-code" {
             record.insert("instructionsAhead".to_owned(), json!(true));
             if let Some(ref last) = native_last_request {
@@ -4409,6 +4755,9 @@ pub fn import_session_with_own_pids(
                 if seeded_thread {
                     remove_seeded_thread(profile, &session_id);
                 }
+                if let Some(ref file) = created_fork_file {
+                    let _ = fs::remove_file(file);
+                }
                 if let Some(ref dir) = created_scratch_dir {
                     let _ = fs::remove_dir(dir);
                 }
@@ -4427,6 +4776,9 @@ pub fn import_session_with_own_pids(
         if seeded_thread {
             remove_seeded_thread(profile, &session_id);
         }
+        if let Some(ref file) = created_fork_file {
+            let _ = fs::remove_file(file);
+        }
         if let Some(ref dir) = created_scratch_dir {
             let _ = fs::remove_dir(dir);
         }
@@ -4439,6 +4791,9 @@ pub fn import_session_with_own_pids(
     if let Err(c) = save_sessions_index(profile, &sessions_index) {
         if seeded_thread {
             remove_seeded_thread(profile, &session_id);
+        }
+        if let Some(ref file) = created_fork_file {
+            let _ = fs::remove_file(file);
         }
         if let Some(ref dir) = created_scratch_dir {
             let _ = fs::remove_dir(dir);
@@ -4570,8 +4925,11 @@ pub fn register_import_config_dir(
     {
         Ok(Some(bytes)) => {
             let v: Value = serde_json::from_slice(&bytes).map_err(|_| "request_failed")?;
+            if !v.is_object() {
+                return Err("request_failed");
+            }
             if v.get("version").and_then(Value::as_u64) != Some(1) {
-                return Err("needs_host");
+                return Err("unsupported_version");
             }
             v
         }

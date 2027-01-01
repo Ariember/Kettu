@@ -1,12 +1,11 @@
-//! Official direct HTTPS only. OAuth preflight rejects custom origins and proxies.
+//! Official HTTPS transport honoring configured proxy settings and strict endpoint checks.
 use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use reqwest::{
     blocking::{Client, RequestBuilder, Response},
     header::HeaderMap,
-    redirect::Policy,
 };
-use std::{io::Read, sync::Arc, time::Duration};
+use std::{io::Read, sync::Arc};
 
 const CLOUD: &str = "https://www.kettu.sh/api/v1";
 const SYNC: &str = "https://www.kettu.sh/api/v1/sync";
@@ -20,15 +19,11 @@ pub(super) struct Connection<'a> {
     access: Arc<oauth::Access>,
 }
 
-pub(super) fn client() -> ResultOf<Client> {
-    Client::builder()
-        .no_proxy()
-        .https_only(true)
-        .redirect(Policy::none())
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(30))
-        .build()
-        .map_err(|_| "network")
+pub(super) fn client(raw: &Value) -> ResultOf<(Client, String)> {
+    oauth::build_https_client(raw).map_err(|err| match err {
+        "operation_restricted" => "account",
+        _ => "network",
+    })
 }
 
 fn read(response: Response) -> ResultOf<Vec<u8>> {
@@ -125,7 +120,7 @@ impl<'a> Connection<'a> {
 
 fn auth_error(reason: &'static str) -> &'static str {
     match reason {
-        "operation_restricted" | "needs_host" => "account",
+        "operation_restricted" => "account",
         "conflict" => "conflict",
         _ => "network",
     }
@@ -213,5 +208,18 @@ impl Backend for Connection<'_> {
             serde_json::from_slice(&bytes).map_err(|_| "sync")?
         };
         metadata(&meta, &headers, generation)
+    }
+
+    fn reset(&mut self) -> ResultOf<(u64, u64)> {
+        let client = self.client;
+        let body = json_body(self.send(|| client.post(format!("{SYNC}/reset")))?)?;
+        if body["proRequired"] == true {
+            return Err("permissions");
+        }
+        let vault_generation = json_safe_u64(&body["vaultGeneration"])
+            .filter(|n| *n > 0)
+            .ok_or("sync")?;
+        let used_bytes = json_safe_u64(&body["usedBytes"]).unwrap_or(0);
+        Ok((vault_generation, used_bytes))
     }
 }

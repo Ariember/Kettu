@@ -11,7 +11,7 @@ use serde_json::{Map, Value, json};
 use unicode_normalization::UnicodeNormalization;
 
 use super::super::persist::{REQUEST_FAILED, write_file_atomic};
-use super::super::{NEEDS_HOST, is_regular_single_link_file, is_symlink_or_reparse, is_theme_id};
+use super::super::{is_regular_single_link_file, is_symlink_or_reparse, is_theme_id};
 use super::colors::{
     ThemeMode, is_theme_background_token, is_theme_token, parse_color, parse_gradient_fallback,
     parse_length_px_value, parse_theme_shadow,
@@ -1478,8 +1478,8 @@ fn valid_code_theme_asset(data: &[u8]) -> bool {
     true
 }
 
-/// Validates asset bytes for non-SVG assets. SVG assets always return `Err(NEEDS_HOST)`
-/// during discovery so Node runs the full XML/CSS SVG sanitizer.
+/// Validates asset bytes for non-SVG assets. SVG assets are rejected with
+/// `Err("unsupported_op")` during discovery.
 pub(super) fn validate_non_svg_asset_bytes(
     file_path: &str,
     data: &[u8],
@@ -3555,21 +3555,27 @@ fn is_readme_file(name: &str) -> bool {
 }
 
 fn read_capped_regular_file(path: &Path, max: usize) -> Result<Vec<u8>, &'static str> {
-    let meta = fs::symlink_metadata(path).map_err(|_| NEEDS_HOST)?;
-    if !is_regular_single_link_file(&meta) || meta.len() > max as u64 {
-        return Err(NEEDS_HOST);
+    let meta = fs::symlink_metadata(path).map_err(|_| REQUEST_FAILED)?;
+    if !is_regular_single_link_file(&meta) {
+        return Err("operation_restricted");
     }
-    let file = File::open(path).map_err(|_| NEEDS_HOST)?;
-    let opened = file.metadata().map_err(|_| NEEDS_HOST)?;
-    if !is_regular_single_link_file(&opened) || opened.len() > max as u64 {
-        return Err(NEEDS_HOST);
+    if meta.len() > max as u64 {
+        return Err(REQUEST_FAILED);
+    }
+    let file = File::open(path).map_err(|_| REQUEST_FAILED)?;
+    let opened = file.metadata().map_err(|_| REQUEST_FAILED)?;
+    if !is_regular_single_link_file(&opened) {
+        return Err("operation_restricted");
+    }
+    if opened.len() > max as u64 {
+        return Err(REQUEST_FAILED);
     }
     let mut buf = Vec::with_capacity(opened.len().min(max as u64) as usize);
     file.take(max as u64 + 1)
         .read_to_end(&mut buf)
-        .map_err(|_| NEEDS_HOST)?;
+        .map_err(|_| REQUEST_FAILED)?;
     if buf.len() > max {
-        return Err(NEEDS_HOST);
+        return Err(REQUEST_FAILED);
     }
     Ok(buf)
 }
@@ -3592,14 +3598,14 @@ fn scan_theme_package_dir(id: &str, dir: &Path) -> Result<InstalledTheme, &'stat
         seen_ci: &mut HashSet<String>,
     ) -> Result<(), &'static str> {
         if depth > MAX_FOLDER_DEPTH {
-            return Err(NEEDS_HOST);
+            return Err(REQUEST_FAILED);
         }
-        let entries = fs::read_dir(cur).map_err(|_| NEEDS_HOST)?;
+        let entries = fs::read_dir(cur).map_err(|_| REQUEST_FAILED)?;
         for entry in entries {
-            let entry = entry.map_err(|_| NEEDS_HOST)?;
+            let entry = entry.map_err(|_| REQUEST_FAILED)?;
             let name_os = entry.file_name();
             let Some(name) = name_os.to_str() else {
-                return Err(NEEDS_HOST);
+                return Err(REQUEST_FAILED);
             };
             let rel = if prefix.is_empty() {
                 name.to_owned()
@@ -3610,17 +3616,16 @@ fn scan_theme_package_dir(id: &str, dir: &Path) -> Result<InstalledTheme, &'stat
                 continue;
             }
             if !safe_theme_package_path(&rel) {
-                return Err(NEEDS_HOST);
+                return Err("operation_restricted");
             }
             let full = cur.join(name);
-            let meta = fs::symlink_metadata(&full).map_err(|_| NEEDS_HOST)?;
+            let meta = fs::symlink_metadata(&full).map_err(|_| REQUEST_FAILED)?;
             if is_symlink_or_reparse(&meta) {
-                return Err(NEEDS_HOST);
+                return Err("operation_restricted");
             }
             if meta.is_dir() {
                 if rel == "components" {
-                    // HTML component packs delegate to Node for full validation.
-                    return Err(NEEDS_HOST);
+                    return Err("unsupported_op");
                 }
                 walk(
                     &full,
@@ -3635,25 +3640,24 @@ fn scan_theme_package_dir(id: &str, dir: &Path) -> Result<InstalledTheme, &'stat
                 continue;
             }
             if !is_regular_single_link_file(&meta) {
-                return Err(NEEDS_HOST);
+                return Err("operation_restricted");
             }
             let ci_key: String = rel.nfc().collect::<String>().to_lowercase();
             if !seen_ci.insert(ci_key) {
-                return Err(NEEDS_HOST);
+                return Err(REQUEST_FAILED);
             }
             *file_count += 1;
             if *file_count > THEME_PACKAGE_MAX_FILES {
-                return Err(NEEDS_HOST);
+                return Err(REQUEST_FAILED);
             }
             let remaining = THEME_PACKAGE_MAX_BYTES.saturating_sub(*total_bytes);
             if rel == "theme.css" || rel.starts_with("components/") {
-                // Delegate packages with CSS or HTML components to Node.
-                return Err(NEEDS_HOST);
+                return Err("unsupported_op");
             }
             if rel == "theme.json" {
                 let bytes = read_capped_regular_file(&full, THEME_MAX_BYTES.min(remaining))?;
                 *total_bytes += bytes.len();
-                let text = String::from_utf8(bytes).map_err(|_| NEEDS_HOST)?;
+                let text = String::from_utf8(bytes).map_err(|_| REQUEST_FAILED)?;
                 *manifest_text = Some(text);
                 continue;
             }
@@ -3668,20 +3672,19 @@ fn scan_theme_package_dir(id: &str, dir: &Path) -> Result<InstalledTheme, &'stat
                 continue;
             }
             if rel.starts_with("assets/") {
-                let (kind, _) = classify_theme_asset(&rel).ok_or(NEEDS_HOST)?;
+                let (kind, _) = classify_theme_asset(&rel).ok_or(REQUEST_FAILED)?;
                 if kind == AssetKind::Svg {
-                    return Err(NEEDS_HOST);
+                    return Err("unsupported_op");
                 }
                 let cap = kind.max_bytes().min(remaining);
                 let bytes = read_capped_regular_file(&full, cap)?;
                 let validated =
-                    validate_non_svg_asset_bytes(&rel, &bytes, None).ok_or(NEEDS_HOST)?;
+                    validate_non_svg_asset_bytes(&rel, &bytes, None).ok_or(REQUEST_FAILED)?;
                 *total_bytes += bytes.len();
                 assets.insert(rel, validated);
                 continue;
             }
-            // Unknown file in package delegates to Node for exact error reporting.
-            return Err(NEEDS_HOST);
+            return Err(REQUEST_FAILED);
         }
         Ok(())
     }
@@ -3697,17 +3700,17 @@ fn scan_theme_package_dir(id: &str, dir: &Path) -> Result<InstalledTheme, &'stat
         &mut seen_ci,
     )?;
 
-    let text = manifest_text.ok_or(NEEDS_HOST)?;
-    let (theme, refs) = parse_theme_manifest(&text).ok_or(NEEDS_HOST)?;
+    let text = manifest_text.ok_or(REQUEST_FAILED)?;
+    let (theme, refs) = parse_theme_manifest(&text).ok_or(REQUEST_FAILED)?;
     if theme.min_kettu_version.is_some() {
-        return Err(NEEDS_HOST);
+        return Err("unsupported_version");
     }
     for r in refs {
         let Some(&found) = assets.get(&r.asset) else {
-            return Err(NEEDS_HOST);
+            return Err(REQUEST_FAILED);
         };
         if !r.kinds.contains(&found) {
-            return Err(NEEDS_HOST);
+            return Err(REQUEST_FAILED);
         }
     }
 
@@ -3726,10 +3729,13 @@ fn scan_theme_package_dir(id: &str, dir: &Path) -> Result<InstalledTheme, &'stat
 fn scan_theme_json_file(id: &str, path: &Path) -> Result<InstalledTheme, &'static str> {
     let bytes = read_capped_regular_file(path, THEME_MAX_BYTES)?;
     let len = bytes.len();
-    let text = String::from_utf8(bytes).map_err(|_| NEEDS_HOST)?;
-    let (theme, refs) = parse_theme_manifest(&text).ok_or(NEEDS_HOST)?;
-    if theme.min_kettu_version.is_some() || !refs.is_empty() {
-        return Err(NEEDS_HOST);
+    let text = String::from_utf8(bytes).map_err(|_| REQUEST_FAILED)?;
+    let (theme, refs) = parse_theme_manifest(&text).ok_or(REQUEST_FAILED)?;
+    if theme.min_kettu_version.is_some() {
+        return Err("unsupported_version");
+    }
+    if !refs.is_empty() {
+        return Err(REQUEST_FAILED);
     }
     Ok(InstalledTheme {
         id: id.to_owned(),
@@ -3764,14 +3770,14 @@ fn scan_tweak_dir(
         assets: &mut BTreeMap<String, AssetKind>,
     ) -> Result<(), &'static str> {
         if depth > MAX_FOLDER_DEPTH {
-            return Err(NEEDS_HOST);
+            return Err(REQUEST_FAILED);
         }
-        let entries = fs::read_dir(cur).map_err(|_| NEEDS_HOST)?;
+        let entries = fs::read_dir(cur).map_err(|_| REQUEST_FAILED)?;
         for entry in entries {
-            let entry = entry.map_err(|_| NEEDS_HOST)?;
+            let entry = entry.map_err(|_| REQUEST_FAILED)?;
             let name_os = entry.file_name();
             let Some(name) = name_os.to_str() else {
-                return Err(NEEDS_HOST);
+                return Err(REQUEST_FAILED);
             };
             let rel = if prefix.is_empty() {
                 name.to_owned()
@@ -3782,12 +3788,12 @@ fn scan_tweak_dir(
                 continue;
             }
             if !safe_theme_package_path(&rel) {
-                return Err(NEEDS_HOST);
+                return Err("operation_restricted");
             }
             let full = cur.join(name);
-            let meta = fs::symlink_metadata(&full).map_err(|_| NEEDS_HOST)?;
+            let meta = fs::symlink_metadata(&full).map_err(|_| REQUEST_FAILED)?;
             if is_symlink_or_reparse(&meta) {
-                return Err(NEEDS_HOST);
+                return Err("operation_restricted");
             }
             if meta.is_dir() {
                 walk(
@@ -3803,38 +3809,38 @@ fn scan_tweak_dir(
                 continue;
             }
             if !is_regular_single_link_file(&meta) {
-                return Err(NEEDS_HOST);
+                return Err("operation_restricted");
             }
             *file_count += 1;
             if *file_count > THEME_PACKAGE_MAX_FILES {
-                return Err(NEEDS_HOST);
+                return Err(REQUEST_FAILED);
             }
             let remaining = THEME_PACKAGE_MAX_BYTES.saturating_sub(*total_bytes);
             if rel == "theme.css" {
-                return Err(NEEDS_HOST);
+                return Err("unsupported_op");
             }
             if rel == "tweak.json" {
                 let bytes = read_capped_regular_file(&full, THEME_MAX_BYTES.min(remaining))?;
                 *total_bytes += bytes.len();
-                let text = String::from_utf8(bytes).map_err(|_| NEEDS_HOST)?;
+                let text = String::from_utf8(bytes).map_err(|_| REQUEST_FAILED)?;
                 *tweak_json = Some(text);
                 continue;
             }
             if rel.starts_with(THEME_TWEAK_ASSET_PREFIX) {
-                let (kind, _) = classify_theme_asset(&rel).ok_or(NEEDS_HOST)?;
+                let (kind, _) = classify_theme_asset(&rel).ok_or(REQUEST_FAILED)?;
                 if kind == AssetKind::Svg {
-                    return Err(NEEDS_HOST);
+                    return Err("unsupported_op");
                 }
                 let cap = kind.max_bytes().min(remaining);
                 let bytes = read_capped_regular_file(&full, cap)?;
                 let validated =
-                    validate_non_svg_asset_bytes(&rel, &bytes, None).ok_or(NEEDS_HOST)?;
+                    validate_non_svg_asset_bytes(&rel, &bytes, None).ok_or(REQUEST_FAILED)?;
                 *total_bytes += bytes.len();
                 *asset_bytes += bytes.len();
                 assets.insert(rel, validated);
                 continue;
             }
-            return Err(NEEDS_HOST);
+            return Err(REQUEST_FAILED);
         }
         Ok(())
     }
@@ -3862,11 +3868,11 @@ fn scan_tweak_dir(
     }
 
     let raw_value: Value = match tweak_json {
-        Some(text) => serde_json::from_str(&text).map_err(|_| NEEDS_HOST)?,
+        Some(text) => serde_json::from_str(&text).map_err(|_| REQUEST_FAILED)?,
         None => json!({ "version": THEME_TWEAK_VERSION }),
     };
     let tweak = parse_and_validate_tweak(&raw_value, base.map(|b| &b.theme), &available)
-        .ok_or(NEEDS_HOST)?;
+        .ok_or(REQUEST_FAILED)?;
     if tweak.is_empty() && assets.is_empty() {
         return Ok(None);
     }
@@ -3882,16 +3888,19 @@ fn read_theme_sources(profile: &Path) -> Result<ThemeSources, &'static str> {
     let meta = match fs::symlink_metadata(&path) {
         Ok(m) => m,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(ThemeSources::default()),
-        Err(_) => return Err(NEEDS_HOST),
+        Err(_) => return Err(REQUEST_FAILED),
     };
-    if !is_regular_single_link_file(&meta) || meta.len() > MAX_THEME_SOURCES_BYTES {
-        return Err(NEEDS_HOST);
+    if !is_regular_single_link_file(&meta) {
+        return Err("operation_restricted");
+    }
+    if meta.len() > MAX_THEME_SOURCES_BYTES {
+        return Err(REQUEST_FAILED);
     }
     let bytes = read_capped_regular_file(&path, MAX_THEME_SOURCES_BYTES as usize)?;
-    let raw: Value = serde_json::from_slice(&bytes).map_err(|_| NEEDS_HOST)?;
-    let obj = raw.as_object().ok_or(NEEDS_HOST)?;
+    let raw: Value = serde_json::from_slice(&bytes).map_err(|_| REQUEST_FAILED)?;
+    let obj = raw.as_object().ok_or(REQUEST_FAILED)?;
     if obj.get("version").and_then(Value::as_u64) != Some(1) {
-        return Err(NEEDS_HOST);
+        return Err(REQUEST_FAILED);
     }
 
     let mut sources = ThemeSources::default();
@@ -4003,9 +4012,6 @@ fn is_github_repo(s: &str) -> bool {
 }
 
 /// Loads all installed themes, tweaks, and sources from `<profile>`.
-/// Returns `Err("needs_host")` before any mutation when symlinks, staging
-/// recovery dirs, `theme.css`, `components/`, `.svg` assets, `minKettuVersion`,
-/// or invalid/corrupt files require Node host ownership.
 pub(super) fn load_theme_store(profile: &Path) -> Result<LoadedThemeStore, &'static str> {
     let sources = read_theme_sources(profile)?;
 
@@ -4014,26 +4020,26 @@ pub(super) fn load_theme_store(profile: &Path) -> Result<LoadedThemeStore, &'sta
     match fs::symlink_metadata(&themes_dir) {
         Ok(meta) => {
             if is_symlink_or_reparse(&meta) || !meta.is_dir() {
-                return Err(NEEDS_HOST);
+                return Err("operation_restricted");
             }
             let mut candidates: BTreeMap<String, (bool, PathBuf)> = BTreeMap::new();
-            let entries = fs::read_dir(&themes_dir).map_err(|_| NEEDS_HOST)?;
+            let entries = fs::read_dir(&themes_dir).map_err(|_| REQUEST_FAILED)?;
             for entry in entries {
-                let entry = entry.map_err(|_| NEEDS_HOST)?;
+                let entry = entry.map_err(|_| REQUEST_FAILED)?;
                 let name_os = entry.file_name();
                 let Some(name) = name_os.to_str() else {
-                    return Err(NEEDS_HOST);
+                    return Err(REQUEST_FAILED);
                 };
                 if is_os_junk(name) {
                     continue;
                 }
                 if is_staging_or_replaced(name) {
-                    return Err(NEEDS_HOST);
+                    return Err("conflict");
                 }
                 let full = themes_dir.join(name);
-                let emeta = fs::symlink_metadata(&full).map_err(|_| NEEDS_HOST)?;
+                let emeta = fs::symlink_metadata(&full).map_err(|_| REQUEST_FAILED)?;
                 if is_symlink_or_reparse(&emeta) {
-                    return Err(NEEDS_HOST);
+                    return Err("operation_restricted");
                 }
                 if emeta.is_dir() {
                     if is_theme_id(name) && name != BUILTIN_THEME_ID {
@@ -4060,7 +4066,7 @@ pub(super) fn load_theme_store(profile: &Path) -> Result<LoadedThemeStore, &'sta
             }
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(_) => return Err(NEEDS_HOST),
+        Err(_) => return Err(REQUEST_FAILED),
     }
 
     installed.sort_by(|a, b| {
@@ -4077,25 +4083,25 @@ pub(super) fn load_theme_store(profile: &Path) -> Result<LoadedThemeStore, &'sta
     match fs::symlink_metadata(&tweaks_dir) {
         Ok(meta) => {
             if is_symlink_or_reparse(&meta) || !meta.is_dir() {
-                return Err(NEEDS_HOST);
+                return Err("operation_restricted");
             }
-            let entries = fs::read_dir(&tweaks_dir).map_err(|_| NEEDS_HOST)?;
+            let entries = fs::read_dir(&tweaks_dir).map_err(|_| REQUEST_FAILED)?;
             for entry in entries {
-                let entry = entry.map_err(|_| NEEDS_HOST)?;
+                let entry = entry.map_err(|_| REQUEST_FAILED)?;
                 let name_os = entry.file_name();
                 let Some(name) = name_os.to_str() else {
-                    return Err(NEEDS_HOST);
+                    return Err(REQUEST_FAILED);
                 };
                 if is_os_junk(name) {
                     continue;
                 }
                 if is_staging_or_replaced(name) {
-                    return Err(NEEDS_HOST);
+                    return Err("conflict");
                 }
                 let full = tweaks_dir.join(name);
-                let emeta = fs::symlink_metadata(&full).map_err(|_| NEEDS_HOST)?;
+                let emeta = fs::symlink_metadata(&full).map_err(|_| REQUEST_FAILED)?;
                 if is_symlink_or_reparse(&emeta) {
-                    return Err(NEEDS_HOST);
+                    return Err("operation_restricted");
                 }
                 if !emeta.is_dir() || !is_theme_id(name) {
                     continue;
@@ -4111,7 +4117,7 @@ pub(super) fn load_theme_store(profile: &Path) -> Result<LoadedThemeStore, &'sta
             }
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(_) => return Err(NEEDS_HOST),
+        Err(_) => return Err(REQUEST_FAILED),
     }
 
     Ok(LoadedThemeStore {

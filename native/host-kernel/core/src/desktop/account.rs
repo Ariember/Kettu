@@ -1,9 +1,9 @@
 //! Desktop `account` service and background cloud worker.
 //!
-//! Handles read-only account profile/status snapshots, local-only sign-out when
-//! Kettu Cloud is off, authorization checks, offline sync status/preferences,
-//! official sync backend selection, and OS credential vault primitives without
-//! network calls, live credentials, or waking the Node.js host unnecessarily.
+//! Handles account profile/status snapshots, OAuth PKCE sign-in, token refresh,
+//! sign-out revocation, official account page launch, authorization checks,
+//! encrypted config sync, vault reset, official sync backend selection, and OS
+//! credential vault primitives in pure Rust.
 //!
 //! Mirrors `native/desktop/preview/live-account.ts`,
 //! `native/desktop/preview/live-account-sync.ts`,
@@ -16,9 +16,8 @@
 //!   external URLs in wire responses.
 //! - Read-only actions (`profile`, `status`, `syncStatus`, `syncBackends` list)
 //!   never create directories, mutate files, or quarantine corrupt/newer records.
-//! - Genuine host/network actions (`sign-in`, `refresh`, `manage`, cloud-on
-//!   `sign-out`, networked sync operations, own-relay probes) return
-//!   `Err("needs_host")` strictly BEFORE any mutation.
+//! - Network, browser launch, and async sync actions are executed off the UI
+//!   and broker threads via `account::cloud::Task` and `account::cloud::SignIn`.
 
 pub mod oauth;
 pub(super) mod store;
@@ -42,17 +41,55 @@ pub use vault::{
 };
 
 use store::{
-    AccountLoadState, INVALID_REQUEST, NEEDS_HOST, OPERATION_RESTRICTED, REQUEST_FAILED,
+    AccountLoadState, INVALID_REQUEST, OPERATION_RESTRICTED, REQUEST_FAILED, UNSUPPORTED_OP,
     account_file, check_profile_dir, check_store_file, json_i64_opt, opt_bool_field,
     read_account_state, remove_account_file,
 };
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OwnRelayEntry {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) url: String,
+    pub(crate) pin: Option<String>,
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct AccountSettings {
     pub(crate) cloud: bool,
     pub(crate) hide_account: bool,
-    pub(crate) remote_enabled: bool,
-    pub(crate) has_enabled_own_relays: bool,
+    pub(crate) own_relays: Vec<OwnRelayEntry>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SignInPhase {
+    #[default]
+    Idle,
+    SigningIn,
+    Saving,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AccountLimits {
+    pub(crate) plan_name: Option<String>,
+    pub(crate) max_devices: Option<u64>,
+    pub(crate) max_storage_bytes: Option<u64>,
+    pub(crate) devices: Option<u64>,
+    pub(crate) storage_bytes: Option<u64>,
+    pub(crate) points: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PendingVaultReset {
+    pub(crate) account_id: String,
+    pub(crate) device_id: String,
+    pub(crate) key_hash: String,
+    pub(crate) remote_generation: u64,
+    pub(crate) cursor: u64,
+    pub(crate) used_bytes: u64,
+    pub(crate) item_count: Option<u64>,
+    pub(crate) opened_at: u64,
+    pub(crate) revision: u64,
 }
 
 #[derive(Default)]
@@ -64,8 +101,14 @@ pub(crate) struct ProfileState {
     pub(crate) last_backup_count: Option<usize>,
     pub(crate) backup_ids: Vec<String>,
     pub(crate) client_review: Option<String>,
+    pub(crate) pending_vault_reset: Option<PendingVaultReset>,
     pub(crate) backends_revision: u64,
     pub(crate) last_backends_owner: Option<Option<String>>,
+    pub(crate) sign_in_phase: SignInPhase,
+    pub(crate) signed_out_reason: Option<&'static str>,
+    pub(crate) signed_out_failure: Option<&'static str>,
+    pub(crate) devices_url_available: bool,
+    pub(crate) limits: Option<(String, AccountLimits)>,
 }
 
 impl ProfileState {
@@ -75,11 +118,20 @@ impl ProfileState {
         self.last_backup_count = None;
         self.backup_ids.clear();
         self.client_review = None;
+        self.pending_vault_reset = None;
     }
 
     pub(crate) fn invalidate_sync_and_backends(&mut self) {
         self.invalidate_sync();
         self.last_backends_owner = None;
+    }
+
+    pub(crate) fn clear_account_runtime(&mut self) {
+        self.sign_in_phase = SignInPhase::Idle;
+        self.signed_out_reason = None;
+        self.signed_out_failure = None;
+        self.devices_url_available = false;
+        self.limits = None;
     }
 }
 
@@ -113,7 +165,9 @@ struct SyncResume {
 /// must independently open the credential store and match the active account.
 pub fn take_resume(profile: &Path) -> Option<DesktopResume> {
     oauth::clear(profile);
-    let state = profile_states().lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    let state = profile_states()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .remove(&profile_state_key(profile))?;
     let revision = (state.account_revision > 0).then_some(state.account_revision);
     let sync = (state.sync_revision > 0).then_some(SyncResume {
@@ -127,12 +181,19 @@ pub fn take_resume(profile: &Path) -> Option<DesktopResume> {
 
 pub fn restore_resume(profile: &Path, resume: DesktopResume) -> Result<(), &'static str> {
     let valid = |n: u64| (1..=9_007_199_254_740_991).contains(&n);
-    if resume.revision.is_some_and(|n| !valid(n)) || resume.sync.as_ref().is_some_and(|sync| {
-        !valid(sync.revision)
-            || sync.account_hash.as_ref().is_some_and(|value| sync.cloud != Some(true)
-                || value.len() != 32 || !value.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
-            || (sync.backup_count.is_some() && sync.account_hash.is_none())
-    }) {
+    if resume.revision.is_some_and(|n| !valid(n))
+        || resume.sync.as_ref().is_some_and(|sync| {
+            !valid(sync.revision)
+                || sync.account_hash.as_ref().is_some_and(|value| {
+                    sync.cloud != Some(true)
+                        || value.len() != 32
+                        || !value
+                            .bytes()
+                            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                })
+                || (sync.backup_count.is_some() && sync.account_hash.is_none())
+        })
+    {
         return Err(INVALID_REQUEST);
     }
     with_profile_state(profile, |state| {
@@ -168,23 +229,12 @@ pub(crate) fn with_profile_state<R>(profile: &Path, f: impl FnOnce(&mut ProfileS
     f(state)
 }
 
-/// Executes a local desktop `account` service request against `profile` and raw `settings.json`.
+/// Executes a synchronous desktop `account` service request against `profile` and raw `settings.json`.
 ///
-/// Supported locally without waking the Node.js host:
-/// - `profile`: read-only account state snapshot (`agents: null`) for sidebar paint.
-/// - `status`: read-only account state snapshot + local read-only agent availability projection.
-/// - `cancel`: idempotent read-only snapshot when signed in or signed out (no active loopback
-///   sign-in exists in cold mode); `operation_restricted` when account store is unavailable.
-/// - `sign-out` when `cloud.enabled == false`: local-only removal of `remote/account.json`
-///   returning a `signed-out` snapshot with `problem: "revoke"`.
-/// - Authorization guards: rejects `sign-in`, `refresh`, `manage`, `sign-out`, `devices`,
-///   and `points` with `Err("operation_restricted")` when disallowed by cloud/account state.
-/// - `syncStatus`, offline `syncConfigure` (`enabled: false`), and official-only `syncBackends`
-///   with Windows DPAPI (or non-plaintext cipher) vault protection.
-/// - Strict wire validation for all other sync actions, `syncCompare`, and `takeoverBot`.
-///
-/// Returns `Err("needs_host")` strictly before any side effect when network I/O, browser launch,
-/// token refresh/revocation, active auto-sync, own-relay probes, or live host state are required.
+/// Handles read-only snapshots (`profile`, `status`, `syncStatus`, `syncBackends`), `cancel`,
+/// cloud-off local `sign-out`, offline `syncConfigure`, official backend selection, strict wire
+/// validation, and authorization guards. Network, browser launch, and async sync actions are
+/// driven off-thread through `account::cloud::Task` and `account::cloud::SignIn`.
 pub fn service(profile: &Path, raw: &Value, data: &Value) -> Result<Value, &'static str> {
     service_with_cipher(profile, raw, data, &SystemCredentialCipher)
 }
@@ -202,10 +252,10 @@ pub(crate) fn service_with_cipher(
         .ok_or(INVALID_REQUEST)?;
 
     if action == "takeoverBot" {
-        return sync::validate_takeover_bot_and_delegate(obj);
+        return sync::handle_takeover_bot(profile, obj);
     }
     if action == "syncCompare" {
-        return sync::validate_sync_compare_and_delegate(obj);
+        return sync::handle_sync_compare(profile, obj);
     }
     if action == "syncBackends" {
         let req = sync::parse_backend_request(obj)?;
@@ -235,62 +285,114 @@ pub(crate) fn service_with_cipher(
             Value::Null,
         )),
         "status" => {
-            let agents = read_local_agents_summary(profile, raw)?;
+            let agents = read_local_agents_summary(profile, raw);
             Ok(build_account_snapshot(
                 profile, &settings, &account, None, agents,
             ))
         }
         "cancel" => match account {
             AccountLoadState::Unavailable => Err(OPERATION_RESTRICTED),
-            AccountLoadState::SignedOut | AccountLoadState::SignedIn(_) => Ok(
-                build_account_snapshot(profile, &settings, &account, None, Value::Null),
-            ),
+            AccountLoadState::SignedOut | AccountLoadState::SignedIn(_) => {
+                with_profile_state(profile, |st| {
+                    if st.sign_in_phase == SignInPhase::SigningIn {
+                        st.sign_in_phase = SignInPhase::Idle;
+                    }
+                });
+                Ok(build_account_snapshot(
+                    profile,
+                    &settings,
+                    &account,
+                    None,
+                    Value::Null,
+                ))
+            }
         },
-        "devices" | "points" => {
-            // `devicesUrl` is only populated in memory after a live `device_limit` callback;
-            // `points` is only populated after a live `/api/v1/me` fetch. Neither exists cold.
-            Err(OPERATION_RESTRICTED)
+        "devices" => {
+            let available = settings.cloud
+                && matches!(account, AccountLoadState::SignedOut)
+                && with_profile_state(profile, |st| st.devices_url_available);
+            if available {
+                Err(UNSUPPORTED_OP)
+            } else {
+                Err(OPERATION_RESTRICTED)
+            }
+        }
+        "points" => {
+            let available = settings.cloud
+                && matches!(&account, AccountLoadState::SignedIn(stored)
+                if with_profile_state(profile, |st| {
+                    st.limits.as_ref().is_some_and(|(id, lim)| {
+                        id == &stored.profile.id && lim.points.is_some()
+                    })
+                }));
+            if available {
+                Err(UNSUPPORTED_OP)
+            } else {
+                Err(OPERATION_RESTRICTED)
+            }
         }
         "sign-in" => match account {
-            AccountLoadState::SignedOut if settings.cloud => Err(NEEDS_HOST),
+            AccountLoadState::SignedOut if settings.cloud => Err(UNSUPPORTED_OP),
             _ => Err(OPERATION_RESTRICTED),
         },
         "refresh" | "manage" => match account {
-            AccountLoadState::SignedIn(_) if settings.cloud => Err(NEEDS_HOST),
+            AccountLoadState::SignedIn(_) if settings.cloud => Err(UNSUPPORTED_OP),
             _ => Err(OPERATION_RESTRICTED),
         },
-        "sign-out" => match account {
-            AccountLoadState::SignedIn(_) if settings.cloud => Err(NEEDS_HOST),
-            AccountLoadState::SignedIn(_) => {
-                // Cloud-off sign-out is strictly local (no `/api/oauth/revoke` call).
-                oauth::clear(profile);
-                check_profile_dir(profile)?;
-                check_store_file(&account_file(profile)).map_err(|_| REQUEST_FAILED)?;
-                with_profile_state(profile, ProfileState::invalidate_sync_and_backends);
-                match remove_account_file(profile) {
-                    Ok(()) => Ok(build_account_snapshot(
-                        profile,
-                        &settings,
-                        &AccountLoadState::SignedOut,
-                        Some("revoke"),
-                        Value::Null,
-                    )),
-                    Err(_) => {
-                        let reloaded = read_account_state(profile);
-                        Ok(build_account_snapshot(
+        "sign-out" => {
+            let signing_in = with_profile_state(profile, |st| {
+                if st.sign_in_phase == SignInPhase::SigningIn {
+                    st.sign_in_phase = SignInPhase::Idle;
+                    true
+                } else {
+                    false
+                }
+            });
+            if signing_in {
+                return Ok(build_account_snapshot(
+                    profile,
+                    &settings,
+                    &AccountLoadState::SignedOut,
+                    None,
+                    Value::Null,
+                ));
+            }
+            match account {
+                AccountLoadState::SignedIn(_) if settings.cloud => Err(UNSUPPORTED_OP),
+                AccountLoadState::SignedIn(_) => {
+                    // Cloud-off sign-out is strictly local (no `/api/oauth/revoke` call).
+                    oauth::clear(profile);
+                    check_profile_dir(profile)?;
+                    check_store_file(&account_file(profile)).map_err(|_| REQUEST_FAILED)?;
+                    with_profile_state(profile, |st| {
+                        st.invalidate_sync_and_backends();
+                        st.clear_account_runtime();
+                    });
+                    match remove_account_file(profile) {
+                        Ok(()) => Ok(build_account_snapshot(
                             profile,
                             &settings,
-                            &reloaded,
-                            Some("storage"),
+                            &AccountLoadState::SignedOut,
+                            Some("revoke"),
                             Value::Null,
-                        ))
+                        )),
+                        Err(_) => {
+                            let reloaded = read_account_state(profile);
+                            Ok(build_account_snapshot(
+                                profile,
+                                &settings,
+                                &reloaded,
+                                Some("storage"),
+                                Value::Null,
+                            ))
+                        }
                     }
                 }
+                AccountLoadState::SignedOut | AccountLoadState::Unavailable => {
+                    Err(OPERATION_RESTRICTED)
+                }
             }
-            AccountLoadState::SignedOut | AccountLoadState::Unavailable => {
-                Err(OPERATION_RESTRICTED)
-            }
-        },
+        }
         _ => Err(INVALID_REQUEST),
     }
 }
@@ -316,101 +418,144 @@ fn parse_account_settings(raw: &Value) -> Result<AccountSettings, &'static str> 
             return Ok(AccountSettings {
                 cloud: true,
                 hide_account: false,
-                remote_enabled: false,
-                has_enabled_own_relays: false,
+                own_relays: Vec::new(),
             });
         }
         Value::Object(map) => map,
-        _ => return Err(NEEDS_HOST),
+        _ => return Err(REQUEST_FAILED),
     };
 
     if matches!(map.get("unread"), Some(Value::Bool(true))) {
-        return Err(NEEDS_HOST);
+        return Err(REQUEST_FAILED);
     }
     if let Some(version) = map.get("version")
         && json_i64_opt(Some(version)) != Some(1)
     {
-        return Err(NEEDS_HOST);
+        return Err(REQUEST_FAILED);
     }
 
     let cloud = match map.get("cloud") {
         None | Some(Value::Null) => true,
         Some(Value::Object(obj)) => opt_bool_field(obj, "enabled", true)?,
-        Some(_) => return Err(NEEDS_HOST),
+        Some(_) => return Err(REQUEST_FAILED),
     };
 
     let hide_account = match map.get("privacy") {
         None | Some(Value::Null) => false,
         Some(Value::Object(obj)) => opt_bool_field(obj, "hideAccount", false)?,
-        Some(_) => return Err(NEEDS_HOST),
+        Some(_) => return Err(REQUEST_FAILED),
     };
 
-    let (remote_enabled, has_enabled_own_relays) = match map.get("remote") {
-        None | Some(Value::Null) => (false, false),
+    let own_relays = match map.get("remote") {
+        None | Some(Value::Null) => Vec::new(),
         Some(Value::Object(obj)) => {
-            let enabled = opt_bool_field(obj, "enabled", false)?;
-            let own_relays = has_enabled_own_relay(obj)?;
-            (enabled, own_relays)
+            let _ = opt_bool_field(obj, "enabled", false)?;
+            parse_enabled_own_relays(obj)?
         }
-        Some(_) => return Err(NEEDS_HOST),
+        Some(_) => return Err(REQUEST_FAILED),
     };
 
     Ok(AccountSettings {
         cloud,
         hide_account,
-        remote_enabled,
-        has_enabled_own_relays,
+        own_relays,
     })
 }
 
-fn has_enabled_own_relay(remote: &Map<String, Value>) -> Result<bool, &'static str> {
+fn parse_enabled_own_relays(
+    remote: &Map<String, Value>,
+) -> Result<Vec<OwnRelayEntry>, &'static str> {
+    let mut relays = Vec::new();
     if let Some(list) = remote.get("ownRelays")
         && !list.is_null()
     {
-        let arr = list.as_array().ok_or(NEEDS_HOST)?;
+        let arr = list.as_array().ok_or(REQUEST_FAILED)?;
         for item in arr {
-            let rec = item.as_object().ok_or(NEEDS_HOST)?;
-            if opt_bool_field(rec, "enabled", false)? {
-                let id_ok = rec
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| !s.trim().is_empty());
-                let url_ok = rec
-                    .get("url")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| !s.trim().is_empty());
-                if id_ok && url_ok {
-                    return Ok(true);
-                }
+            let rec = item.as_object().ok_or(REQUEST_FAILED)?;
+            if !opt_bool_field(rec, "enabled", false)? {
+                continue;
             }
-        }
-    }
-    if let Some(legacy) = remote.get("ownRelay")
-        && !legacy.is_null()
-    {
-        let rec = legacy.as_object().ok_or(NEEDS_HOST)?;
-        if opt_bool_field(rec, "enabled", false)?
-            && rec
+            let Some(id) = rec
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let Some(url) = rec
                 .get("url")
                 .and_then(Value::as_str)
-                .is_some_and(|s| !s.trim().is_empty())
-        {
-            return Ok(true);
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let name = rec
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(url)
+                .to_owned();
+            let pin = rec
+                .get("pin")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            relays.push(OwnRelayEntry {
+                id: id.to_owned(),
+                name,
+                url: url.to_owned(),
+                pin,
+            });
         }
     }
-    Ok(false)
+    if relays.is_empty()
+        && let Some(legacy) = remote.get("ownRelay")
+        && !legacy.is_null()
+    {
+        let rec = legacy.as_object().ok_or(REQUEST_FAILED)?;
+        if opt_bool_field(rec, "enabled", false)?
+            && let Some(url) = rec
+                .get("url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            let name = rec
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(url)
+                .to_owned();
+            let pin = rec
+                .get("pin")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            relays.push(OwnRelayEntry {
+                id: "default".to_owned(),
+                name,
+                url: url.to_owned(),
+                pin,
+            });
+        }
+    }
+    Ok(relays)
 }
 
-fn read_local_agents_summary(profile: &Path, raw: &Value) -> Result<Value, &'static str> {
+fn read_local_agents_summary(profile: &Path, raw: &Value) -> Value {
     let empty = json!({});
     let settings_val = if raw.is_null() { &empty } else { raw };
-    let frame = match crate::desktop::agents::agents(profile, settings_val) {
-        Ok(frame) => frame,
-        Err(NEEDS_HOST) => return Err(NEEDS_HOST),
-        Err(_) => return Ok(Value::Null),
+    let Ok(frame) = crate::desktop::agents::agents(profile, settings_val) else {
+        return Value::Null;
     };
     let Some(list) = frame.get("agents").and_then(Value::as_array) else {
-        return Ok(Value::Null);
+        return Value::Null;
     };
     let mut projected = Vec::with_capacity(list.len());
     for entry in list {
@@ -430,7 +575,7 @@ fn read_local_agents_summary(profile: &Path, raw: &Value) -> Result<Value, &'sta
             "state": state,
         }));
     }
-    Ok(Value::Array(projected))
+    Value::Array(projected)
 }
 
 fn build_account_snapshot(
@@ -440,43 +585,93 @@ fn build_account_snapshot(
     problem: Option<&'static str>,
     agents: Value,
 ) -> Value {
-    let revision = with_profile_state(profile, |st| {
-        st.account_revision += 1;
-        st.account_revision
-    });
+    let (revision, phase, reason, failure, devices_url_available, limits) =
+        with_profile_state(profile, |st| {
+            st.account_revision += 1;
+            (
+                st.account_revision,
+                st.sign_in_phase,
+                st.signed_out_reason,
+                st.signed_out_failure,
+                st.devices_url_available,
+                st.limits.clone(),
+            )
+        });
 
-    let account_val = match account {
-        AccountLoadState::SignedOut => json!({
-            "state": "signed-out",
-            "reason": Value::Null,
-            "failure": Value::Null,
-        }),
-        AccountLoadState::SignedIn(stored) => {
-            let mut obj = Map::new();
-            obj.insert("state".to_owned(), Value::String("signed-in".to_owned()));
-            obj.insert(
-                "name".to_owned(),
-                stored
-                    .profile
-                    .name
-                    .as_ref()
-                    .map_or(Value::Null, |n| Value::String(n.clone())),
-            );
-            obj.insert(
-                "email".to_owned(),
-                Value::String(stored.profile.email.clone()),
-            );
-            obj.insert(
-                "subscription".to_owned(),
-                Value::String(stored.subscription.clone()),
-            );
-            obj.insert("points".to_owned(), Value::Null);
-            obj.insert("plainText".to_owned(), Value::Bool(stored.plain_text));
-            Value::Object(obj)
+    let account_val = if phase == SignInPhase::Saving {
+        json!({ "state": "saving" })
+    } else if phase == SignInPhase::SigningIn {
+        json!({ "state": "signing-in" })
+    } else {
+        match account {
+            AccountLoadState::SignedOut => {
+                let mut obj = Map::new();
+                obj.insert("state".to_owned(), Value::String("signed-out".to_owned()));
+                obj.insert(
+                    "reason".to_owned(),
+                    reason.map_or(Value::Null, |r| Value::String(r.to_owned())),
+                );
+                obj.insert(
+                    "failure".to_owned(),
+                    failure.map_or(Value::Null, |f| Value::String(f.to_owned())),
+                );
+                if settings.cloud && devices_url_available {
+                    obj.insert("manageDevices".to_owned(), Value::Bool(true));
+                }
+                Value::Object(obj)
+            }
+            AccountLoadState::SignedIn(stored) => {
+                let active_limits = limits
+                    .filter(|(id, _)| id == &stored.profile.id)
+                    .map(|(_, lim)| lim);
+                let mut obj = Map::new();
+                obj.insert("state".to_owned(), Value::String("signed-in".to_owned()));
+                obj.insert(
+                    "name".to_owned(),
+                    stored
+                        .profile
+                        .name
+                        .as_ref()
+                        .map_or(Value::Null, |n| Value::String(n.clone())),
+                );
+                obj.insert(
+                    "email".to_owned(),
+                    Value::String(stored.profile.email.clone()),
+                );
+                obj.insert(
+                    "subscription".to_owned(),
+                    Value::String(stored.subscription.clone()),
+                );
+                if let Some(lim) = &active_limits {
+                    if let Some(plan) = &lim.plan_name {
+                        obj.insert("plan".to_owned(), Value::String(plan.clone()));
+                    }
+                    if let Some(devices) = lim.devices {
+                        obj.insert("devices".to_owned(), json!(devices));
+                    }
+                    if let Some(max_devices) = lim.max_devices {
+                        obj.insert("maxDevices".to_owned(), json!(max_devices));
+                    }
+                    if let Some(storage) = lim.storage_bytes {
+                        obj.insert("storageBytes".to_owned(), json!(storage));
+                    }
+                    if let Some(max_storage) = lim.max_storage_bytes {
+                        obj.insert("maxStorageBytes".to_owned(), json!(max_storage));
+                    }
+                }
+                obj.insert(
+                    "points".to_owned(),
+                    active_limits
+                        .and_then(|l| l.points)
+                        .map_or(Value::Null, |p| json!(p)),
+                );
+                obj.insert("plainText".to_owned(), Value::Bool(stored.plain_text));
+                Value::Object(obj)
+            }
+            AccountLoadState::Unavailable => json!({
+                "state": "unavailable",
+            }),
         }
-        AccountLoadState::Unavailable => json!({
-            "state": "unavailable",
-        }),
     };
 
     let mut snap = Map::new();

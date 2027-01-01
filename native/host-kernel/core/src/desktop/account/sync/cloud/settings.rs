@@ -113,7 +113,7 @@ pub(super) fn portable(source: &Value, prefs: &SyncPreferences) -> ResultOf<Valu
         if !selected(prefs, key) && !client::selected(prefs, key) {
             continue;
         }
-        let (section, field) = key.split_once('.').ok_or(NEEDS_HOST)?;
+        let (section, field) = key.split_once('.').ok_or("sync")?;
         let Some(value) = source[section].get(field) else {
             continue;
         };
@@ -121,7 +121,7 @@ pub(super) fn portable(source: &Value, prefs: &SyncPreferences) -> ResultOf<Valu
             && !value.is_null()
             && !value.as_str().is_some_and(|v| HARNESS_IDS.contains(&v))
         {
-            return Err(NEEDS_HOST);
+            return Err("sync");
         }
         if key == "general.runningSend" {
             out[SPLIT] = value.clone();
@@ -136,7 +136,7 @@ pub(super) fn portable(source: &Value, prefs: &SyncPreferences) -> ResultOf<Valu
             }
         }
         if key == "usage.indicators" {
-            let indicators = value.as_array().ok_or(NEEDS_HOST)?;
+            let indicators = value.as_array().ok_or("storage")?;
             out[CACHE] = json!(indicators.iter().any(|v| v == "cacheHit"));
             out[key] = Value::Array(
                 indicators
@@ -148,7 +148,7 @@ pub(super) fn portable(source: &Value, prefs: &SyncPreferences) -> ResultOf<Valu
             continue;
         }
         if !supported_theme(key, value) {
-            return Err(NEEDS_HOST);
+            return Err("sync");
         }
         out[key] = value.clone();
     }
@@ -190,7 +190,7 @@ pub(super) fn patch(local: &Value, updated: &Value) -> ResultOf<Value> {
                 && !value.is_null()
                 && !value.as_str().is_some_and(|s| HARNESS_IDS.contains(&s)))
         {
-            return Err(NEEDS_HOST);
+            return Err("sync");
         }
         let (section, name) = path.split_once('.').ok_or("sync")?;
         out[section][name] = if path == "usage.indicators" {
@@ -211,13 +211,13 @@ pub(super) fn patch(local: &Value, updated: &Value) -> ResultOf<Value> {
         };
     }
     if !out.is_null() {
-        crate::desktop::settings::check_sync_patch(&out).map_err(|_| NEEDS_HOST)?;
+        crate::desktop::settings::check_sync_patch(&out).map_err(|_| "sync")?;
     }
     Ok(out)
 }
 
 fn validate_fields(group: &str, fields: &Value) -> ResultOf<()> {
-    for (key, record) in fields.as_object().ok_or(NEEDS_HOST)? {
+    for (key, record) in fields.as_object().ok_or("sync")? {
         if !key.split_once('.').is_some_and(|(s, _)| s == group)
             || !(FIELDS.contains(&key.as_str())
                 || LAYOUT.contains(&key.as_str())
@@ -241,7 +241,7 @@ fn validate_fields(group: &str, fields: &Value) -> ResultOf<()> {
             || json_safe_u64(&record["lamport"]).is_none()
             || json_safe_u64(&record["updatedAt"]).is_none()
         {
-            return Err(NEEDS_HOST);
+            return Err("sync");
         }
     }
     Ok(())
@@ -253,7 +253,10 @@ pub(super) fn validate_state(state: &Value) -> ResultOf<()> {
         || json_safe_u64(&state["lamport"]).is_none()
         || json_safe_u64(&state["cursor"]).is_none()
         || json_safe_u64(&state["vaultGeneration"]).is_none_or(|n| n == 0 && state["cursor"] != 0)
-        || !state["conflicts"].as_array().is_some_and(Vec::is_empty)
+    {
+        return Err("storage");
+    }
+    if !state["conflicts"].as_array().is_some_and(Vec::is_empty)
         || !state["items"].as_object().is_some_and(|items| {
             items.keys().all(|k| {
                 k == client::INDEX
@@ -265,9 +268,9 @@ pub(super) fn validate_state(state: &Value) -> ResultOf<()> {
             .as_object()
             .is_some_and(Map::is_empty)
     {
-        return Err(NEEDS_HOST);
+        return Err("sync");
     }
-    let groups = state["settingsGroups"].as_object().ok_or(NEEDS_HOST)?;
+    let groups = state["settingsGroups"].as_object().ok_or("storage")?;
     for (name, group) in groups {
         if !GROUPS.contains(&name.as_str())
             || !group["etag"].as_str().is_some_and(valid_etag)
@@ -281,7 +284,7 @@ pub(super) fn validate_state(state: &Value) -> ResultOf<()> {
                 && (group["base"]["etag"] != group["etag"]
                     || group["base"]["fields"] != group["fields"]))
         {
-            return Err(NEEDS_HOST);
+            return Err("sync");
         }
         validate_fields(name, &group["fields"])?;
     }
@@ -372,13 +375,13 @@ pub(super) fn exchange(
         }
         if domain == "themes" && binding.themes.is_some() {
             if item["deleted"] != false || item["schemaVersion"] != 1 || theme_meta.len() >= 32 {
-                return Err(NEEDS_HOST);
+                return Err("sync");
             }
             theme_meta.insert(themes::logical(name)?, Version::from_item(item)?);
         }
         if domain == client::DOMAIN && prefs.client_prefs {
             if name != client::WIRE || item["deleted"] != false || item["schemaVersion"] != 1 {
-                return Err(NEEDS_HOST);
+                return Err("sync");
             }
             client_meta = Some(Version::from_item(item)?);
         }
@@ -386,7 +389,7 @@ pub(super) fn exchange(
             continue;
         }
         if !GROUPS.contains(&name) || item["deleted"] != false || item["schemaVersion"] != 1 {
-            return Err(NEEDS_HOST);
+            return Err("sync");
         }
         let group = &mut state["settingsGroups"][name];
         let version = Version::from_item(item)?;
@@ -508,7 +511,7 @@ pub(super) fn exchange(
                 .get(format!("{}{id}", themes::PREFIX))
                 .is_none())
     {
-        return Err(NEEDS_HOST);
+        return Err("conflict");
     }
     for (name, fields, bytes) in uploads {
         if !alive() {
