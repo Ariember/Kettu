@@ -6,7 +6,7 @@
 //! before touching disk. Once commit begins, I/O errors return `Err("request_failed")`
 //! so a committed or attempted write is never silently replayed by Node.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
@@ -17,21 +17,57 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use crate::desktop::attachments::AttachmentType;
+
 use super::sensitive::may_be_sensitive;
 use super::{
-    DRAFTS_FILE_NAME, MAX_ITEM_BYTES, MAX_SAFE_INT, MAX_SESSION_BYTES, MAX_STASH_ITEMS,
-    MAX_STORE_FILE_BYTES, MAX_STORE_SESSIONS, NEEDS_HOST, OPERATION_RESTRICTED, REQUEST_FAILED,
-    TEXT_TOO_LONG, has_forbidden_control, is_slash_command, is_valid_store_session_id, trim_js,
+    DRAFTS_FILE_NAME, MAX_DRAFT_ATTACHMENTS, MAX_ITEM_BYTES, MAX_SAFE_INT, MAX_SESSION_BYTES,
+    MAX_STASH_ITEMS, MAX_STORE_FILE_BYTES, MAX_STORE_SESSIONS, NEEDS_HOST, OPERATION_RESTRICTED,
+    REQUEST_FAILED, TEXT_TOO_LONG, has_forbidden_control, is_slash_command,
+    is_valid_store_session_id, parse_wire_attachment, trim_js,
 };
 
 const RENAME_RETRIES: u32 = 5;
 const RENAME_RETRY_BASE: Duration = Duration::from_millis(20);
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Persisted host-held attachment metadata matching `WireDraftAttachment` in
+/// `native/desktop/preview/live-drafts.ts` and `WireHostAttachment` in
+/// `native/desktop/src/composer/attachments/host_sync.rs`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WireDraftAttachment {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub kind: AttachmentType,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thumb: Option<String>,
+    #[serde(skip_serializing_if = "is_false")]
+    pub animated: bool,
+}
+
+pub(crate) fn attachment_byte_size(item: &WireDraftAttachment) -> usize {
+    item.id.len()
+        + item.name.len()
+        + item.mime_type.as_deref().map_or(0, str::len)
+        + item.thumb.as_deref().map_or(0, str::len)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct StoredSessionDraft {
     pub(crate) draft: Option<String>,
     pub(crate) stash: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) attachments: Vec<WireDraftAttachment>,
     pub(crate) updated_at: u64,
 }
 
@@ -218,6 +254,30 @@ pub(crate) fn write_or_remove_store(
     write_file_atomic(&file_path, serialized.as_bytes())
 }
 
+/// Safely removes `<profile>/composer-drafts.json` and any stale `.tmp` file
+/// after verifying directory and regular single-link ownership. Never touches
+/// `<profile>/state/attachments.json` or any attachment blobs.
+pub(crate) fn purge_store_files(profile: &Path) -> Result<(), &'static str> {
+    validate_profile_path(profile)?;
+    if probe_profile_dir(profile)
+        .map_err(|_| REQUEST_FAILED)?
+        .is_none()
+    {
+        return Err(REQUEST_FAILED);
+    }
+    let file_path = profile.join(DRAFTS_FILE_NAME);
+    let tmp_path = legacy_temp_path(&file_path);
+    for candidate in [&file_path, &tmp_path] {
+        assert_safe_regular_or_missing(candidate).map_err(|_| REQUEST_FAILED)?;
+        match fs::remove_file(candidate) {
+            Ok(()) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(_) => return Err(REQUEST_FAILED),
+        }
+    }
+    Ok(())
+}
+
 fn parse_store_value(raw: &Value) -> Result<BTreeMap<String, StoredSessionDraft>, &'static str> {
     let obj = raw.as_object().ok_or(NEEDS_HOST)?;
     for key in obj.keys() {
@@ -249,11 +309,14 @@ fn parse_store_value(raw: &Value) -> Result<BTreeMap<String, StoredSessionDraft>
 
 fn validate_stored_entry(raw: &Value) -> Result<StoredSessionDraft, &'static str> {
     let obj = raw.as_object().ok_or(NEEDS_HOST)?;
-    // Delegate any entry carrying quotes, attachments, quotedStash,
-    // computerBindings, or unknown fields so cold Rust never diverges from TS or
-    // drops rich fields on rewrite.
+    // Delegate any entry carrying quotes, quotedStash, computerBindings, or
+    // unknown fields so cold Rust never diverges from TS or drops rich fields
+    // on rewrite.
     for key in obj.keys() {
-        if !matches!(key.as_str(), "draft" | "stash" | "updatedAt") {
+        if !matches!(
+            key.as_str(),
+            "draft" | "stash" | "attachments" | "updatedAt"
+        ) {
             return Err(NEEDS_HOST);
         }
     }
@@ -306,14 +369,35 @@ fn validate_stored_entry(raw: &Value) -> Result<StoredSessionDraft, &'static str
         clean_stash.push(text.to_owned());
     }
 
+    let mut clean_attachments = Vec::new();
+    if let Some(raw_attachments) = obj.get("attachments") {
+        let arr = raw_attachments.as_array().ok_or(NEEDS_HOST)?;
+        if arr.len() > MAX_DRAFT_ATTACHMENTS {
+            return Err(NEEDS_HOST);
+        }
+        let mut seen = HashSet::with_capacity(arr.len());
+        for raw_att in arr {
+            let att = parse_wire_attachment(raw_att).map_err(|_| NEEDS_HOST)?;
+            if may_be_sensitive(&att.name) || !seen.insert(att.id.clone()) {
+                return Err(NEEDS_HOST);
+            }
+            session_bytes = session_bytes.saturating_add(attachment_byte_size(&att));
+            if session_bytes > MAX_SESSION_BYTES {
+                return Err(NEEDS_HOST);
+            }
+            clean_attachments.push(att);
+        }
+    }
+
     Ok(StoredSessionDraft {
         draft: clean_draft,
         stash: clean_stash,
+        attachments: clean_attachments,
         updated_at,
     })
 }
 
-fn json_safe_nonneg_u64(value: &Value) -> Option<u64> {
+pub(crate) fn json_safe_nonneg_u64(value: &Value) -> Option<u64> {
     let num = value.as_number()?;
     if let Some(u) = num.as_u64() {
         return (u <= MAX_SAFE_INT).then_some(u);
@@ -402,7 +486,7 @@ fn windows_path_nlink(path: &Path) -> Option<u32> {
     None
 }
 
-fn assert_safe_regular_or_missing(path: &Path) -> Result<(), &'static str> {
+pub(crate) fn assert_safe_regular_or_missing(path: &Path) -> Result<(), &'static str> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             if !is_regular_single_link_meta(&meta, true) {
@@ -480,7 +564,7 @@ fn legacy_temp_path(target: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-fn write_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), &'static str> {
+pub(crate) fn write_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), &'static str> {
     let (tmp_path, mut file) = open_unique_temp_file(target)?;
     let write_res = file
         .write_all(bytes)

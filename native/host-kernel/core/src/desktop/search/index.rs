@@ -1519,7 +1519,13 @@ pub(super) fn rebuild_index(
     cancel: Option<&AtomicBool>,
 ) -> Result<IndexSyncReport, &'static str> {
     check_cancelled(cancel)?;
-    let profile = validate_owned_profile(lock)?;
+    rebuild_owned_profile(validate_owned_profile(lock)?, cancel)
+}
+
+pub(in crate::desktop) fn rebuild_owned_profile(
+    profile: &Path,
+    cancel: Option<&AtomicBool>,
+) -> Result<IndexSyncReport, &'static str> {
     let catalog = ProfileCatalog::load(profile)?;
 
     let threads_opt = open_threads_db(profile)?;

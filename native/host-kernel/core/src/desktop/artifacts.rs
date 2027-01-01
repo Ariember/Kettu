@@ -76,6 +76,29 @@ pub fn service_with_events(
     projects: &[(String, String)],
     sessions: &[(String, String)],
 ) -> Result<(Value, Vec<Value>), &'static str> {
+    dispatch(profile, data, projects, sessions, false)
+}
+
+// The admin permission list accepts an unknown sampling agent. The artifact
+// editor still requires a resolved agent before displaying sampling consent.
+pub(super) fn admin_consents(
+    profile: &Path,
+    id: Option<&str>,
+) -> Result<(Value, Vec<Value>), &'static str> {
+    let data = match id {
+        Some(id) => json!({"action":"revokeConsent","id":id}),
+        None => json!({"action":"consents"}),
+    };
+    dispatch(profile, &data, &[], &[], true)
+}
+
+fn dispatch(
+    profile: &Path,
+    data: &Value,
+    projects: &[(String, String)],
+    sessions: &[(String, String)],
+    admin: bool,
+) -> Result<(Value, Vec<Value>), &'static str> {
     let req = parse_request(data, projects)?;
     let profile_exists = check_profile_ready_for_local(profile)?;
 
@@ -885,9 +908,10 @@ pub fn service_with_events(
                 Some(c) => db::list_consents(c, ctx.account_id.as_deref())?,
                 None => Vec::new(),
             };
-            if rows
-                .iter()
-                .any(|r| r.capabilities.iter().any(|c| c == "sample"))
+            if !admin
+                && rows
+                    .iter()
+                    .any(|r| r.capabilities.iter().any(|c| c == "sample"))
             {
                 return Err(NEEDS_HOST);
             }
@@ -906,9 +930,10 @@ pub fn service_with_events(
             }
             let mut conn = open_write_checked(profile, &legacy_owner_ids)?;
             let existing = db::list_consents(&conn, ctx.account_id.as_deref())?;
-            if existing
-                .iter()
-                .any(|r| r.id != id && r.capabilities.iter().any(|c| c == "sample"))
+            if !admin
+                && existing
+                    .iter()
+                    .any(|r| r.id != id && r.capabilities.iter().any(|c| c == "sample"))
             {
                 return Err(NEEDS_HOST);
             }

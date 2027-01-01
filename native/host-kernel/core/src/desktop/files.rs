@@ -301,6 +301,9 @@ fn dispatch(
             agent_files::handle_read_agent_file(profile, base, workspace_root, session_scope, body)
         }
         "linkTarget" => handle_link_target(profile, base, workspace_root, project, body),
+        "attachmentRead" => handle_attachment_read(profile, body),
+        "attachmentUpdate" => handle_attachment_update(profile, body),
+        "attachmentHeld" => handle_attachment_held(profile, body),
         "attachmentMeta" => handle_attachment_meta(profile, base, workspace_root, project, body),
         "write" => write::handle_write(profile, base, workspace_root, project, body),
         "saveCopy" => write::handle_save_copy(profile, base, workspace_root, project, body),
@@ -2587,6 +2590,61 @@ fn is_model_image_type(mime: &str) -> bool {
     matches!(
         mime,
         "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+    )
+}
+
+fn current_unix_ms() -> u64 {
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    (ms as u64).min(crate::desktop::attachments::MAX_SAFE_INTEGER)
+}
+
+fn handle_attachment_read(
+    profile: Option<&Path>,
+    body: &Map<String, Value>,
+) -> Result<Value, &'static str> {
+    check_optional_fields(body, &["id"], &[])?;
+    let Some(profile) = profile else {
+        return Err("needs_host");
+    };
+    crate::desktop::attachments::handle_read(
+        profile,
+        body.get("id").unwrap_or(&Value::Null),
+        current_unix_ms(),
+    )
+}
+
+fn handle_attachment_update(
+    profile: Option<&Path>,
+    body: &Map<String, Value>,
+) -> Result<Value, &'static str> {
+    check_optional_fields(body, &["id", "thumb"], &["scaled"])?;
+    let Some(profile) = profile else {
+        return Err("needs_host");
+    };
+    crate::desktop::attachments::handle_update(
+        profile,
+        body.get("id").unwrap_or(&Value::Null),
+        body.get("thumb").unwrap_or(&Value::Null),
+        body.get("scaled"),
+        current_unix_ms(),
+    )
+}
+
+fn handle_attachment_held(
+    profile: Option<&Path>,
+    body: &Map<String, Value>,
+) -> Result<Value, &'static str> {
+    check_optional_fields(body, &["ids"], &[])?;
+    let Some(profile) = profile else {
+        return Err("needs_host");
+    };
+    crate::desktop::attachments::handle_held(
+        profile,
+        body.get("ids").unwrap_or(&Value::Null),
+        current_unix_ms(),
     )
 }
 

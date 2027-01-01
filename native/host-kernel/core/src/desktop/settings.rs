@@ -13,6 +13,7 @@ mod developer;
 mod diagnostics;
 mod git_tools;
 mod patch;
+pub mod permissions;
 mod persist;
 mod proxy;
 mod service;

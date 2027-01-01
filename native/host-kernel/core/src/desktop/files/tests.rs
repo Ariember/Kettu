@@ -2209,7 +2209,8 @@ fn diff_handles_working_tree_commits_renames_redaction_binary_and_large_patches(
     let gbk = files(
         &repo,
         &json!({"action": "diff", "project": repo_str, "path": "gbk.txt"}),
-    ).unwrap();
+    )
+    .unwrap();
     assert_eq!(gbk["encoding"]["after"], "gb18030");
     assert_eq!(gbk["hunks"][0]["lines"][0]["text"], text);
     assert_eq!(fs::read(repo.join("gbk.txt")).unwrap(), bytes.as_ref());
@@ -2217,10 +2218,14 @@ fn diff_handles_working_tree_commits_renames_redaction_binary_and_large_patches(
     let u16_diff = files(
         &repo,
         &json!({"action": "diff", "project": repo_str, "path": "u16.txt"}),
-    ).unwrap();
+    )
+    .unwrap();
     assert_eq!(u16_diff["encoding"]["after"], "utf-16le");
     assert_eq!(u16_diff["hunks"][0]["lines"][0]["text"], "hi");
-    assert_eq!(fs::read(repo.join("u16.txt")).unwrap(), b"\xff\xfeh\x00i\x00");
+    assert_eq!(
+        fs::read(repo.join("u16.txt")).unwrap(),
+        b"\xff\xfeh\x00i\x00"
+    );
 
     // Read-only guarantee: `.git/index` was not rewritten and no lockfile remains.
     assert!(!repo.join(".git/index.lock").exists());
@@ -4021,6 +4026,236 @@ fn legacy_prepare_delete_nonce_and_mocked_reveal_open_actions_enforce_security()
             None,
             &host_opts,
             &host_open,
+        ),
+        Err("needs_host")
+    );
+}
+
+#[test]
+fn files_proxy_attachment_read_update_held_parity_and_boundaries() {
+    let sb = Sandbox::new("files-att-proxy");
+    let canonical_plain = |p: PathBuf| -> PathBuf {
+        let c = fs::canonicalize(p).unwrap();
+        #[cfg(windows)]
+        {
+            let s = c.to_string_lossy();
+            PathBuf::from(s.strip_prefix(r"\\?\").unwrap_or(&s))
+        }
+        #[cfg(not(windows))]
+        {
+            c
+        }
+    };
+    let profile = canonical_plain(sb.dir("profile"));
+    let ws = canonical_plain(sb.dir("ws"));
+    let ws_str = path_str(&ws);
+    sb.write(&ws, "readme.txt", b"workspace file\n");
+
+    const PNG_1X1: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f,
+        0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+    let now = current_unix_ms();
+    let png_b64 = BASE64_STANDARD.encode(PNG_1X1);
+    let txt_b64 = BASE64_STANDARD.encode(b"attachment hello");
+
+    let img_staged = crate::desktop::attachments::handle_stage(
+        &profile,
+        &json!({ "kind": "picture", "name": "shot.png", "data": png_b64 }),
+        || Err("operation_restricted"),
+        now,
+    )
+    .unwrap();
+    let img_id = img_staged["id"].as_str().unwrap().to_owned();
+
+    let txt_staged = crate::desktop::attachments::handle_stage(
+        &profile,
+        &json!({ "kind": "copy", "name": "note.txt", "data": txt_b64 }),
+        || Err("operation_restricted"),
+        now,
+    )
+    .unwrap();
+    let txt_id = txt_staged["id"].as_str().unwrap().to_owned();
+
+    let readme_meta = fs::metadata(ws.join("readme.txt")).unwrap();
+    let readme_mtime = readme_meta
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let disk_staged = crate::desktop::attachments::handle_stage(
+        &profile,
+        &json!({
+            "kind": "file",
+            "path": "readme.txt",
+            "size": readme_meta.len(),
+            "modified": readme_mtime,
+        }),
+        || Ok(ws_str.clone()),
+        now,
+    )
+    .unwrap();
+    let disk_id = disk_staged["id"].as_str().unwrap().to_owned();
+
+    let mut svc = Files::new();
+
+    // `attachmentRead` proxies image and text attachments cleanly without leaking paths.
+    let read_img = svc
+        .handle_scoped_with_session(
+            &profile,
+            &ws,
+            &ws,
+            1,
+            Some("sess-1"),
+            &json!({ "action": "attachmentRead", "project": ws_str, "id": img_id }),
+        )
+        .unwrap();
+    assert_eq!(read_img["id"], img_id);
+    assert_eq!(read_img["kind"], "image");
+    assert_eq!(read_img["mimeType"], "image/png");
+    assert_eq!(read_img["data"], png_b64);
+    assert!(read_img.get("path").is_none() && read_img.get("uri").is_none());
+
+    let read_txt = svc
+        .handle_scoped_with_session(
+            &profile,
+            &ws,
+            &ws,
+            1,
+            Some("sess-1"),
+            &json!({ "action": "attachmentRead", "project": ws_str, "id": txt_id }),
+        )
+        .unwrap();
+    assert_eq!(read_txt["kind"], "text");
+    assert_eq!(read_txt["text"], "attachment hello");
+    assert_eq!(read_txt["redacted"], false);
+
+    // Disk-backed file has no saved blob -> `invalid_request`, never leaks disk path.
+    assert_eq!(
+        svc.handle_scoped_with_session(
+            &profile,
+            &ws,
+            &ws,
+            1,
+            Some("sess-1"),
+            &json!({ "action": "attachmentRead", "project": ws_str, "id": disk_id }),
+        ),
+        Err("invalid_request")
+    );
+
+    // `attachmentUpdate` accepts omitted `scaled` or `scaled: null` and updates thumb.
+    let thumb = format!("data:image/png;base64,{png_b64}");
+    let updated = svc
+        .handle_scoped_with_session(
+            &profile,
+            &ws,
+            &ws,
+            1,
+            Some("sess-1"),
+            &json!({
+                "action": "attachmentUpdate",
+                "project": ws_str,
+                "id": img_id,
+                "thumb": thumb,
+            }),
+        )
+        .unwrap();
+    assert_eq!(updated["id"], img_id);
+    assert_eq!(updated["thumb"], thumb);
+    assert!(updated.get("path").is_none() && updated.get("uri").is_none());
+
+    // `attachmentHeld` returns only held IDs and deduplicates.
+    let held = svc
+        .handle_scoped_with_session(
+            &profile,
+            &ws,
+            &ws,
+            1,
+            Some("sess-1"),
+            &json!({
+                "action": "attachmentHeld",
+                "project": ws_str,
+                "ids": [img_id, txt_id, "att-expired", img_id],
+            }),
+        )
+        .unwrap();
+    assert_eq!(held, json!({ "ids": [img_id, txt_id] }));
+
+    // Strict field validation matches TS `fields`/`optionalFields`.
+    assert_eq!(
+        svc.handle_scoped_with_session(
+            &profile,
+            &ws,
+            &ws,
+            1,
+            Some("sess-1"),
+            &json!({ "action": "attachmentRead", "project": ws_str, "id": img_id, "extra": 1 }),
+        ),
+        Err("invalid_request")
+    );
+    assert_eq!(
+        svc.handle_scoped_with_session(
+            &profile,
+            &ws,
+            &ws,
+            1,
+            Some("sess-1"),
+            &json!({ "action": "attachmentUpdate", "project": ws_str, "id": img_id }),
+        ),
+        Err("invalid_request")
+    );
+    assert_eq!(
+        svc.handle_scoped_with_session(
+            &profile,
+            &ws,
+            &ws,
+            1,
+            Some("sess-1"),
+            &json!({ "action": "attachmentHeld", "project": ws_str, "ids": [img_id], "extra": true }),
+        ),
+        Err("invalid_request")
+    );
+
+    // Unscoped `files()` without profile delegates cleanly with `needs_host`.
+    assert_eq!(
+        files(
+            &ws,
+            &json!({ "action": "attachmentRead", "project": ws_str, "id": img_id }),
+        ),
+        Err("needs_host")
+    );
+    assert_eq!(
+        files(
+            &ws,
+            &json!({ "action": "attachmentUpdate", "project": ws_str, "id": img_id, "thumb": Value::Null }),
+        ),
+        Err("needs_host")
+    );
+    assert_eq!(
+        files(
+            &ws,
+            &json!({ "action": "attachmentHeld", "project": ws_str, "ids": [img_id] }),
+        ),
+        Err("needs_host")
+    );
+
+    // Remote `kettu-host:` projects always delegate to `needs_host`.
+    assert_eq!(
+        svc.handle_scoped_with_session(
+            &profile,
+            &ws,
+            &ws,
+            1,
+            Some("sess-1"),
+            &json!({
+                "action": "attachmentRead",
+                "project": "kettu-host:0123456789abcdef0123456789abcdef:/srv/app",
+                "id": img_id,
+            }),
         ),
         Err("needs_host")
     );

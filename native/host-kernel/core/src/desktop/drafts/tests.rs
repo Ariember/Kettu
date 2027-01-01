@@ -6,8 +6,8 @@ use tempfile::TempDir;
 
 use super::sensitive::may_be_sensitive_with_home;
 use super::{
-    DRAFTS_FILE_NAME, MAX_ITEM_BYTES, MAX_STASH_ITEMS, MAX_STORE_SESSIONS, has_session_draft,
-    purge_session, service,
+    DRAFTS_FILE_NAME, MAX_ITEM_BYTES, MAX_STASH_ITEMS, MAX_STORE_SESSIONS, ReturnedDrafts,
+    has_session_draft, purge_drafts_store, purge_session, service,
 };
 
 fn settings_snapshot(restore_last_session: bool) -> Value {
@@ -563,19 +563,13 @@ fn complex_rich_requests_and_stored_entries_delegate_before_write() {
     let cfg = settings_snapshot(true);
     let store_path = dir.path().join(DRAFTS_FILE_NAME);
 
-    // Non-empty quotes / attachments / quotedStash / computerBindings delegate without touching disk.
+    // Non-empty quotes / quotedStash / computerBindings delegate without touching disk.
     for payload in [
         json!({
             "action": "save",
             "draft": "hello",
             "stash": [],
             "quotes": [{ "id": "q1", "text": "quoted" }]
-        }),
-        json!({
-            "action": "save",
-            "draft": "hello",
-            "stash": [],
-            "attachments": [{ "id": "att-1", "type": "file", "name": "a.txt" }]
         }),
         json!({
             "action": "save",
@@ -1172,4 +1166,643 @@ fn returned_messages_require_the_live_port_even_when_the_body_is_plain_text() {
         );
     }
     assert_eq!(revision, 2);
+}
+
+#[test]
+fn draft_attachments_save_load_clear_purge_and_limits_match_ts() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
+
+    let dir = standard_profile();
+    let profile = dir.path();
+    let cfg = settings_snapshot(true);
+    let store_path = profile.join(DRAFTS_FILE_NAME);
+    let att_thumb = "data:image/png;base64,iVBORw0KGgo=";
+
+    // Stage 3 real attachments in the profile attachment store so we can verify
+    // TTL renewal on save, non-unlinking on clearDraft, and safe cleanup on purge_session.
+    let now = 1_700_000_000_000_u64;
+    let stage_text = |name: &str, text: &[u8]| -> (String, std::path::PathBuf) {
+        let staged = crate::desktop::attachments::handle_stage(
+            profile,
+            &json!({
+                "kind": "copy",
+                "name": name,
+                "data": BASE64_STANDARD.encode(text),
+            }),
+            || Err("operation_restricted"),
+            now,
+        )
+        .unwrap();
+        let id = staged["id"].as_str().unwrap().to_owned();
+        let state_raw: Value = serde_json::from_slice(
+            &fs::read(profile.join("state").join("attachments.json")).unwrap(),
+        )
+        .unwrap();
+        let rec = state_raw["attachments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == id)
+            .unwrap();
+        let hash = rec["hash"].as_str().unwrap();
+        let ext = rec["extension"].as_str().unwrap_or(".txt");
+        let blob = profile.join("attachments").join(format!("{hash}{ext}"));
+        assert!(blob.is_file());
+        (id, blob)
+    };
+
+    let (att_only_alpha, blob_only_alpha) = stage_text("only-alpha.txt", b"alpha unique body");
+    let (att_shared_beta, blob_shared_beta) = stage_text("shared.txt", b"shared draft body");
+    let (att_recovery, blob_recovery) = stage_text("recovery.txt", b"owned by recovery");
+
+    // 1. Attachment-only draft saves, renews `heldAt`, and reloads with exact TS wire shape.
+    assert_eq!(
+        service(
+            profile,
+            &cfg,
+            Some("sess-alpha"),
+            &json!({
+                "action": "save",
+                "draft": "",
+                "stash": [],
+                "attachments": [
+                    {
+                        "id": att_only_alpha,
+                        "type": "image",
+                        "name": "screenshot.png",
+                        "mimeType": "image/png",
+                        "size": 4096,
+                        "thumb": att_thumb,
+                    },
+                    {
+                        "id": att_only_alpha,
+                        "type": "image",
+                        "name": "duplicate-ignored.png",
+                    },
+                    {
+                        "id": att_shared_beta,
+                        "type": "text",
+                        "name": "shared.txt",
+                        "mimeType": "text/plain",
+                        "size": 17,
+                    },
+                    {
+                        "id": att_recovery,
+                        "type": "image",
+                        "name": "anim.gif",
+                        "mimeType": "image/gif",
+                        "size": 512,
+                        "animated": true,
+                    }
+                ]
+            })
+        )
+        .unwrap(),
+        json!({ "action": "save", "saved": true })
+    );
+
+    let loaded = service(
+        profile,
+        &cfg,
+        Some("sess-alpha"),
+        &json!({ "action": "load" }),
+    )
+    .unwrap();
+    assert_eq!(
+        loaded,
+        json!({
+            "action": "load",
+            "enabled": true,
+            "draft": null,
+            "stash": [],
+            "attachments": [
+                {
+                    "id": att_only_alpha,
+                    "type": "image",
+                    "name": "screenshot.png",
+                    "mimeType": "image/png",
+                    "size": 4096,
+                    "thumb": att_thumb,
+                },
+                {
+                    "id": att_shared_beta,
+                    "type": "text",
+                    "name": "shared.txt",
+                    "mimeType": "text/plain",
+                    "size": 17,
+                },
+                {
+                    "id": att_recovery,
+                    "type": "image",
+                    "name": "anim.gif",
+                    "mimeType": "image/gif",
+                    "size": 512,
+                    "animated": true,
+                }
+            ]
+        })
+    );
+    // `heldAt` was renewed in `state/attachments.json` without leaking any path into drafts.
+    let raw_drafts = fs::read_to_string(&store_path).unwrap();
+    assert!(!raw_drafts.contains("attachments/"));
+    let att_state: Value =
+        serde_json::from_slice(&fs::read(profile.join("state").join("attachments.json")).unwrap())
+            .unwrap();
+    assert!(
+        att_state["attachments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == att_only_alpha)
+            .unwrap()
+            .get("heldAt")
+            .and_then(Value::as_u64)
+            .is_some()
+    );
+
+    // 2. `clearDraft` clears an attachment-only draft but NEVER unlinks host attachments
+    //    (because `clearDraft` runs after turn submission while the sent/queued/recovery turn owns them).
+    assert_eq!(
+        service(
+            profile,
+            &cfg,
+            Some("sess-alpha"),
+            &json!({ "action": "clearDraft" })
+        )
+        .unwrap(),
+        json!({ "action": "clearDraft", "cleared": true })
+    );
+    assert_eq!(
+        service(
+            profile,
+            &cfg,
+            Some("sess-alpha"),
+            &json!({ "action": "load" })
+        )
+        .unwrap(),
+        json!({ "action": "load", "enabled": true, "draft": null, "stash": [] })
+    );
+    assert!(blob_only_alpha.is_file());
+    assert!(blob_shared_beta.is_file());
+    assert!(blob_recovery.is_file());
+
+    // 3. Re-save drafts across `sess-alpha` and `sess-beta`, plus recovery ownership of `att_recovery`.
+    service(
+        profile,
+        &cfg,
+        Some("sess-alpha"),
+        &json!({
+            "action": "save",
+            "draft": "alpha draft",
+            "stash": [],
+            "attachments": [
+                { "id": att_only_alpha, "type": "text", "name": "only-alpha.txt" },
+                { "id": att_shared_beta, "type": "text", "name": "shared.txt" },
+                { "id": att_recovery, "type": "text", "name": "recovery.txt" }
+            ]
+        }),
+    )
+    .unwrap();
+    service(
+        profile,
+        &cfg,
+        Some("sess-beta"),
+        &json!({
+            "action": "save",
+            "draft": "beta draft",
+            "stash": [],
+            "attachments": [
+                { "id": att_shared_beta, "type": "text", "name": "shared.txt" }
+            ]
+        }),
+    )
+    .unwrap();
+    fs::write(
+        profile.join("state").join("returned.json"),
+        serde_json::to_vec_pretty(&json!({
+            "version": 1,
+            "messages": [{
+                "sessionId": "sess-beta",
+                "at": now,
+                "content": [{
+                    "type": "ref",
+                    "ref": {
+                        "kind": "attachment",
+                        "attachment": { "id": att_recovery, "type": "text", "name": "recovery.txt" }
+                    }
+                }]
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // `purge_session` removes `sess-alpha`'s unreferenced attachment, while keeping
+    // `att_shared_beta` (used by `sess-beta`) and `att_recovery` (owned by `returned.json`).
+    assert!(purge_session(profile, "sess-alpha").unwrap());
+    assert!(!blob_only_alpha.exists());
+    assert!(blob_shared_beta.is_file());
+    assert!(blob_recovery.is_file());
+
+    // 4. Validation parity: bad ID, path in name, extra field, > 20 items, oversized thumb omission,
+    //    sensitive attachment name skip, and 128 KiB thumb-drop fallback.
+    assert_eq!(
+        service(
+            profile,
+            &cfg,
+            Some("sess-beta"),
+            &json!({
+                "action": "save",
+                "draft": "",
+                "stash": [],
+                "attachments": [{ "id": "../bad", "type": "file", "name": "x.txt" }]
+            })
+        ),
+        Err("invalid_request")
+    );
+    assert_eq!(
+        service(
+            profile,
+            &cfg,
+            Some("sess-beta"),
+            &json!({
+                "action": "save",
+                "draft": "",
+                "stash": [],
+                "attachments": [{ "id": "att-1", "type": "file", "name": "sub/x.txt" }]
+            })
+        ),
+        Err("invalid_request")
+    );
+    assert_eq!(
+        service(
+            profile,
+            &cfg,
+            Some("sess-beta"),
+            &json!({
+                "action": "save",
+                "draft": "",
+                "stash": [],
+                "attachments": [{ "id": "att-1", "type": "file", "name": "x.txt", "path": "/etc/passwd" }]
+            })
+        ),
+        Err("unexpected_field")
+    );
+    let too_many: Vec<Value> = (0..21)
+        .map(|i| json!({ "id": format!("att-{i}"), "type": "file", "name": format!("f{i}.txt") }))
+        .collect();
+    assert_eq!(
+        service(
+            profile,
+            &cfg,
+            Some("sess-beta"),
+            &json!({ "action": "save", "draft": "", "stash": [], "attachments": too_many })
+        ),
+        Err("text_too_long")
+    );
+
+    // Thumb > 16 KiB (still valid <= 256 KiB data URL) is accepted and omitted from stored entry.
+    let big_thumb = format!("data:image/png;base64,{}", "A".repeat(17 * 1024));
+    assert_eq!(
+        service(
+            profile,
+            &cfg,
+            Some("sess-beta"),
+            &json!({
+                "action": "save",
+                "draft": "",
+                "stash": [],
+                "attachments": [{
+                    "id": att_shared_beta,
+                    "type": "image",
+                    "name": "big-thumb.png",
+                    "thumb": big_thumb,
+                }]
+            })
+        )
+        .unwrap(),
+        json!({ "action": "save", "saved": true })
+    );
+    let reloaded = service(
+        profile,
+        &cfg,
+        Some("sess-beta"),
+        &json!({ "action": "load" }),
+    )
+    .unwrap();
+    assert!(reloaded["attachments"][0].get("thumb").is_none());
+
+    // 128 KiB session cap drops attachment thumb first to keep the attachment persisted.
+    let medium_thumb = format!("data:image/png;base64,{}", "A".repeat(12 * 1024));
+    let near_cap_attachments: Vec<Value> = (0..10)
+        .map(|i| {
+            json!({
+                "id": format!("att-cap-{i}"),
+                "type": "image",
+                "name": format!("img-{i}.png"),
+                "thumb": medium_thumb,
+            })
+        })
+        .collect();
+    assert_eq!(
+        service(
+            profile,
+            &cfg,
+            Some("sess-beta"),
+            &json!({
+                "action": "save",
+                "draft": "x".repeat(20 * 1024),
+                "stash": [],
+                "attachments": near_cap_attachments,
+            })
+        )
+        .unwrap(),
+        json!({ "action": "save", "saved": true })
+    );
+    let cap_loaded = service(
+        profile,
+        &cfg,
+        Some("sess-beta"),
+        &json!({ "action": "load" }),
+    )
+    .unwrap();
+    let cap_atts = cap_loaded["attachments"].as_array().unwrap();
+    assert_eq!(cap_atts.len(), 10);
+    assert!(cap_atts[0].get("thumb").is_some());
+    assert!(cap_atts[9].get("thumb").is_none());
+
+    // Sensitive filename is skipped with `sensitive` and never persisted.
+    assert_eq!(
+        service(
+            profile,
+            &cfg,
+            Some("sess-beta"),
+            &json!({
+                "action": "save",
+                "draft": "",
+                "stash": [],
+                "attachments": [{
+                    "id": "att-secret",
+                    "type": "file",
+                    "name": "sk-proj-canarySecretToken998877665544332211.txt",
+                }]
+            })
+        )
+        .unwrap(),
+        json!({ "action": "save", "saved": false, "skipped": "sensitive" })
+    );
+    assert!(!store_path.exists());
+
+    // 5. `purge_drafts_store` deletes `composer-drafts.json` and `.tmp` without unlinking host attachments.
+    service(
+        profile,
+        &cfg,
+        Some("sess-beta"),
+        &json!({
+            "action": "save",
+            "draft": "keep",
+            "stash": [],
+            "attachments": [{ "id": att_shared_beta, "type": "text", "name": "shared.txt" }]
+        }),
+    )
+    .unwrap();
+    fs::write(profile.join("composer-drafts.json.tmp"), b"stale").unwrap();
+    purge_drafts_store(profile).unwrap();
+    assert!(!store_path.exists());
+    assert!(!profile.join("composer-drafts.json.tmp").exists());
+    assert!(blob_shared_beta.is_file());
+    assert!(blob_recovery.is_file());
+}
+
+#[test]
+fn returned_drafts_recovery_protects_attachments_and_dismisses_plain_text() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
+
+    let dir = standard_profile();
+    let profile = dir.path();
+    let now = 1_700_000_000_000_u64;
+
+    let staged = crate::desktop::attachments::handle_stage(
+        profile,
+        &json!({
+            "kind": "copy",
+            "name": "keep.txt",
+            "data": BASE64_STANDARD.encode(b"recovered payload"),
+        }),
+        || Err("operation_restricted"),
+        now,
+    )
+    .unwrap();
+    let att_id = staged["id"].as_str().unwrap().to_owned();
+    let state_raw: Value =
+        serde_json::from_slice(&fs::read(profile.join("state").join("attachments.json")).unwrap())
+            .unwrap();
+    let rec = state_raw["attachments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == att_id)
+        .unwrap();
+    let blob = profile.join("attachments").join(format!(
+        "{}{}",
+        rec["hash"].as_str().unwrap(),
+        rec["extension"].as_str().unwrap_or(".txt")
+    ));
+    assert!(blob.is_file());
+
+    let returned_path = profile.join("state").join("returned.json");
+    fs::write(
+        &returned_path,
+        serde_json::to_vec_pretty(&json!({
+            "version": 1,
+            "messages": [
+                {
+                    "sessionId": "sess-alpha",
+                    "at": 1001,
+                    "content": [{ "type": "text", "text": "Plain recovered prompt" }]
+                },
+                {
+                    "sessionId": "sess-alpha",
+                    "at": 1002,
+                    "content": [
+                        { "type": "text", "text": "With attachment" },
+                        {
+                            "type": "ref",
+                            "ref": {
+                                "kind": "attachment",
+                                "attachment": {
+                                    "id": att_id,
+                                    "type": "text",
+                                    "name": "keep.txt",
+                                    "uri": "file:///secret/local/path/keep.txt"
+                                }
+                            }
+                        }
+                    ]
+                },
+                {
+                    "sessionId": "sess-alpha",
+                    "at": 1003,
+                    "content": [{ "type": "text", "text": "Authorization: Bearer supersecret1234" }]
+                },
+                {
+                    "sessionId": null,
+                    "at": 1004,
+                    "content": [{ "type": "text", "text": "Unbound draft recovery" }]
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut recovery = ReturnedDrafts::new();
+    let preview = recovery
+        .handle(
+            profile,
+            1,
+            Some("sess-alpha"),
+            &json!({ "action": "returnedPreview", "scope": "session" }),
+        )
+        .unwrap();
+    assert_eq!(preview["action"], "returnedPreview");
+    assert_eq!(preview["scope"], "session");
+    assert_eq!(preview["supported"], true);
+    assert_eq!(preview["more"], false);
+    let revision = preview["revision"].as_u64().unwrap();
+    let drafts = preview["drafts"].as_array().unwrap();
+    assert_eq!(drafts.len(), 3);
+    assert_eq!(drafts[0]["kind"], "text");
+    assert_eq!(drafts[0]["text"], "Plain recovered prompt");
+    assert_eq!(drafts[1]["kind"], "unsupported");
+    assert_eq!(drafts[1]["text"], Value::Null);
+    assert_eq!(drafts[2]["kind"], "sensitive");
+    assert_eq!(drafts[2]["text"], Value::Null);
+    // Ensure no path or secret leaked in the preview payload.
+    let preview_str = preview.to_string();
+    assert!(!preview_str.contains("/secret/local/path"));
+    assert!(!preview_str.contains("supersecret1234"));
+
+    let plain_handle = drafts[0]["handle"].as_str().unwrap().to_owned();
+    let att_handle = drafts[1]["handle"].as_str().unwrap().to_owned();
+    let secret_handle = drafts[2]["handle"].as_str().unwrap().to_owned();
+
+    // Attachment-bearing and sensitive returned drafts cannot be dismissed.
+    assert_eq!(
+        recovery.handle(
+            profile,
+            1,
+            Some("sess-alpha"),
+            &json!({
+                "action": "returnedDismiss",
+                "scope": "session",
+                "handle": att_handle,
+                "at": 1002,
+                "revision": revision,
+                "confirmed": true,
+            }),
+        ),
+        Err("operation_restricted")
+    );
+    assert_eq!(
+        recovery.handle(
+            profile,
+            1,
+            Some("sess-alpha"),
+            &json!({
+                "action": "returnedDismiss",
+                "scope": "session",
+                "handle": secret_handle,
+                "at": 1003,
+                "revision": revision,
+                "confirmed": true,
+            }),
+        ),
+        Err("operation_restricted")
+    );
+    assert_eq!(
+        recovery.handle(
+            profile,
+            1,
+            Some("sess-alpha"),
+            &json!({
+                "action": "returnedDismiss",
+                "scope": "session",
+                "handle": plain_handle,
+                "at": 1001,
+                "revision": revision,
+                "confirmed": false,
+            }),
+        ),
+        Err("operation_restricted")
+    );
+    assert_eq!(
+        recovery.handle(
+            profile,
+            1,
+            Some("sess-alpha"),
+            &json!({
+                "action": "returnedDismiss",
+                "scope": "session",
+                "handle": plain_handle,
+                "at": 1001,
+                "revision": revision + 99,
+                "confirmed": true,
+            }),
+        ),
+        Err("conflict")
+    );
+
+    // Confirmed dismiss of plain-text entry removes ONLY that entry and preserves attachment + blob.
+    let dismissed = recovery
+        .handle(
+            profile,
+            1,
+            Some("sess-alpha"),
+            &json!({
+                "action": "returnedDismiss",
+                "scope": "session",
+                "handle": plain_handle,
+                "at": 1001,
+                "revision": revision,
+                "confirmed": true,
+            }),
+        )
+        .unwrap();
+    assert_eq!(
+        dismissed,
+        json!({
+            "action": "returnedDismiss",
+            "scope": "session",
+            "handle": plain_handle,
+            "at": 1001,
+            "dismissed": true,
+        })
+    );
+    assert!(blob.is_file());
+
+    let remaining: Value = serde_json::from_slice(&fs::read(&returned_path).unwrap()).unwrap();
+    assert_eq!(remaining["messages"].as_array().unwrap().len(), 3);
+    assert_eq!(remaining["messages"][0]["at"], 1002);
+
+    // Draft-scoped preview sees only unbound `sessionId: null` entries and rejects bound sessions.
+    assert_eq!(
+        recovery.handle(
+            profile,
+            2,
+            Some("sess-alpha"),
+            &json!({ "action": "returnedPreview", "scope": "draft" }),
+        ),
+        Err("conflict")
+    );
+    let draft_preview = recovery
+        .handle(
+            profile,
+            2,
+            None,
+            &json!({ "action": "returnedPreview", "scope": "draft" }),
+        )
+        .unwrap();
+    assert_eq!(draft_preview["drafts"].as_array().unwrap().len(), 1);
+    assert_eq!(draft_preview["drafts"][0]["text"], "Unbound draft recovery");
 }

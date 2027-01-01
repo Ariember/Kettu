@@ -75,6 +75,27 @@ fn patterns() -> &'static SensitivePatterns {
     })
 }
 
+fn extra_sensitive_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(concat!(
+            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----",
+            r"|Authorization\s*:\s*Bearer\s+\S+",
+            r"|\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})\b",
+        ))
+        .expect("valid extra_sensitive_re")
+    })
+}
+
+/// Exact parity with `isSensitiveText()` in `native/desktop/preview/live-drafts.ts`
+/// (`redactLogText(text) !== text || EXTRA_SENSITIVE_RE.test(text)`).
+pub(crate) fn is_exact_sensitive(text: &str) -> bool {
+    if text.is_empty() {
+        return false;
+    }
+    crate::desktop::files::redact_log_text(text) != text || extra_sensitive_re().is_match(text)
+}
+
 /// Returns `true` if `text` might be classified as sensitive by `live-drafts.ts`.
 pub(crate) fn may_be_sensitive(text: &str) -> bool {
     let home = current_home_dir();

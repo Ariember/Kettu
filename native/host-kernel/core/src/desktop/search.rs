@@ -27,6 +27,7 @@ mod fallback;
 mod fold;
 mod global;
 mod index;
+pub(super) use index::rebuild_owned_profile;
 mod redact;
 
 pub(super) fn redact_tool_text(text: &str) -> String {

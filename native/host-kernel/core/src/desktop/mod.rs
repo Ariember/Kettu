@@ -1,8 +1,10 @@
 //! Local desktop services. All disk and database work runs on a host thread.
 
 pub mod account;
+pub mod admin;
 pub mod agents;
 pub mod artifacts;
+pub mod attachments;
 pub mod background;
 pub mod bots;
 pub mod catalog;
@@ -14,8 +16,10 @@ pub mod git;
 pub mod history;
 pub mod hosting;
 pub mod jobs;
+pub mod linkpreview;
 pub mod market;
 pub mod memory;
+pub mod migration;
 pub use catalog::management;
 pub mod profile;
 pub mod runtime;
