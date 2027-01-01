@@ -44,13 +44,67 @@ impl Local {
         background: Option<&Job<'_>>,
     ) -> ResultOf<PlannedTurn> {
         let text = checked_prompt(submission)?;
-        let (program, args) = agents::launch_local(
-            profile,
-            &self.registered_agents(),
-            agent,
-            mode.as_deref(),
-            upstream.as_deref(),
-        )?;
+        let (submission, media) = if submission.is_plain() {
+            (None, runtime::attachments::Attachments::default())
+        } else {
+            let input = serde_json::to_value(submission).map_err(|_| "invalid_request")?;
+            let content = kettu_host_core::desktop::management::turn::user_content(&input)?;
+            let media = runtime::attachments::prepare(profile, &cwd, &input)?;
+            (Some(content), media)
+        };
+        self.plan_ready(
+            profile, agent, cwd, upstream, model, mode, effort, text, submission, media, background,
+        )
+    }
+
+    pub(super) fn plan_ready(
+        &self,
+        profile: &Path,
+        agent: &str,
+        cwd: PathBuf,
+        upstream: Option<String>,
+        model: Option<String>,
+        mode: Option<String>,
+        effort: Option<String>,
+        text: &str,
+        submission: Option<TurnContent>,
+        mut media: runtime::attachments::Attachments,
+        background: Option<&Job<'_>>,
+    ) -> ResultOf<PlannedTurn> {
+        if agent != "codex"
+            && (media.images.len() > 16 || media.files.iter().any(|path| path.is_dir()))
+        {
+            return Err("needs_host");
+        }
+        let provider =
+            kettu_host_core::desktop::providers::resolve_launch(profile, agent, model.as_deref())?;
+        if background.is_some() && provider.is_some() {
+            return Err("operation_restricted");
+        }
+        let settings = self.registered_agents();
+        let (program, args) = if provider.is_some() {
+            agents::launch(&settings, agent, mode.as_deref(), upstream.as_deref())?
+        } else if background.is_none() {
+            agents::launch_official(
+                profile,
+                &settings,
+                agent,
+                mode.as_deref(),
+                upstream.as_deref(),
+            )?
+        } else {
+            agents::launch_local(
+                profile,
+                &settings,
+                agent,
+                mode.as_deref(),
+                upstream.as_deref(),
+            )?
+        };
+        let model = provider
+            .as_ref()
+            .and_then(|p| p.selection["model"].as_str().map(str::to_owned))
+            .or(model);
         let mut mcp_servers = match background {
             Some(job) => {
                 // A CLI sandbox alone cannot police operations performed by a
@@ -76,20 +130,8 @@ impl Local {
                 &mut mcp_servers,
             )?
         };
-        let (submission, mut media) = if submission.is_plain() {
-            (None, runtime::attachments::Attachments::default())
-        } else {
-            let input = serde_json::to_value(submission).map_err(|_| "invalid_request")?;
-            let content = kettu_host_core::desktop::management::turn::user_content(&input)?;
-            let media = runtime::attachments::prepare(profile, &cwd, &input)?;
-            if agent != "codex"
-                && (media.images.len() > 16 || media.files.iter().any(|path| path.is_dir()))
-            {
-                return Err("needs_host");
-            }
-            (Some(content), media)
-        };
         let turn = Turn {
+            provider,
             agent: agent.to_owned(),
             program,
             args,
@@ -132,7 +174,7 @@ impl Local {
             .as_u64()
             .and_then(|n| u32::try_from(n).ok())
             .ok_or("invalid_session_id")?;
-        let writer = Writer::open(profile, session)?;
+        let writer = Writer::open_prompt(profile, session)?;
         let turn = self.plan_turn(
             profile,
             &writer.agent,
@@ -217,25 +259,35 @@ impl Local {
         }
         let model = choice(selection, "model", model.as_deref())?;
         let mode = choice(selection, "mode", mode.as_deref())?;
+        let effort = selection["draftEffort"]
+            .as_str()
+            .filter(|_| selection["draftModel"] == json!(model))
+            .map(str::to_owned);
         let base = if project.is_empty() {
             profile.to_owned()
         } else {
             PathBuf::from(project)
         };
-        let mut plan = self.plan_turn(profile, agent, base, None, model, mode, None, text, None)?;
+        let mut plan =
+            self.plan_turn(profile, agent, base, None, model, mode, effort, text, None)?;
         let turn = &mut plan.turn;
         let mut options = json!({});
+        if let Some(value) = &turn.effort {
+            options["thought_level"] = json!(value);
+        }
         if let Some(value) = &turn.model {
             options["model"] = json!(value);
         }
         if let Some(value) = &turn.mode {
             options["mode"] = json!(value);
         }
-        let data = json!({
+        let mut data = json!({
             "action":"createLocal", "agentId":agent, "options":options,
             "projectPath": (!project.is_empty()).then_some(project),
         });
-        if self.prepared["prepared"]["provider"].is_object() {
+        if let Some(provider) = &turn.provider {
+            data["provider"] = provider.selection.clone();
+        } else if self.prepared["prepared"]["provider"].is_object() {
             return Err("needs_host");
         }
         let checkout = match worktree {
@@ -313,7 +365,11 @@ impl Local {
             key,
             serde_json::to_value(binding).map_err(|_| "request_failed")?,
         );
-        self.draft_agents.remove(&id);
+        if let Some(selection) = self.draft_agents.remove(&id) {
+            self.turn_edits
+                .selections
+                .insert(session.clone(), selection);
+        }
         if resume.preview.as_ref().is_some_and(|p| p["id"] == id) {
             resume.preview = None;
             self.preview = None;

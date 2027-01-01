@@ -1,6 +1,7 @@
 //! Local hardware stays behind a visible, single-use approval. Requests never
 //! forward an agent-selected executable, environment, driver method or host.
 mod computer;
+pub(in super::super) use computer::driver_status;
 pub(super) mod device;
 #[cfg(all(test, windows))]
 mod tests;
@@ -189,7 +190,33 @@ pub(super) fn prepare(
         device::target(&args)?
     };
     let leases = local.tool_state.devices.clone();
+    let computer_owner = if computer {
+        let (session, agent, _, _) = local.turns.grant(generation).ok_or("session_closed")?;
+        if scope.session.as_deref() != Some(session) {
+            return Err("operation_restricted");
+        }
+        Some(local.computer.owner(session, agent, responses)?)
+    } else {
+        None
+    };
+    let device_owner = if !computer && !target.is_empty() {
+        let (session, agent, _, _) = local.turns.grant(generation).ok_or("session_closed")?;
+        if scope.session.as_deref() != Some(session) {
+            return Err("operation_restricted");
+        }
+        Some(local.devices.owner(
+            session,
+            agent,
+            &format!("android:{target}"),
+            &cancel,
+            responses,
+        )?)
+    } else {
+        None
+    };
     let owner = scope.clone();
+    let device_cancel =
+        (!computer && !target.is_empty()).then(|| leases.track_cancel(&target, &owner, &cancel));
     if name == "device_logs" {
         args["app"] = json!(leases.app(&target, &owner)?);
     }
@@ -238,6 +265,7 @@ pub(super) fn prepare(
     };
     let name = name.to_owned();
     Ok(Box::new(move || {
+        let _device_cancel = device_cancel;
         if let Some(rx) = pending
             && let Err(code) = await_action(rx, &cancel)
         {
@@ -247,10 +275,10 @@ pub(super) fn prepare(
         let Ok(_guard) = EXCLUSIVE.try_lock() else {
             return result(Err("device_busy"));
         };
-        match if computer {
-            computer::run(&name, args, &target, settings, &cancel)
+        match if let Some(computer_owner) = computer_owner {
+            computer::run(&name, args, &target, settings, &cancel, computer_owner)
         } else {
-            device::run(&name, args, &target, &cancel, leases, owner)
+            device::run(&name, args, &target, &cancel, leases, owner, device_owner)
         } {
             Ok(v) => Ok(v),
             Err(code) => result(Err(code)),

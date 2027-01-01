@@ -301,6 +301,9 @@ impl Local {
                     }
                 }
             }
+            if result.is_ok() && !cancelled {
+                self.publishing_account_changed(path, responses)?;
+            }
             if changed {
                 self.reschedule(path);
                 services::notify(

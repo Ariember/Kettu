@@ -111,6 +111,13 @@ pub(super) fn notify(responses: &Sender<Event>, service: &str, events: Vec<Value
 }
 
 impl Local {
+    pub(super) fn detach_services(&mut self, id: usize) {
+        self.insights.detach_row(id);
+        self.attachments.detach_row(id);
+        self.board.detach_row(id);
+        self.sideagents.detach_row(id);
+    }
+
     pub(super) fn export_preparation(
         &mut self,
         resume: &Resume,
@@ -157,6 +164,7 @@ impl Local {
             Ok((raw, settings)) => {
                 self.webhooks.settings_changed(&self.raw, &raw);
                 self.cloud.settings_changed(&self.raw, &raw);
+                self.publishing.settings_changed(&self.raw, &raw);
                 self.raw = raw;
                 self.settings = settings;
                 self.reschedule(path);
@@ -198,6 +206,7 @@ impl Local {
                 {
                     if let Ok(id) = row.parse() {
                         workspace.detach(id);
+                        self.detach_services(id);
                         self.worktrees.detach(id);
                         self.older.remove(&id);
                     }
@@ -386,8 +395,83 @@ impl Local {
         workspace: &mut Workspace,
         responses: &Sender<Event>,
     ) -> ResultOf<Value> {
-        let action = data["action"].as_str().ok_or("needs_host")?;
+        let revoke = matches!(service, "sessions" | "projects" | "admin")
+            && matches!(
+                data["action"].as_str(),
+                Some(
+                    "archive"
+                        | "archiveCompletedSubsessions"
+                        | "remove"
+                        | "removeEmpty"
+                        | "delete"
+                        | "archives"
+                )
+            );
+        let listed = revoke.then(|| {
+            resume
+                .sessions
+                .iter()
+                .map(|(key, _)| key.clone())
+                .collect::<Vec<_>>()
+        });
+        let result = self.dispatch_service(path, resume, id, service, data, workspace, responses);
+        if let Some(listed) = listed {
+            let retained: std::collections::HashSet<&str> = resume
+                .sessions
+                .iter()
+                .map(|(key, _)| key.as_str())
+                .collect();
+            let mut changed = false;
+            for key in listed.iter().filter(|key| !retained.contains(key.as_str())) {
+                changed = true;
+                self.sidechat.invalidate_session(key);
+                self.sideagents.invalidate_session(key, responses)?;
+                self.board_live.clear_session(&mut self.board, key);
+                self.insights.clear_session(key, responses)?;
+            }
+            if changed {
+                self.sync_device_rows(path, resume, responses);
+            }
+        }
+        result
+    }
+
+    fn dispatch_service(
+        &mut self,
+        path: &Path,
+        resume: &mut Resume,
+        id: usize,
+        service: &str,
+        data: &Value,
+        workspace: &mut Workspace,
+        responses: &Sender<Event>,
+    ) -> ResultOf<Value> {
+        let action = data["action"].as_str().ok_or("invalid_request")?;
         match service {
+            "access" => self.access_service(path, resume, id, data, workspace, responses),
+            "admin" => self.admin_service(path, resume, id, data, workspace, responses),
+            "attachments" => self.attachments_service(path, resume, id, data, workspace, responses),
+            "board" => self.board_service(path, resume, id, data, workspace, responses),
+            "providerBridge" => {
+                self.bridge_install_service(path, resume, id, data, workspace, responses)
+            }
+            "computer" => self.computer_service(path, resume, id, data, workspace, responses),
+            "devices" => self.devices_service(path, resume, id, data, workspace, responses),
+            "handoff" => self.handoff_service(path, resume, id, data, workspace, responses),
+            "insights" => self.insights_service(path, resume, id, data, workspace, responses),
+            "linkpreview" => self.linkpreview_service(path, resume, id, data, workspace, responses),
+            "migration" => self.migration_service(path, resume, id, data, workspace, responses),
+            "providers" => self.provider_service(path, resume, id, data, responses),
+            "settings" if publishing::is_action(Some(action)) => {
+                self.publishing_service(path, resume, id, data, workspace, responses)
+            }
+            "rd" => self.rd_service(path, resume, id, data, workspace, responses),
+            "roles" => self.roles_service(path, resume, id, data, workspace, responses),
+            "sharing" => self.sharing_service(path, resume, id, data, workspace, responses),
+            "sideagents" => self.sideagents_service(path, resume, id, data, workspace, responses),
+            "options" | "queueundo" | "rewind" | "turnundo" => {
+                self.turn_edit(path, resume, id, service, data, workspace, responses)
+            }
             "memory" if matches!(action, "get" | "overview") => {
                 let session = resume.bound(id).ok_or("invalid_session_id")?;
                 kettu_host_core::desktop::memory::read::service(
@@ -430,9 +514,42 @@ impl Local {
                 }
                 Ok(result)
             }
+            "settings" if action == "stopComputer" => {
+                if data.as_object().is_none_or(|o| o.len() != 1) {
+                    return Err("operation_restricted");
+                }
+                self.stop_active_computer(responses)
+            }
             "settings" if action == "repositoryStar" => {
                 let (reply, events) = self.star.service(path, data)?;
                 notify(responses, "settings", events)?;
+                Ok(reply)
+            }
+            "settings"
+                if matches!(
+                    action,
+                    "desktopPermissions"
+                        | "setDesktopPermission"
+                        | "blockComputerApp"
+                        | "unblockComputerApp"
+                        | "forgetComputerApp"
+                ) =>
+            {
+                let mut reply =
+                    self.permissions
+                        .service(path, &mut self.raw, &mut self.settings, data)?;
+                if matches!(
+                    action,
+                    "blockComputerApp" | "unblockComputerApp" | "forgetComputerApp"
+                ) || matches!(
+                    data["field"].as_str(),
+                    Some("enabled" | "allowRemoteAgentAutomation")
+                ) {
+                    self.stop_active_computer(responses)?;
+                }
+                let (available, invalid) = tools::driver_status();
+                reply["driver"] = json!(available);
+                reply["driverInvalid"] = json!(invalid);
                 Ok(reply)
             }
             "settings" if action == "sessionBrowser" && data["command"] == "builtin" => {
@@ -494,6 +611,7 @@ impl Local {
                 if let Some((raw, snapshot)) = updated {
                     self.webhooks.settings_changed(&self.raw, &raw);
                     self.cloud.settings_changed(&self.raw, &raw);
+                    self.publishing.settings_changed(&self.raw, &raw);
                     self.raw = raw;
                     self.settings = snapshot;
                     if action == "patch" {
@@ -511,7 +629,13 @@ impl Local {
                 &self.prepared,
                 &workspace.directory.available_projects(resume),
             ),
-            "account" => self.cloud.service(path, &self.raw, data),
+            "account" => {
+                let reply = self.cloud.service(path, &self.raw, data)?;
+                if matches!(action, "signOut" | "signIn" | "logout") {
+                    self.publishing_account_changed(path, responses)?;
+                }
+                Ok(reply)
+            }
             "market" => {
                 let (reply, updated) = market::service_with_context(path, &self.raw, data, || {
                     self.listener_status.clone()
@@ -574,7 +698,7 @@ impl Local {
             }
             "usage" => usage::service(path, &self.raw, data),
             "sessions" if action == "archives" => {
-                self.search.archive_request(path, data, now_ms() as u64)
+                self.admin_service(path, resume, id, data, workspace, responses)
             }
             "worktrees" => {
                 let reply = self.worktrees.service(path, id, resume.bound(id), data)?;
@@ -739,6 +863,9 @@ impl Local {
                     &projects,
                     &resume.sessions,
                 )?;
+                if !events.is_empty() {
+                    self.publishing_artifacts_changed();
+                }
                 notify(responses, "artifacts", events)?;
                 Ok(result)
             }

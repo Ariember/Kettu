@@ -133,6 +133,7 @@ impl Drop for Link {
 }
 
 pub(super) struct Hosts {
+    rd_watched: bool,
     ledger: Arc<workspace::dispatch::Ledger>,
     pub(super) checking: bool,
     check_at: i64,
@@ -165,6 +166,70 @@ pub(super) struct Destination {
 }
 
 impl Hosts {
+    pub(super) fn rd_hosts(&self) -> ResultOf<Vec<Value>> {
+        self.links
+            .iter()
+            .take(128)
+            .map(|link| {
+                let snapshot = link.hub.snapshot();
+                let row = link.row.project(&snapshot).map_err(committed)?;
+                let online =
+                    row["online"] == true && !self.state.disconnected.contains(&link.row.id);
+                Ok(json!({
+                    "id":row["id"],"name":row["name"],"platform":row["platform"],
+                    "online":online,"state":if online {"online"} else {"offline"},
+                    "version":row["version"],"via":row["via"],
+                    "supportsDataLane": online && snapshot.supports_data_lane,
+                    "supportsP2p":false,"onBlockedRdRelay":false
+                }))
+            })
+            .collect()
+    }
+
+    pub(super) fn desktop_link(&self, host: &str) -> ResultOf<(Arc<SshHostHub>, u64)> {
+        let link = self
+            .links
+            .iter()
+            .find(|link| link.row.id == host)
+            .ok_or("not_found")?;
+        let snapshot = link.hub.snapshot();
+        if snapshot.state != HubState::Online
+            || snapshot.host_id.as_deref() != Some(host)
+            || !snapshot.supports_data_lane
+            || self.state.disconnected.contains(host)
+        {
+            return Err("operation_restricted");
+        }
+        Ok((link.hub.clone(), snapshot.generation))
+    }
+
+    pub(super) fn handoff_hosts(&self, profile: &Path) -> ResultOf<Vec<Value>> {
+        let mut targets = Vec::new();
+        for link in &self.links {
+            let snapshot = link.hub.snapshot();
+            if !self.state.shown.contains(&link.row.id)
+                || self.state.disconnected.contains(&link.row.id)
+                || !link.hub.same_account(profile, snapshot.generation)
+            {
+                continue;
+            }
+            let row = link.row.project(&snapshot).map_err(committed)?;
+            targets.push(
+                json!({"hostId":row["id"],"name":row["name"],"platform":row["platform"],
+                "availability":"online","selectable":true}),
+            );
+        }
+        Ok(targets)
+    }
+
+    pub(super) fn handoff_destination(&mut self, path: &Path, host: &str) -> ResultOf<Destination> {
+        let target = self.destination(host)?;
+        if !self.link(host)?.hub.same_account(path, target.generation) {
+            return Err("operation_restricted");
+        }
+        Ok(target)
+    }
+
     pub(super) fn tool_targets(&self) -> ResultOf<Vec<Value>> {
         self.links
             .iter()
@@ -266,6 +331,7 @@ impl Hosts {
             .retain(|id| links.iter().any(|link| link.row.id == *id));
         Ok(Self {
             ledger,
+            rd_watched: false,
             checking: false,
             check_at: 0,
             links,
@@ -327,6 +393,13 @@ impl Hosts {
                 | HubEvent::TerminalsRestarted { .. }
         ) && let Some(body) = self.snapshot(false)?
         {
+            if self.rd_watched {
+                services::notify(
+                    responses,
+                    "rd",
+                    vec![json!({"event":"hosts","hosts":self.rd_hosts()?})],
+                )?;
+            }
             services::notify(responses, "hosts", vec![body])?;
         }
         Ok(())
@@ -438,6 +511,24 @@ impl Drop for Hosts {
 }
 
 impl Local {
+    pub(super) fn rd_directory(
+        &mut self,
+        path: &Path,
+        resume: &mut Resume,
+    ) -> ResultOf<&mut Hosts> {
+        if self.hosts.is_none() {
+            self.hosts = Some(Hosts::open(
+                path,
+                &self.raw,
+                &mut resume.hosts,
+                &self.remote_ports,
+            )?);
+        }
+        let hosts = self.hosts.as_mut().ok_or("request_failed")?;
+        hosts.rd_watched = true;
+        Ok(hosts)
+    }
+
     pub(super) fn remote(
         &mut self,
         path: &Path,

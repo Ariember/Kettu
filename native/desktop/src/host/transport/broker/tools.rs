@@ -4,6 +4,7 @@ mod automation;
 mod bots;
 mod browser;
 mod hardware;
+pub(super) use hardware::driver_status;
 pub(super) mod management;
 mod memory;
 mod routine_changes;

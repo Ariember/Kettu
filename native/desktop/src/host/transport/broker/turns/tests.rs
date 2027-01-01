@@ -264,6 +264,7 @@ fn builtin_tool_round_trip_observes_live_grants_and_persists_the_plan() {
             epoch: 1,
             writer,
             live_start,
+            board_started: false,
             projection: Projection::new(&session, 1, 1, 0, false),
             length: 0,
             driver: Some(Driver {
@@ -274,6 +275,8 @@ fn builtin_tool_round_trip_observes_live_grants_and_persists_the_plan() {
             waiting: None,
             _media: Default::default(),
             stopped: false,
+            steering: None,
+            send_now: None,
             approvals: Default::default(),
             builtin: Some(builtin),
             job: None,
@@ -403,6 +406,7 @@ fn full_access_turns_accept_a_live_native_tool_endpoint() {
             text: "Check the plan".into(),
             files: vec![],
             images: vec![],
+            provider: None,
             mcp_servers: servers,
         };
         assert!(turn.supports(), "{agent} rejected the native MCP endpoint");

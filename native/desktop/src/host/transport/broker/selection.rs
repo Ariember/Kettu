@@ -4,13 +4,15 @@ use super::*;
 
 pub(super) struct Preview {
     pub request: Value,
-    agent: Value,
+    pub(super) agent: Value,
 }
 
 impl Preview {
     fn accepts(&self, id: usize, token: u32, project: &str, agent: &str) -> bool {
-        self.request["id"] == id && self.request["token"] == token
-            && self.request["project"] == project && self.request["agent"] == agent
+        self.request["id"] == id
+            && self.request["token"] == token
+            && self.request["project"] == project
+            && self.request["agent"] == agent
     }
 
     fn choose(&self, model: Option<&str>) -> ResultOf<Value> {
@@ -36,26 +38,49 @@ impl Local {
         workspace: &mut Workspace,
         command: &CommandLine,
     ) -> ResultOf<Value> {
-        let Request::CheckAgent { agent, token, project, preview, accept, model } = &command.request else {
+        let Request::CheckAgent {
+            agent,
+            token,
+            project,
+            preview,
+            accept,
+            model,
+        } = &command.request
+        else {
             return Err("invalid_request");
         };
         let id = command.id;
-        if resume.rows.get(&id.to_string()).is_some_and(|row| row["op"] == "open") {
+        if resume
+            .rows
+            .get(&id.to_string())
+            .is_some_and(|row| row["op"] == "open")
+        {
             return Err("invalid_session_id");
         }
         if !project.is_empty()
-            && !workspace.directory.available_projects(resume).iter().any(|(p,_)| p == project)
+            && !workspace
+                .directory
+                .available_projects(resume)
+                .iter()
+                .any(|(p, _)| p == project)
         {
             return Err("project_unavailable");
         }
-        let cached = self.agents.as_ref().and_then(|a| a["agents"].as_array())
+        let cached = self
+            .agents
+            .as_ref()
+            .and_then(|a| a["agents"].as_array())
             .and_then(|agents| agents.iter().find(|a| a["id"] == *agent))
             .ok_or("needs_host")?;
         let mut request = serde_json::to_value(command).map_err(|_| "invalid_request")?;
         let selection = if let Some(accepted) = accept {
             let Some(choice) = self.preview.as_ref() else {
                 // A preview made by a prior worker must be revalidated there.
-                return if resume.preview.is_some() { Err("needs_host") } else { Err("agent_unavailable") };
+                return if resume.preview.is_some() {
+                    Err("needs_host")
+                } else {
+                    Err("agent_unavailable")
+                };
             };
             if !choice.accepts(id, *accepted, project, agent) {
                 return Err("agent_unavailable");
@@ -73,7 +98,11 @@ impl Local {
                 (!project.is_empty()).then(|| Path::new(project)),
             )?
         } else if cached["state"] == "available" || cached["state"] == "unchecked" {
-            if *preview && !cached["models"].as_array().is_some_and(|choices| !choices.is_empty()) {
+            if *preview
+                && !cached["models"]
+                    .as_array()
+                    .is_some_and(|choices| !choices.is_empty())
+            {
                 return Err("needs_host");
             }
             cached.clone()
@@ -83,9 +112,16 @@ impl Local {
 
         if *preview {
             resume.preview = Some(request.clone());
-            self.preview = Some(Preview { request, agent: selection.clone() });
+            self.preview = Some(Preview {
+                request,
+                agent: selection.clone(),
+            });
         } else {
-            if resume.preview.as_ref().is_some_and(|value| value["id"] == id) {
+            if resume
+                .preview
+                .as_ref()
+                .is_some_and(|value| value["id"] == id)
+            {
                 resume.preview = None;
                 self.preview = None;
             }
@@ -108,11 +144,11 @@ mod tests {
             request: json!({"id":2,"token":8,"agent":"codex","project":"p"}),
             agent: json!({"models":[{"id":"m"}]}),
         };
-        assert!(pick.accepts(2,8,"p","codex"));
-        assert!(!pick.accepts(1,8,"p","codex"));
-        assert!(!pick.accepts(2,7,"p","codex"));
-        assert!(!pick.accepts(2,8,"q","codex"));
-        assert!(!pick.accepts(2,8,"p","antigravity"));
+        assert!(pick.accepts(2, 8, "p", "codex"));
+        assert!(!pick.accepts(1, 8, "p", "codex"));
+        assert!(!pick.accepts(2, 7, "p", "codex"));
+        assert!(!pick.accepts(2, 8, "q", "codex"));
+        assert!(!pick.accepts(2, 8, "p", "antigravity"));
         assert_eq!(pick.choose(None), Err("invalid_request"));
         assert_eq!(pick.choose(Some("other")), Err("agent_unavailable"));
         assert_eq!(pick.choose(Some("m")).unwrap()["model"], "m");

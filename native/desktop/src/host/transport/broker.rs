@@ -1,13 +1,32 @@
 //! One desktop connection survives any number of local sidecar lifetimes.
 //! Only the host thread touches the profile, SQLite, or the child pipes.
+mod access;
+mod admin;
+mod attachments;
 mod automation;
+mod board;
+mod bridge_install;
 mod browser;
 mod cloud;
+mod computer;
+mod devices;
+mod handoff;
+mod insights;
+mod linkpreview;
 mod listeners;
+mod migration;
+mod providers;
+mod publishing;
+mod rd;
 mod remote;
+mod roles;
 mod selection;
 mod services;
+mod sharing;
+mod sideagents;
+mod sidechat;
 mod tools;
+mod turn_edits;
 mod turns;
 mod webhooks;
 mod workspace;
@@ -193,6 +212,26 @@ struct Local {
     draft_agents: HashMap<usize, Value>,
     lengths: HashMap<usize, usize>,
     turns: turns::Turns,
+    access: access::State,
+    admin: admin::State,
+    attachments: attachments::State,
+    board: board::State,
+    board_live: board::live::LiveRegistry,
+    bridge_install: bridge_install::State,
+    computer: computer::State,
+    permissions: settings::permissions::Permissions,
+    devices: devices::State,
+    handoff: handoff::State,
+    insights: insights::State,
+    linkpreview: linkpreview::State,
+    migration: migration::State,
+    providers: providers::State,
+    publishing: publishing::State,
+    rd: rd::State,
+    sharing: sharing::State,
+    sideagents: sideagents::State,
+    sidechat: sidechat::State,
+    turn_edits: turn_edits::State,
     tool_state: tools::State,
     memories: kettu_host_core::desktop::memory::Journal,
     automation: automation::Automation,
@@ -266,6 +305,26 @@ impl Local {
             draft_agents: HashMap::new(),
             lengths: HashMap::new(),
             turns: turns::Turns::default(),
+            access: Default::default(),
+            admin: Default::default(),
+            attachments: Default::default(),
+            board: Default::default(),
+            board_live: Default::default(),
+            bridge_install: Default::default(),
+            computer: Default::default(),
+            permissions: Default::default(),
+            devices: Default::default(),
+            handoff: Default::default(),
+            insights: Default::default(),
+            linkpreview: Default::default(),
+            migration: Default::default(),
+            providers: Default::default(),
+            publishing: Default::default(),
+            rd: Default::default(),
+            sharing: Default::default(),
+            sideagents: Default::default(),
+            sidechat: Default::default(),
+            turn_edits: Default::default(),
             tool_state: tools::State::default(),
             memories: Default::default(),
             automation: Default::default(),
@@ -351,6 +410,49 @@ impl Local {
                 if *service == "account" && self.start_cloud_request(path, id, *token, data) {
                     return Some(vec![]);
                 }
+                if *service == "board" && self.start_board_sync(path, resume, id, *token, data) {
+                    return Some(vec![]);
+                }
+                if *service == "insights" && self.start_insight(path, resume, id, *token, data) {
+                    return Some(vec![]);
+                }
+                if *service == "sharing" && self.start_sharing_install(path, id, *token, data) {
+                    return Some(vec![]);
+                }
+                if *service == "providers" && self.start_provider_request(path, id, *token, data) {
+                    return Some(vec![]);
+                }
+                if *service == "settings" && self.start_publishing_request(path, id, *token, data) {
+                    return Some(vec![]);
+                }
+                if *service == "sideagents"
+                    && self.start_side_steer(path, resume, id, *token, data, inbox.responses)
+                {
+                    return Some(vec![]);
+                }
+                if *service == "queueundo"
+                    && self.start_steer(path, resume, id, *token, data, inbox.responses)
+                {
+                    return Some(vec![]);
+                }
+                let started = match *service {
+                    "migration" if data["action"] == "migration.scan" => {
+                        Some(self.start_scan(path, id, *token, data, inbox.responses))
+                    }
+                    "linkpreview" => Some(self.start_preview(path, resume, id, *token, data)),
+                    _ => None,
+                };
+                if let Some(started) = started {
+                    let Err(error) = started else {
+                        return Some(vec![]);
+                    };
+                    let frame =
+                        crate::host::services::Frame::local(id, service, *token, || Err(error))?;
+                    return Some(vec![Response {
+                        v: VERSION,
+                        update: Update::Service(frame),
+                    }]);
+                }
                 let frame =
                     crate::host::services::Frame::local(id, service, *token, || match *service {
                         "git" | "terminal" | "files" => {
@@ -417,6 +519,7 @@ impl Local {
                     .is_some_and(|row| row["epoch"] == *epoch)
                 {
                     self.tool_state.close_row(id, inbox.responses);
+                    self.detach_services(id);
                     workspace.bind(id, None);
                     self.worktrees.detach(id);
                     resume.rows.remove(&key);
@@ -456,8 +559,18 @@ impl Local {
                 .ok()?;
                 return self.replay(id, page);
             }
+            Request::SideAsk { .. }
+            | Request::SideStop { .. }
+            | Request::SideClear { .. }
+            | Request::SideUnqueue { .. } => {
+                return self.side_command(path, resume, command, inbox.responses);
+            }
             Request::Create { .. }
             | Request::Prompt { .. }
+            | Request::Queue { .. }
+            | Request::Unqueue { .. }
+            | Request::SendNow { .. }
+            | Request::Resume
             | Request::Cancel
             | Request::Choose { .. } => {
                 return self.turn_command(path, resume, command, workspace, inbox);
@@ -487,6 +600,9 @@ enum Next {
     RemoteReport(remote::Report),
     Star,
     Turn(u64),
+    QueueExpiry(usize, String),
+    Preview(linkpreview::Completion),
+    Scan(usize, u32, ResultOf<Value>),
     Tool(tools::Call),
     Webhook(webhooks::Call),
     Tick,
@@ -719,6 +835,7 @@ fn serve_profile(
                 }
             }
             let mut deferred = VecDeque::new();
+            services.resume_publishing(path, responses)?;
             while !requests.is_closed() {
                 let config = background::Loopback::from_profile(&services.raw)?;
                 if !handoff {
@@ -767,6 +884,23 @@ fn serve_profile(
                     emit(responses, response)?;
                     publish_agents = false;
                 }
+                services.poll_providers(path, responses)?;
+                services.poll_board(path, &resume, responses)?;
+                services.poll_insights(path, &resume, responses)?;
+                services.poll_sharing(path, responses)?;
+                services.sync_rd_settings();
+                if services
+                    .board_live
+                    .next_deadline_ms()
+                    .is_some_and(|when| when <= now_ms())
+                {
+                    services
+                        .board_live
+                        .sweep_all(&mut services.board, now_ms() as u64);
+                }
+                services.poll_publishing(path, responses, handoff)?;
+                services.poll_side(path, &resume, responses)?;
+                services.computer.settle(&services.turns, responses)?;
                 if !services.poll_cloud(path, responses, handoff)?
                     || (!handoff
                         && !services.poll_webhooks(path, &mut resume, &mut workspace, responses)?)
@@ -794,6 +928,15 @@ fn serve_profile(
                         && services.ssh_check.is_none()
                         && !services.hosts.as_ref().is_some_and(|hosts| hosts.checking)
                         && !services.cloud.busy()
+                        && !services.board.busy()
+                        && !services.providers.busy()
+                        && !services.migration.busy()
+                        && !services.insights.busy()
+                        && !services.sharing.busy()
+                        && services.linkpreview.pending == 0
+                        && !services.publishing.busy()
+                        && !services.sidechat.busy()
+                        && !services.rd.active()
                         && !services.webhooks.busy()
                     {
                         break;
@@ -814,7 +957,9 @@ fn serve_profile(
                     let wake = scheduled
                         .into_iter()
                         .chain(services.cloud.deadline().filter(|_| !handoff))
+                        .chain(services.publishing.deadline().filter(|_| !handoff))
                         .chain(services.webhooks.deadline())
+                        .chain(services.board_live.next_deadline_ms())
                         .chain(report_deadline)
                         .min();
                     let ports = if handoff { None } else { listeners.as_mut() };
@@ -867,6 +1012,18 @@ fn serve_profile(
                             }
                             continue;
                         }
+                        Next::Scan(id, token, result) => {
+                            services.finish_scan(id, token, result, responses)?;
+                            continue;
+                        }
+                        Next::Preview(done) => {
+                            services.finish_preview(done, &resume, responses)?;
+                            continue;
+                        }
+                        Next::QueueExpiry(id, handle) => {
+                            services.expire_queue(id, &handle, responses)?;
+                            continue;
+                        }
                         Next::Turn(generation) => {
                             services.turn_event(
                                 generation,
@@ -901,6 +1058,7 @@ fn serve_profile(
                     if data["action"] == "openLinked" && data["sessionId"].as_str().is_some_and(|id| services.turns.interactive_job(id)));
                 if handoff
                     && !linked
+                    && !matches!(&command.request, Request::Service {service:"migration",data,..} if data["action"]=="migration.cancelScan")
                     && !matches!(&command.request, Request::Service {service:"ssh",data,..}
                         if matches!(data["action"].as_str(), Some("claimSignIn"|"answerSignIn"|"cancelDraftProbe")))
                     && !matches!(&command.request, Request::Service {service:"settings",data,..}
@@ -908,9 +1066,10 @@ fn serve_profile(
                     && !matches!(
                         command.request,
                         Request::Service {
-                            service: "worktrees",
+                            service: "worktrees" | "rd" | "computer" | "sharing",
                             ..
-                        } | Request::Cancel
+                        } | Request::SideStop { .. }
+                            | Request::Cancel
                             | Request::Choose { .. }
                             | Request::Detach { .. }
                             | Request::Open { .. }
@@ -920,8 +1079,13 @@ fn serve_profile(
                     deferred.push_back(command);
                     continue;
                 }
+                let previous = resume.bound(command.id).map(str::to_owned);
                 match services.answer(&lock, &mut resume, &command, &mut workspace, &mut inbox) {
                     Some(replies) => {
+                        if previous.as_deref() != resume.bound(command.id) {
+                            services.detach_services(command.id);
+                            services.sync_device_rows(path, &resume, responses);
+                        }
                         for reply in replies {
                             emit(responses, reply)?;
                         }
@@ -939,9 +1103,11 @@ fn serve_profile(
                 }
             }
             services.cloud.close()?;
+            services.publishing.close()?;
             services.webhooks.shutdown(path)?;
             services.star.close();
             services.turns.shutdown()?;
+            services.board_live.shutdown(&mut services.board);
             resume.validate_browser_focus();
             if let Some(hosts) = services.hosts.take() {
                 if !requests.is_closed() && hosts.active() {

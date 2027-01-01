@@ -4,42 +4,330 @@ use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use kettu_host_core::desktop::runtime::builtin::android_snapshot;
 
+use std::collections::HashSet;
+#[cfg(test)]
+use std::sync::atomic::{AtomicBool, Ordering};
+
+struct CancelEntry {
+    id: u64,
+    serial: String,
+    row_id: usize,
+    session_id: Option<String>,
+    cancel_fn: Arc<dyn Fn() + Send + Sync>,
+}
+
+#[derive(Default)]
+struct LeasesInner {
+    active: HashMap<String, (terminal::Scope, Option<String>)>,
+    cancels: Vec<CancelEntry>,
+    next_cancel_id: u64,
+}
+
+pub(in super::super) struct CancelRegistration {
+    leases: Leases,
+    id: u64,
+}
+
+impl Drop for CancelRegistration {
+    fn drop(&mut self) {
+        if let Ok(mut inner) = self.leases.0.lock() {
+            inner.cancels.retain(|entry| entry.id != self.id);
+        }
+    }
+}
+
 #[derive(Default, Clone)]
-pub(in super::super) struct Leases(Arc<Mutex<HashMap<String, (terminal::Scope, Option<String>)>>>);
+pub(in super::super) struct Leases(Arc<Mutex<LeasesInner>>);
 
 impl Leases {
     pub(super) fn app(&self, id: &str, owner: &terminal::Scope) -> ResultOf<String> {
         self.0
             .lock()
             .map_err(|_| "device_busy")?
+            .active
             .get(id)
             .filter(|(scope, _)| scope == owner)
             .and_then(|(_, app)| app.clone())
             .ok_or("app_not_open")
     }
-    pub(in super::super) fn close_row(&self, id: usize) {
-        if let Ok(mut active) = self.0.lock() {
-            active.retain(|_, (scope, _)| scope.id != id);
+
+    pub(super) fn track_cancel(
+        &self,
+        serial: &str,
+        owner: &terminal::Scope,
+        token: &CancelToken,
+    ) -> CancelRegistration {
+        let token = token.clone();
+        self.track_cancel_with(
+            serial,
+            owner.id,
+            owner.session.as_deref(),
+            Arc::new(move || token.cancel()),
+        )
+    }
+
+    fn track_cancel_with(
+        &self,
+        serial: &str,
+        row_id: usize,
+        session_id: Option<&str>,
+        cancel_fn: Arc<dyn Fn() + Send + Sync>,
+    ) -> CancelRegistration {
+        let id = if let Ok(mut inner) = self.0.lock() {
+            inner.next_cancel_id = inner.next_cancel_id.wrapping_add(1);
+            let id = inner.next_cancel_id;
+            inner.cancels.push(CancelEntry {
+                id,
+                serial: serial.to_owned(),
+                row_id,
+                session_id: session_id.map(str::to_owned),
+                cancel_fn,
+            });
+            id
+        } else {
+            0
+        };
+        CancelRegistration {
+            leases: self.clone(),
+            id,
         }
     }
 
+    pub(in super::super) fn close_row(&self, id: usize) {
+        let mut to_cancel = Vec::new();
+        if let Ok(mut inner) = self.0.lock() {
+            inner.active.retain(|_, (scope, _)| scope.id != id);
+            let mut idx = 0;
+            while idx < inner.cancels.len() {
+                if inner.cancels[idx].row_id == id {
+                    to_cancel.push(inner.cancels.swap_remove(idx).cancel_fn);
+                } else {
+                    idx += 1;
+                }
+            }
+        }
+        for cancel in to_cancel {
+            cancel();
+        }
+    }
+
+    pub(in super::super) fn revoke(&self, session_id: Option<&str>, serial: &str) -> bool {
+        let mut changed = false;
+        let mut to_cancel = Vec::new();
+        if let Ok(mut inner) = self.0.lock() {
+            let remove_active = inner.active.get(serial).is_some_and(|(scope, _)| {
+                session_id.is_none_or(|sid| scope.session.as_deref() == Some(sid))
+            });
+            if remove_active {
+                inner.active.remove(serial);
+                changed = true;
+            }
+            let mut idx = 0;
+            while idx < inner.cancels.len() {
+                let matches = inner.cancels[idx].serial == serial
+                    && session_id
+                        .is_none_or(|sid| inner.cancels[idx].session_id.as_deref() == Some(sid));
+                if matches {
+                    to_cancel.push(inner.cancels.swap_remove(idx).cancel_fn);
+                    changed = true;
+                } else {
+                    idx += 1;
+                }
+            }
+        }
+        for cancel in to_cancel {
+            cancel();
+        }
+        changed
+    }
+
+    pub(in super::super) fn revoke_others(&self, keep_session_id: &str, serial: &str) -> bool {
+        let mut changed = false;
+        let mut to_cancel = Vec::new();
+        if let Ok(mut inner) = self.0.lock() {
+            let remove_active = inner
+                .active
+                .get(serial)
+                .is_some_and(|(scope, _)| scope.session.as_deref() != Some(keep_session_id));
+            if remove_active {
+                inner.active.remove(serial);
+                changed = true;
+            }
+            let mut idx = 0;
+            while idx < inner.cancels.len() {
+                let matches = inner.cancels[idx].serial == serial
+                    && inner.cancels[idx].session_id.as_deref() != Some(keep_session_id);
+                if matches {
+                    to_cancel.push(inner.cancels.swap_remove(idx).cancel_fn);
+                    changed = true;
+                } else {
+                    idx += 1;
+                }
+            }
+        }
+        for cancel in to_cancel {
+            cancel();
+        }
+        changed
+    }
+
+    pub(in super::super) fn sync_rows(
+        &self,
+        bound_rows: &HashMap<usize, String>,
+        live_sessions: &HashSet<String>,
+        ended_sessions: &HashSet<String>,
+    ) {
+        let mut to_cancel = Vec::new();
+        if let Ok(mut inner) = self.0.lock() {
+            let is_valid = |row_id: usize, session_id: Option<&str>| -> bool {
+                let Some(sid) = session_id else {
+                    return false;
+                };
+                !ended_sessions.contains(sid)
+                    && live_sessions.contains(sid)
+                    && bound_rows.get(&row_id).map(String::as_str) == Some(sid)
+            };
+            inner
+                .active
+                .retain(|_, (scope, _)| is_valid(scope.id, scope.session.as_deref()));
+            let mut idx = 0;
+            while idx < inner.cancels.len() {
+                if !is_valid(
+                    inner.cancels[idx].row_id,
+                    inner.cancels[idx].session_id.as_deref(),
+                ) {
+                    to_cancel.push(inner.cancels.swap_remove(idx).cancel_fn);
+                } else {
+                    idx += 1;
+                }
+            }
+        }
+        for cancel in to_cancel {
+            cancel();
+        }
+    }
+
+    fn check_available(&self, id: &str, owner: &terminal::Scope) -> ResultOf<()> {
+        let inner = self.0.lock().map_err(|_| "device_busy")?;
+        if inner
+            .active
+            .get(id)
+            .is_some_and(|(other, _)| other != owner)
+        {
+            return Err("device_busy");
+        }
+        Ok(())
+    }
+
+    fn claim(
+        &self,
+        id: &str,
+        owner: &terminal::Scope,
+        control: &devices::AgentControl,
+    ) -> ResultOf<()> {
+        let mut inner = self.0.lock().map_err(|_| "device_busy")?;
+        // Serialize the last ownership check with local revocation. Once the
+        // manager removes a lease no late worker may recreate a local copy.
+        if !control.still_owned() {
+            return Err(control.map_error("cancelled"));
+        }
+        if inner
+            .active
+            .get(id)
+            .is_some_and(|(other, _)| other != owner)
+        {
+            return Err("device_busy");
+        }
+        inner
+            .active
+            .entry(id.to_owned())
+            .or_insert_with(|| (owner.clone(), None));
+        Ok(())
+    }
+
+    fn release(&self, id: &str, owner: &terminal::Scope) -> ResultOf<bool> {
+        let mut inner = self.0.lock().map_err(|_| "device_busy")?;
+        if inner
+            .active
+            .get(id)
+            .is_some_and(|(other, _)| other != owner)
+        {
+            return Err("device_busy");
+        }
+        Ok(inner.active.remove(id).is_some())
+    }
+
     fn check(&self, id: &str, owner: &terminal::Scope, name: &str) -> ResultOf<()> {
-        let mut active = self.0.lock().map_err(|_| "device_busy")?;
-        if active.get(id).is_some_and(|(other, _)| other != owner) {
+        let mut inner = self.0.lock().map_err(|_| "device_busy")?;
+        if inner
+            .active
+            .get(id)
+            .is_some_and(|(other, _)| other != owner)
+        {
             return Err("device_busy");
         }
         match name {
             "device_open" => {
-                active
+                inner
+                    .active
                     .entry(id.to_owned())
                     .or_insert_with(|| (owner.clone(), None));
             }
             "device_close" => {
-                active.remove(id).ok_or("device_not_open")?;
+                inner.active.remove(id).ok_or("device_not_open")?;
             }
             _ => (),
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(in super::super) fn claim_for_test(
+        &self,
+        row_id: usize,
+        session_id: &str,
+        serial: &str,
+        app: Option<&str>,
+    ) {
+        if let Ok(mut inner) = self.0.lock() {
+            inner.active.insert(
+                serial.to_owned(),
+                (
+                    terminal::Scope {
+                        id: row_id,
+                        session: Some(session_id.to_owned()),
+                        project: "project".into(),
+                        base: "project".into(),
+                    },
+                    app.map(str::to_owned),
+                ),
+            );
+        }
+    }
+
+    #[cfg(test)]
+    pub(in super::super) fn has_lease(&self, serial: &str, session_id: Option<&str>) -> bool {
+        self.0.lock().ok().is_some_and(|inner| {
+            inner.active.get(serial).is_some_and(|(scope, _)| {
+                session_id.is_none_or(|sid| scope.session.as_deref() == Some(sid))
+            })
+        })
+    }
+
+    #[cfg(test)]
+    pub(in super::super) fn track_cancel_flag(
+        &self,
+        serial: &str,
+        row_id: usize,
+        session_id: Option<&str>,
+        flag: Arc<AtomicBool>,
+    ) -> CancelRegistration {
+        self.track_cancel_with(
+            serial,
+            row_id,
+            session_id,
+            Arc::new(move || flag.store(true, Ordering::Release)),
+        )
     }
 }
 
@@ -567,20 +855,55 @@ pub(super) fn run(
     cancel: &CancelToken,
     leases: Leases,
     owner: terminal::Scope,
+    control: Option<devices::AgentControl>,
 ) -> ResultOf<Value> {
-    if cancel.is_cancelled() {
+    if let Some(ctrl) = control.as_ref() {
+        ctrl.check_active()?;
+    } else if cancel.is_cancelled() {
         return Err("cancelled");
     }
     if name == "device_close" {
-        leases.check(id, &owner, name)?;
+        if let Some(ctrl) = control.as_ref() {
+            ctrl.begin_action(true)?;
+        }
+        let released_local = leases.release(id, &owner)?;
+        let released_manager = match control.as_ref() {
+            Some(ctrl) => ctrl.release_lease()?,
+            None => false,
+        };
+        if !released_local && !released_manager {
+            return Err("device_not_open");
+        }
         return result(Ok(json!({"deviceId":args["deviceId"],"released":true})))
             .map_err(|_| "invalid_result");
     }
     let exe = adb(&owner)?;
-    connected(&|| command(&exe), name, args, id, cancel, leases, owner)
+    connected_with_control(
+        &|| command(&exe),
+        name,
+        args,
+        id,
+        cancel,
+        leases,
+        owner,
+        control,
+    )
 }
 
 pub(super) fn connected(
+    exe: Adb<'_>,
+    name: &str,
+    args: Value,
+    id: &str,
+    cancel: &CancelToken,
+    leases: Leases,
+    owner: terminal::Scope,
+) -> ResultOf<Value> {
+    connected_with_control(exe, name, args, id, cancel, leases, owner, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn connected_with_control(
     exe: Adb<'_>,
     name: &str,
     mut args: Value,
@@ -588,8 +911,16 @@ pub(super) fn connected(
     cancel: &CancelToken,
     leases: Leases,
     owner: terminal::Scope,
+    control: Option<devices::AgentControl>,
 ) -> ResultOf<Value> {
-    let rows = devices(&call(exe, "", &["devices", "-l"], cancel)?)?;
+    let map_err = |err: &'static str| match control.as_ref() {
+        Some(ctrl) => ctrl.map_error(err),
+        None => err,
+    };
+    if let Some(ctrl) = control.as_ref() {
+        ctrl.begin_action(true)?;
+    }
+    let rows = devices(&call(exe, "", &["devices", "-l"], cancel).map_err(map_err)?)?;
     if name == "device_list" {
         return result(Ok(json!({"devices":rows,"platform":"android"})))
             .map_err(|_| "invalid_result");
@@ -600,10 +931,18 @@ pub(super) fn connected(
     {
         return Err("device_unavailable");
     }
-    if cancel.is_cancelled() {
+    if let Some(ctrl) = control.as_ref() {
+        ctrl.check_active()?;
+    } else if cancel.is_cancelled() {
         return Err("cancelled");
     }
-    leases.check(id, &owner, name)?;
+    if let Some(ctrl) = control.as_ref() {
+        leases.check_available(id, &owner)?;
+        ctrl.claim_lease()?;
+        leases.claim(id, &owner, ctrl)?;
+    } else {
+        leases.check(id, &owner, name)?;
+    }
     if name == "device_open" {
         return result(Ok(json!({"deviceId":args["deviceId"],"claimed":true})))
             .map_err(|_| "invalid_result");
@@ -613,17 +952,24 @@ pub(super) fn connected(
             &owner.project,
             args["path"].as_str().ok_or("invalid_request")?,
         )?;
+        if let Some(ctrl) = control.as_ref() {
+            ctrl.check_active()?;
+        }
         let output = call(
             exe,
             id,
             &["install", "-R", path.to_str().ok_or("invalid_request")?],
             cancel,
-        )?;
+        )
+        .map_err(map_err)?;
         if !String::from_utf8_lossy(&output)
             .lines()
             .any(|l| l.trim() == "Success")
         {
             return Err("device_action_failed");
+        }
+        if let Some(ctrl) = control.as_ref() {
+            ctrl.emit_act(None);
         }
         return result(Ok(json!({"deviceId":args["deviceId"],"installed":true})))
             .map_err(|_| "invalid_result");
@@ -633,7 +979,7 @@ pub(super) fn connected(
         if args["app"] != app {
             return Err("conflict");
         }
-        let output = call(exe, id, &["shell", "pidof", &app], cancel)?;
+        let output = call(exe, id, &["shell", "pidof", &app], cancel).map_err(map_err)?;
         let pid = std::str::from_utf8(&output)
             .map_err(|_| "invalid_result")?
             .trim()
@@ -647,8 +993,9 @@ pub(super) fn connected(
             id,
             &["logcat", "-d", &format!("--pid={pid}"), "-t", &lines],
             cancel,
-        )?;
-        if call(exe, id, &["shell", "pidof", &app], cancel)? != output {
+        )
+        .map_err(map_err)?;
+        if call(exe, id, &["shell", "pidof", &app], cancel).map_err(map_err)? != output {
             return Err("app_not_open");
         }
         let text = std::str::from_utf8(&logs).map_err(|_| "invalid_result")?;
@@ -656,17 +1003,29 @@ pub(super) fn connected(
             return Err("response_too_large");
         }
         let logs = kettu_host_core::desktop::runtime::builtin::redact_tool_text(text);
+        if let Some(ctrl) = control.as_ref() {
+            ctrl.check_active()?;
+        }
         return result(Ok(json!({"app":app,"logs":logs}))).map_err(|_| "invalid_result");
     }
     if matches!(name, "device_snapshot" | "device_type" | "device_fill")
         || name == "device_tap" && args.get("ref").is_some()
     {
-        let nodes = screen(exe, id, cancel)?;
+        let nodes = screen(exe, id, cancel).map_err(map_err)?;
         if name == "device_fill" {
-            return fill(exe, id, cancel, &args, &nodes)
-                .and_then(|value| result(Ok(value)).map_err(|_| "invalid_result"));
+            if let Some(ctrl) = control.as_ref() {
+                ctrl.check_active()?;
+            }
+            let value = fill(exe, id, cancel, &args, &nodes).map_err(map_err)?;
+            if let Some(ctrl) = control.as_ref() {
+                ctrl.emit_act(None);
+            }
+            return result(Ok(value)).map_err(|_| "invalid_result");
         }
         if name == "device_snapshot" {
+            if let Some(ctrl) = control.as_ref() {
+                ctrl.check_active()?;
+            }
             return result(Ok(json!({"deviceId":args["deviceId"],"elements":nodes})))
                 .map_err(|_| "invalid_result");
         }
@@ -693,7 +1052,10 @@ pub(super) fn connected(
         }
     }
     if name == "device_screenshot" {
-        let bytes = call(exe, id, &["exec-out", "screencap", "-p"], cancel)?;
+        let bytes = call(exe, id, &["exec-out", "screencap", "-p"], cancel).map_err(map_err)?;
+        if let Some(ctrl) = control.as_ref() {
+            ctrl.check_active()?;
+        }
         if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") || !bytes.ends_with(b"IEND\xaeB\x60\x82") {
             return Err("invalid_result");
         }
@@ -702,7 +1064,7 @@ pub(super) fn connected(
         );
     }
     let size = if name == "device_scroll" {
-        let bytes = call(exe, id, &["shell", "wm", "size"], cancel)?;
+        let bytes = call(exe, id, &["shell", "wm", "size"], cancel).map_err(map_err)?;
         let value = std::str::from_utf8(&bytes).map_err(|_| "invalid_result")?;
         let (w, h) = value
             .split_ascii_whitespace()
@@ -717,8 +1079,11 @@ pub(super) fn connected(
         None
     };
     let words = action(name, &args, size)?;
+    if let Some(ctrl) = control.as_ref() {
+        ctrl.check_active()?;
+    }
     let params: Vec<_> = words.iter().map(String::as_str).collect();
-    let output = call(exe, id, &params, cancel)?;
+    let output = call(exe, id, &params, cancel).map_err(map_err)?;
     let text = String::from_utf8(output).map_err(|_| "invalid_result")?;
     if text.lines().any(|line| {
         line.contains("Error:") || line.contains("Exception") || line.contains("Permission denied")
@@ -728,18 +1093,29 @@ pub(super) fn connected(
     {
         return Err("device_action_failed");
     }
-    if matches!(name, "device_launch_app" | "device_terminate_app") && !cancel.is_cancelled() {
-        let mut active = leases.0.lock().map_err(|_| "device_busy")?;
+    if matches!(name, "device_launch_app" | "device_terminate_app") {
+        let mut inner = leases.0.lock().map_err(|_| "device_busy")?;
+        if cancel.is_cancelled() || control.as_ref().is_some_and(|ctrl| !ctrl.still_owned()) {
+            return Err(map_err("cancelled"));
+        }
         if name == "device_launch_app" {
-            active.insert(
+            inner.active.insert(
                 id.to_owned(),
                 (owner, args["app"].as_str().map(str::to_owned)),
             );
-        } else if let Some((_, app)) = active.get_mut(id)
+        } else if let Some((_, app)) = inner.active.get_mut(id)
             && app.as_deref() == args["app"].as_str()
         {
             *app = None
         }
+    }
+    if let Some(ctrl) = control.as_ref() {
+        let point = if name == "device_tap" {
+            args["x"].as_f64().zip(args["y"].as_f64())
+        } else {
+            None
+        };
+        ctrl.emit_act(point);
     }
     result(Ok(json!({"deviceId":args["deviceId"],"applied":true}))).map_err(|_| "invalid_result")
 }
@@ -913,5 +1289,77 @@ mod tests {
             .join(" "),
             "shell input swipe 540 1440 540 480 300"
         );
+    }
+
+    #[test]
+    fn device_leases_revoke_forget_move_and_row_sync_cancel_and_clear_state() {
+        let leases = Leases::default();
+        let a = terminal::Scope {
+            id: 1,
+            session: Some("sess-a".into()),
+            project: "project".into(),
+            base: "project".into(),
+        };
+        let b = terminal::Scope {
+            id: 2,
+            session: Some("sess-b".into()),
+            ..a.clone()
+        };
+        leases.claim_for_test(1, "sess-a", "emulator-5554", Some("com.example.a"));
+        leases.claim_for_test(2, "sess-b", "emulator-5556", Some("com.example.b"));
+
+        let flag_a = Arc::new(AtomicBool::new(false));
+        let flag_b = Arc::new(AtomicBool::new(false));
+        let _reg_a = leases.track_cancel_flag("emulator-5554", 1, Some("sess-a"), flag_a.clone());
+        let _reg_b = leases.track_cancel_flag("emulator-5556", 2, Some("sess-b"), flag_b.clone());
+
+        // Session-scoped revoke stops only the matching session's lease and cancels its call.
+        assert!(!leases.revoke(Some("sess-b"), "emulator-5554"));
+        assert!(!flag_a.load(Ordering::Acquire));
+        assert!(leases.has_lease("emulator-5554", Some("sess-a")));
+
+        assert!(leases.revoke(Some("sess-a"), "emulator-5554"));
+        assert!(flag_a.load(Ordering::Acquire));
+        assert!(!flag_b.load(Ordering::Acquire));
+        assert!(!leases.has_lease("emulator-5554", None));
+        assert_eq!(leases.app("emulator-5554", &a), Err("app_not_open"));
+        assert_eq!(leases.app("emulator-5556", &b).unwrap(), "com.example.b");
+
+        // Forget (session_id = None) stops any session's lease and cancels its active call.
+        assert!(leases.revoke(None, "emulator-5556"));
+        assert!(flag_b.load(Ordering::Acquire));
+        assert!(!leases.has_lease("emulator-5556", None));
+        assert_eq!(leases.app("emulator-5556", &b), Err("app_not_open"));
+
+        // Move (revoke_others) drops prior session while keeping new owner.
+        leases.claim_for_test(1, "sess-a", "emulator-5554", Some("com.example.a"));
+        let move_flag = Arc::new(AtomicBool::new(false));
+        let _reg_move =
+            leases.track_cancel_flag("emulator-5554", 1, Some("sess-a"), move_flag.clone());
+        assert!(leases.revoke_others("sess-b", "emulator-5554"));
+        assert!(move_flag.load(Ordering::Acquire));
+        assert!(!leases.has_lease("emulator-5554", Some("sess-a")));
+
+        // Row sync clears leases and cancels tokens for rebound or ended rows.
+        leases.claim_for_test(1, "sess-a", "emulator-5554", None);
+        leases.claim_for_test(2, "sess-b", "emulator-5556", None);
+        let sync_flag_a = Arc::new(AtomicBool::new(false));
+        let sync_flag_b = Arc::new(AtomicBool::new(false));
+        let _reg_sa =
+            leases.track_cancel_flag("emulator-5554", 1, Some("sess-a"), sync_flag_a.clone());
+        let _reg_sb =
+            leases.track_cancel_flag("emulator-5556", 2, Some("sess-b"), sync_flag_b.clone());
+        let mut bound = HashMap::new();
+        bound.insert(1, "sess-other".to_owned());
+        bound.insert(2, "sess-b".to_owned());
+        let live: HashSet<String> = ["sess-b".to_owned(), "sess-other".to_owned()]
+            .into_iter()
+            .collect();
+        let ended: HashSet<String> = ["sess-a".to_owned()].into_iter().collect();
+        leases.sync_rows(&bound, &live, &ended);
+        assert!(sync_flag_a.load(Ordering::Acquire));
+        assert!(!sync_flag_b.load(Ordering::Acquire));
+        assert!(!leases.has_lease("emulator-5554", None));
+        assert!(leases.has_lease("emulator-5556", Some("sess-b")));
     }
 }

@@ -12,6 +12,7 @@ pub(in super::super) struct Direct {
     web: Option<Arc<WebRoot>>,
     interfaces: Vec<Interface>,
     pub(in super::super) status: Option<Value>,
+    sharing: Option<SharingResume>,
     accepted: Vec<Accepted>,
     running: Option<Running>,
 }
@@ -47,6 +48,14 @@ struct Accepted {
 pub(in super::super) struct Handoff {
     port: u16,
     connections: Vec<ConnectionInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sharing: Option<SharingResume>,
+}
+
+#[derive(Serialize)]
+struct SharingResume {
+    revision: u64,
+    sha256: String,
 }
 
 #[derive(Serialize)]
@@ -100,6 +109,7 @@ impl Direct {
             interfaces,
             web: None,
             status: None,
+            sharing: None,
             accepted: Vec::new(),
             running: None,
         }))
@@ -116,6 +126,23 @@ impl Direct {
 
     pub(in super::super) fn bound_port(&self) -> u16 {
         self.plan.port
+    }
+
+    pub(in super::super) fn sharing_revision(
+        &mut self,
+        revision: u64,
+        verified_start: Option<&str>,
+    ) {
+        if let Some(sha256) = verified_start {
+            self.sharing = Some(SharingResume {
+                revision,
+                sha256: sha256.into(),
+            });
+        } else if let Some(transfer) = &mut self.sharing {
+            // A later stop or status can overtake a pending transfer. Invalidate
+            // the old confirmation even if a worker has not started yet.
+            transfer.revision = revision;
+        }
     }
 
     pub(in super::super) fn start(&mut self, wake: Sender<Next>) -> ResultOf<()> {
@@ -216,6 +243,7 @@ impl Direct {
         Ok(Handoff {
             port: self.plan.port,
             connections,
+            sharing: self.sharing,
         })
     }
 }

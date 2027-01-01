@@ -360,6 +360,66 @@ impl Tabs {
 }
 
 impl State {
+    pub(in super::super) fn revoke_device_lease(
+        &self,
+        session_id: Option<&str>,
+        serial: &str,
+    ) -> bool {
+        self.devices.revoke(session_id, serial)
+    }
+
+    pub(in super::super) fn revoke_other_device_leases(
+        &self,
+        keep_session_id: &str,
+        serial: &str,
+    ) -> bool {
+        self.devices.revoke_others(keep_session_id, serial)
+    }
+
+    pub(in super::super) fn sync_device_rows(
+        &self,
+        bound_rows: &HashMap<usize, String>,
+        live_sessions: &std::collections::HashSet<String>,
+        ended_sessions: &std::collections::HashSet<String>,
+    ) {
+        self.devices
+            .sync_rows(bound_rows, live_sessions, ended_sessions);
+    }
+
+    #[cfg(test)]
+    pub(in super::super) fn claim_device_for_test(
+        &self,
+        row_id: usize,
+        session_id: &str,
+        serial: &str,
+        app: Option<&str>,
+    ) {
+        self.devices.claim_for_test(row_id, session_id, serial, app);
+    }
+
+    #[cfg(test)]
+    pub(in super::super) fn has_device_lease(
+        &self,
+        serial: &str,
+        session_id: Option<&str>,
+    ) -> bool {
+        self.devices.has_lease(serial, session_id)
+    }
+
+    #[cfg(test)]
+    pub(in super::super) fn track_device_cancel_for_test(
+        &self,
+        serial: &str,
+        row_id: usize,
+        session_id: Option<&str>,
+        flag: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Box<dyn std::any::Any> {
+        Box::new(
+            self.devices
+                .track_cancel_flag(serial, row_id, session_id, flag),
+        )
+    }
+
     pub(in super::super) fn browser_reply(
         &mut self,
         id: usize,

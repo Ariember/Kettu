@@ -1,6 +1,9 @@
 //! The profile owner is the only thread that commits transcripts. A child may
 //! stream on its own thread, but it cannot write the index or publish UI rows.
 mod approvals;
+mod edits;
+mod handoff;
+pub(super) use edits::steer_reply;
 mod jobs;
 mod launch;
 mod memory;
@@ -40,7 +43,12 @@ struct Driver {
 }
 
 impl Driver {
-    fn spawn(turn: Turn, wake: Sender<Next>, generation: u64) -> ResultOf<Self> {
+    fn spawn(
+        turn: Turn,
+        wake: Sender<Next>,
+        generation: u64,
+        previous: Option<String>,
+    ) -> ResultOf<Self> {
         let (controls, input) = mpsc::channel();
         // Bound outstanding agent data even if the broker is finishing a disk
         // operation. Only a small, generation-tagged signal goes on the queue.
@@ -54,7 +62,9 @@ impl Driver {
                         .map_err(|_| DISCONNECTED)
                 };
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    turn.drive(input, |event| publish(Change::Event(event)))
+                    turn.drive_after(previous.as_deref(), input, |event| {
+                        publish(Change::Event(event))
+                    })
                 }))
                 .unwrap_or(Err("agent_disconnected"));
                 let _ = publish(Change::End(result));
@@ -89,12 +99,15 @@ struct Active {
     writer: Writer,
     projection: Projection,
     live_start: i64,
+    board_started: bool,
     length: usize,
     driver: Option<Driver>,
     waiting: Option<(String, Turn)>,
     // The driver may read a materialized image until its process exits.
     _media: runtime::attachments::Attachments,
     stopped: bool,
+    steering: Option<edits::Steering>,
+    send_now: Option<String>,
     approvals: approvals::Pending,
     builtin: Option<runtime::builtin::BuiltinMcpServer>,
     job: Option<jobs::Progress>,
@@ -233,13 +246,17 @@ fn failure(command: &CommandLine, reason: &'static str) -> ResultOf<Response> {
         Request::Cancel => ("cancel", None, None),
         Request::Choose { entry, .. } => ("choose", None, Some(entry)),
         Request::Resume => ("resume", None, None),
+        Request::Queue { .. } => ("queue", None, None),
+        Request::Unqueue { entry } => ("unqueue", None, Some(entry)),
+        Request::SendNow { entry } => ("sendnow", None, Some(entry)),
         Request::Open { epoch, .. } => ("open", Some(*epoch), None),
         Request::Page => ("page", None, None),
         _ => ("prompt", None, None),
     };
     serde_json::from_value(json!({
         "v":VERSION, "op":"failure", "action":action, "id":command.id,
-        "epoch":epoch,"entry":entry,"error":reason
+        "epoch":epoch,"entry":entry,"error":reason,
+        "token":match &command.request {Request::Queue{token,..}=>Some(*token),_=>None}
     }))
     .map_err(|_| "snapshot_failed")
 }
@@ -283,7 +300,7 @@ impl Turns {
         }
         // Recovered entries belong to the already projected prefix. Only
         // the new user message and subsequent events form the live suffix.
-        changed.retain(|item| item["kind"] == "user");
+        changed.retain(|item| matches!(item["kind"].as_str(), Some("user" | "takeover")));
         let mut active = Active {
             session: session.to_owned(),
             id,
@@ -291,10 +308,13 @@ impl Turns {
             writer,
             length: base,
             live_start,
+            board_started: false,
             projection: Projection::new(session, id, epoch, base, more),
             driver: None,
             waiting: None,
             stopped: false,
+            steering: None,
+            send_now: None,
             approvals: Default::default(),
             _media: media,
             builtin,
@@ -310,7 +330,12 @@ impl Turns {
         if let Some(folder) = waiting {
             active.waiting = Some((folder, turn));
         } else {
-            match Driver::spawn(turn, self.wake.clone(), generation) {
+            match Driver::spawn(
+                turn,
+                self.wake.clone(),
+                generation,
+                active.writer.previous_turn.clone(),
+            ) {
                 Ok(driver) => active.driver = Some(driver),
                 Err(error) => {
                     active.finish(Err(error), resume, responses)?;
@@ -379,6 +404,16 @@ impl Turns {
         !self.running.is_empty()
     }
 
+    pub(super) fn cancel_session(&mut self, session: &str) -> ResultOf<()> {
+        let active = self
+            .running
+            .values_mut()
+            .find(|a| a.session == session)
+            .ok_or("not_found")?;
+        active.stop();
+        Ok(())
+    }
+
     pub(super) fn owns(&self, session: &str) -> bool {
         self.running.values().any(|a| a.session == session)
     }
@@ -430,6 +465,17 @@ impl Local {
         workspace: &mut Workspace,
         inbox: &mut Inbox,
     ) -> ResultOf<()> {
+        if matches!(
+            command.request,
+            Request::Queue { .. }
+                | Request::Unqueue { .. }
+                | Request::SendNow { .. }
+                | Request::Resume
+        ) {
+            return self
+                .queue_command(path, resume, command, inbox.responses)
+                .map_err(committed);
+        }
         if matches!(command.request, Request::Open { .. } | Request::Page) {
             return self
                 .reopen_turn(path, resume, command, workspace, inbox.responses)
@@ -559,6 +605,9 @@ impl Local {
             return Ok(());
         };
         let outcome = match driver.changes.try_recv() {
+            Ok(Change::Event(runtime::Event::SteerResult(accepted))) => {
+                return active.finish_steer(path, resume, responses, accepted);
+            }
             Ok(Change::Event(event)) => {
                 if matches!(&event, runtime::Event::Permission { request, .. } if request.trim().starts_with(approvals::PREFIX))
                 {
@@ -587,6 +636,42 @@ impl Local {
                         workspace,
                         responses,
                     );
+                }
+                if matches!(
+                    &event,
+                    runtime::Event::Session(_) | runtime::Event::BoardUpdate(_)
+                ) && kettu_host_core::desktop::board::live::is_acp_agy_agent(
+                    &active.writer.agent,
+                ) {
+                    let now = now_ms() as u64;
+                    if !active.board_started {
+                        self.board_live.on_turn_started(
+                            &mut self.board,
+                            &active.session,
+                            &active.writer.agent,
+                            active.writer.resume.as_deref(),
+                            now,
+                        );
+                        active.board_started = true;
+                    }
+                    if let runtime::Event::BoardUpdate(update) = &event {
+                        self.board_live.observe_acp_update(
+                            &mut self.board,
+                            &active.session,
+                            &active.writer.agent,
+                            update,
+                            true,
+                            now,
+                        );
+                    } else {
+                        self.board_live.observe_runtime_event(
+                            &mut self.board,
+                            &active.session,
+                            &active.writer.agent,
+                            &event,
+                            now,
+                        );
+                    }
                 }
                 if let Some(job) = &mut active.job {
                     job.record(&event);
@@ -622,12 +707,24 @@ impl Local {
         let Some(mut active) = self.turns.running.remove(&generation) else {
             return Ok(());
         };
+        self.sync_device_rows(path, resume, responses);
         let outcome = if active.stopped {
             Ok(Outcome::Cancelled)
         } else {
             outcome
         };
         let completed = outcome == Ok(Outcome::Completed);
+        if active.board_started {
+            self.board_live.on_turn_ended(
+                &mut self.board,
+                &active.session,
+                !completed,
+                now_ms() as u64,
+            );
+            active
+                .writer
+                .background_tasks(self.board.merged_tasks(&active.session, None));
+        }
         let result = match outcome {
             Ok(Outcome::Completed) => Ok(()),
             Ok(Outcome::Cancelled) => Err("cancelled"),
@@ -643,10 +740,26 @@ impl Local {
                 linked.stop();
             }
         }
+        active.finish_steer(path, resume, responses, false)?;
+        let changed_controls = active.writer.has_pending_controls();
         active.finish(outcome, resume, responses)?;
+        self.insights
+            .notify_stale(&active.session, true, true, responses)?;
         // Completion may immediately start the next turn on this binding.
         if active.bound(resume) {
             self.lengths.insert(active.id, active.length);
+            if changed_controls && active.job.is_none() {
+                self.refresh_edit(path, resume, active.id, responses)?;
+            }
+            if active.job.is_none() && (completed || active.send_now.is_some()) {
+                self.advance_queue(
+                    path,
+                    resume,
+                    active.id,
+                    active.send_now.as_deref(),
+                    responses,
+                )?;
+            }
         }
         if let Some(job) = active.job.take() {
             let result = result.and_then(|_| job.output());
@@ -711,7 +824,12 @@ impl Local {
         };
         let (_, turn) = active.waiting.take().ok_or("request_failed")?;
         let error = if ready {
-            match Driver::spawn(turn, self.turns.wake.clone(), generation) {
+            match Driver::spawn(
+                turn,
+                self.turns.wake.clone(),
+                generation,
+                active.writer.previous_turn.clone(),
+            ) {
                 Ok(driver) => {
                     active.driver = Some(driver);
                     return Ok(());

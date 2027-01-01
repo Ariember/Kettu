@@ -58,9 +58,15 @@ fn window_presence_does_not_wake_the_worker() {
     }
     for (data, error) in [
         (json!({"action":"presence","present":0}), "invalid_request"),
-        (json!({"action":"presence","present":false,"other":true}), "unexpected_field"),
+        (
+            json!({"action":"presence","present":false,"other":true}),
+            "unexpected_field",
+        ),
     ] {
-        assert_eq!(ask(&connection, "hosting", 8, data, false), Err(error.into()));
+        assert_eq!(
+            ask(&connection, "hosting", 8, data, false),
+            Err(error.into())
+        );
     }
     finish(connection);
 }
@@ -1054,6 +1060,85 @@ fn archive_search_preserves_only_read_access_after_waking_node() {
     assert!(ask(&connection, "sessions", 6, json!({
         "action":"archives","request":"restore","keys":[row["key"]],"revision":results["revision"],"confirmed":true
     }), true).is_err());
+    finish(connection);
+}
+
+#[test]
+fn native_service_snapshots_match_the_desktop_wire() {
+    let parent = tempfile::tempdir().unwrap();
+    let connection = cold(parent.path());
+    let mut token = 2;
+    let mut read = |service, action: &str| {
+        token += 1;
+        ask(&connection, service, token, json!({"action":action}), false)
+            .unwrap_or_else(|reason| panic!("{service}.{action}: {reason}"))
+    };
+    let access: crate::access_live::Snapshot =
+        serde_json::from_value(read("access", "list")).unwrap();
+    assert!(!access.active_session_bound);
+    let providers: crate::providers_live::Snapshot =
+        serde_json::from_value(read("providers", "list")).unwrap();
+    assert!(providers.revision > 0);
+    let bridge: crate::providers_live::BridgeSnapshot =
+        serde_json::from_value(read("providerBridge", "status")).unwrap();
+    assert!(bridge.revision > 0);
+    let sharing: crate::sharing_live::Snapshot =
+        serde_json::from_value(read("sharing", "status")).unwrap();
+    assert!(!sharing.enabled);
+    assert_eq!(sharing.viewer_count, 0);
+    let published: crate::settings_live::publishing::Status =
+        serde_json::from_value(read("settings", "artifactSharing")["status"].take()).unwrap();
+    assert!(!published.signed_in);
+    assert!(published.published.is_empty());
+    assert!(read("roles", "list")["roles"].is_array());
+    assert_eq!(read("admin", "storageStats")["stats"]["total"], 0);
+    assert_eq!(read("computer", "status")["held"], false);
+    assert_eq!(read("rd", "list")["sessions"], json!([]));
+    finish(connection);
+}
+
+#[test]
+fn native_services_reject_invalid_requests_before_side_effects() {
+    let parent = tempfile::tempdir().unwrap();
+    let connection = cold(parent.path());
+    let requests = [
+        ("options", json!({"action":"list","epoch":1})),
+        ("attachments", json!({"action":"stage","selection":null})),
+        ("handoff", json!({"action":"inspect"})),
+        ("turnundo", json!({"action":"preview","anchor":"bad"})),
+        ("rewind", json!({"action":"status"})),
+        ("queueundo", json!({"action":"capabilities"})),
+        ("sideagents", json!({"action":"list"})),
+        ("board", json!({"action":"list"})),
+        ("providers", json!({"action":"setKey"})),
+        (
+            "providerBridge",
+            json!({"action":"install","confirmed":false}),
+        ),
+        ("access", json!({"action":"forgetDevice"})),
+        ("roles", json!({"action":"delete","slug":"../escape"})),
+        ("admin", json!({"action":"storageClean","categories":[]})),
+        ("migration", json!({"action":"migration.importSession"})),
+        ("insights", json!({"action":"outline"})),
+        ("computer", json!({"action":"takeOver"})),
+        ("rd", json!({"action":"open","hostId":null})),
+        ("devices", json!({"action":"input"})),
+        ("sharing", json!({"action":"start","confirmed":false})),
+        (
+            "linkpreview",
+            json!({"action":"preview","url":"http://127.0.0.1/"}),
+        ),
+    ];
+    for (i, (service, data)) in requests.into_iter().enumerate() {
+        let error = ask(&connection, service, i as u32 + 3, data, false).unwrap_err();
+        assert!(
+            !matches!(
+                error.as_str(),
+                "unsupported_op" | "needs_host" | "request_failed"
+            ),
+            "{service}: {error}"
+        );
+    }
     finish(connection);
 }
 

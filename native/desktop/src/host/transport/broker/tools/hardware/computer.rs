@@ -1,3 +1,4 @@
+use super::super::super::computer as broker_computer;
 use super::*;
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -61,129 +62,11 @@ pub(super) fn schema(name: &str) -> Option<Value> {
 }
 
 fn allowed(name: &str, id: &str, settings: &Value) -> bool {
-    // Mirrors the Windows executable and app-name exclusions in computer/policy.ts.
-    const BLOCKED: &[&str] = &[
-        "oinas",
-        "kettu",
-        "kettu-desktop",
-        "cua-driver",
-        "sh.kettu.app",
-        "sh.kettu.gpui",
-        "1password",
-        "1password 7",
-        "bitwarden",
-        "dashlane",
-        "lastpass",
-        "nordpass",
-        "proton pass",
-        "keepassxc",
-        "keepass",
-        "keychain access",
-        "passwords",
-        "enpass",
-        "roboform",
-        "keeper password manager",
-        "system settings",
-        "system preferences",
-        "settings",
-        "control panel",
-        "systemsettings",
-        "control",
-        "consent",
-        "mmc",
-        "regedit",
-        "taskmgr",
-        "terminal",
-        "iterm",
-        "iterm2",
-        "ghostty",
-        "warp",
-        "kitty",
-        "wezterm",
-        "alacritty",
-        "hyper",
-        "tabby",
-        "windows terminal",
-        "command prompt",
-        "windows powershell",
-        "powershell",
-        "konsole",
-        "xterm",
-        "tilix",
-        "terminator",
-        "ptyxis",
-        "windowsterminal",
-        "wt",
-        "cmd",
-        "pwsh",
-        "conhost",
-        "openconsole",
-        "wezterm-gui",
-        "mintty",
-        "google chrome",
-        "chrome",
-        "safari",
-        "safari technology preview",
-        "microsoft edge",
-        "firefox",
-        "arc",
-        "brave browser",
-        "opera",
-        "vivaldi",
-        "chromium",
-        "orion",
-        "msedge",
-        "brave",
-        "iexplore",
-    ];
-    if id.is_empty()
-        || [name, id].iter().any(|v| {
-            let clean = v.trim().to_lowercase();
-            BLOCKED.contains(&clean.trim_end_matches(".exe"))
-        })
-    {
-        return false;
-    }
-    settings.get("blockedApps").is_none_or(|blocked| {
-        blocked.as_array().is_some_and(|rows| {
-            rows.iter().all(|row| {
-                row["id"]
-                    .as_str()
-                    .is_some_and(|item| item.trim().to_lowercase() != id.trim().to_lowercase())
-            })
-        })
-    })
+    broker_computer::app_allowed(name, id, settings)
 }
 
-#[cfg(windows)]
 fn process_image(pid: u32) -> ResultOf<String> {
-    use windows::Win32::{
-        Foundation::CloseHandle,
-        System::Threading::{
-            OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-            QueryFullProcessImageNameW,
-        },
-    };
-    let mut buf = vec![0u16; 32768];
-    let mut len = buf.len() as u32;
-    unsafe {
-        let process =
-            OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).map_err(|_| "not_found")?;
-        let probe = QueryFullProcessImageNameW(
-            process,
-            PROCESS_NAME_WIN32,
-            windows::core::PWSTR(buf.as_mut_ptr()),
-            &mut len,
-        );
-        let _ = CloseHandle(process);
-        probe.map_err(|_| "not_found")?;
-    }
-    String::from_utf16(&buf[..len as usize]).map_err(|_| "invalid_result")
-}
-
-#[cfg(not(windows))]
-fn process_image(_: u32) -> ResultOf<String> {
-    Err("driver_unavailable")
+    broker_computer::process_image(pid)
 }
 
 fn check_keys(args: &Value) -> ResultOf<()> {
@@ -261,7 +144,8 @@ pub(super) fn target(args: &Value, settings: &Value) -> ResultOf<String> {
     if pid == u64::from(std::process::id()) {
         return Err("operation_restricted");
     }
-    let path = process_image(pid.try_into().map_err(|_| "invalid_request")?)?;
+    let pid32 = u32::try_from(pid).map_err(|_| "invalid_request")?;
+    let path = process_image(pid32)?;
     let id = Path::new(&path)
         .file_name()
         .and_then(|s| s.to_str())
@@ -270,17 +154,10 @@ pub(super) fn target(args: &Value, settings: &Value) -> ResultOf<String> {
         return Err("operation_restricted");
     }
     #[cfg(windows)]
-    if let Some(window) = args["window_id"].as_u64() {
-        let mut owner = 0u32;
-        unsafe {
-            windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(
-                window as _,
-                &mut owner,
-            );
-        }
-        if u64::from(owner) != pid {
-            return Err("operation_restricted");
-        }
+    if let Some(window) = args["window_id"].as_u64()
+        && !broker_computer::window_matches_pid(window, pid32)
+    {
+        return Err("operation_restricted");
     }
     Ok(path)
 }
@@ -350,7 +227,7 @@ fn verify(root: &Path) -> ResultOf<PathBuf> {
     Ok(program)
 }
 
-fn driver() -> ResultOf<Command> {
+fn driver_root() -> ResultOf<PathBuf> {
     if !cfg!(windows) {
         return Err("computer_driver_unavailable");
     }
@@ -367,7 +244,22 @@ fn driver() -> ResultOf<Command> {
             .ok_or("computer_driver_unavailable")?
             .join("resources/cua-driver")
     };
-    let mut cmd = command(&verify(&folder)?)?;
+    Ok(folder)
+}
+
+pub(in super::super::super) fn driver_status() -> (bool, bool) {
+    let Ok(folder) = driver_root() else {
+        return (false, false);
+    };
+    if !folder.join("cua-driver.exe").exists() {
+        return (false, false);
+    }
+    let verified = verify(&folder).is_ok();
+    (verified, !verified)
+}
+
+fn driver() -> ResultOf<Command> {
+    let mut cmd = command(&verify(&driver_root()?)?)?;
     cmd.args(["mcp", "--direct", "--legacy-mcp", "--no-overlay"])
         .env("CUA_DRIVER_EMBEDDED", "1")
         .env("DO_NOT_TRACK", "1")
@@ -421,29 +313,63 @@ pub(super) fn run(
     identity: &str,
     settings: Value,
     cancel: &CancelToken,
+    owner: broker_computer::Owner,
 ) -> ResultOf<Value> {
-    connected(driver()?, name, args, identity, settings, cancel)
+    connected_with_runtime(
+        driver()?,
+        name,
+        args,
+        identity,
+        settings,
+        cancel,
+        Some(owner),
+    )
 }
 
+#[cfg(all(test, windows))]
 pub(super) fn connected(
+    cmd: Command,
+    name: &str,
+    args: Value,
+    identity: &str,
+    settings: Value,
+    cancel: &CancelToken,
+) -> ResultOf<Value> {
+    connected_with_runtime(cmd, name, args, identity, settings, cancel, None)
+}
+
+fn connected_with_runtime(
     cmd: Command,
     name: &str,
     mut args: Value,
     identity: &str,
     settings: Value,
     cancel: &CancelToken,
+    owner: Option<broker_computer::Owner>,
 ) -> ResultOf<Value> {
     let method = name
         .strip_prefix("computer_")
         .ok_or("unsupported_op")?
         .to_string();
+    let is_list_apps = method == "list_apps";
+    let guard = match owner.as_ref() {
+        Some(owner) => {
+            let guard = owner.runtime.begin_execution(cancel, !is_list_apps)?;
+            if !owner.current() {
+                return Err("cancelled");
+            }
+            Some(guard)
+        }
+        None => None,
+    };
+    let start_epoch = guard.as_ref().map(broker_computer::ExecutionGuard::epoch);
     let approved = identity.to_string();
     let token = cancel.clone();
-    execute(cmd, cancel, false, move |input, output| {
+    let outcome = execute(cmd, cancel, false, move |input, output| {
         let mut rpc = Rpc::initialize(input, output)?;
         let apps = rpc.request(2, "tools/call", json!({"name":"list_apps","arguments":{}}))?;
         let mut list = vec![];
-        let mut matched = false;
+        let mut matched: Option<(u32, String, String, String)> = None;
         for app in apps["structuredContent"]["apps"]
             .as_array()
             .ok_or("invalid_result")?
@@ -454,9 +380,10 @@ pub(super) fn connected(
             if app["running"] == false || pid == 0 {
                 continue;
             }
-            let id = app["launch_path"]
-                .as_str()
-                .and_then(|p| Path::new(p).file_name()?.to_str())
+            let launch_path = app["launch_path"].as_str().unwrap_or("");
+            let id = Path::new(launch_path)
+                .file_name()
+                .and_then(|s| s.to_str())
                 .unwrap_or("")
                 .to_lowercase();
             let available = pid != u64::from(std::process::id()) && allowed(name, &id, &settings);
@@ -466,15 +393,42 @@ pub(super) fn connected(
                 && app["launch_path"]
                     .as_str()
                     .is_some_and(|path| path.eq_ignore_ascii_case(&approved))
+                && let Ok(pid32) = u32::try_from(pid)
             {
-                matched = true
+                matched = Some((pid32, name.to_owned(), id, launch_path.to_owned()));
             }
         }
         if method == "list_apps" {
             return result(Ok(json!({"apps":list}))).map_err(|_| "invalid_result");
         }
-        if !matched || approved != target(&args, &settings)? || token.is_cancelled() {
+        let Some((pid, app_name, app_id, app_path)) = matched else {
             return Err("operation_restricted");
+        };
+        if approved != target(&args, &settings)? || token.is_cancelled() {
+            return Err("operation_restricted");
+        }
+        if let (Some(owner), Some(epoch)) = (owner.as_ref(), start_epoch) {
+            let rt = &owner.runtime;
+            if rt.was_interrupted(epoch) {
+                return Err("cancelled");
+            }
+            let window = args["window_id"]
+                .as_u64()
+                .filter(|&wid| wid > 0)
+                .map(|wid| broker_computer::WindowRef {
+                    pid,
+                    id: wid,
+                    title: broker_computer::window_title(wid),
+                });
+            rt.record_hardware_hold(
+                epoch,
+                &owner.session,
+                &owner.agent,
+                app_name,
+                app_id,
+                app_path,
+                window,
+            )?;
         }
         if !matches!(method.as_str(), "get_window_state" | "list_windows") {
             args["delivery_mode"] = json!("background");
@@ -497,7 +451,9 @@ pub(super) fn connected(
             }
         }
         Ok(json!({"content":content}))
-    })
+    });
+    drop(guard);
+    outcome
 }
 
 #[cfg(test)]
