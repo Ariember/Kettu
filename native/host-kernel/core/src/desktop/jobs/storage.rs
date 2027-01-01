@@ -13,7 +13,6 @@ use tempfile::NamedTempFile;
 
 use crate::desktop::agents::catalog::{harness_of, is_agent_id};
 
-pub(crate) const NEEDS_HOST: &str = "needs_host";
 pub(crate) const MAX_JSON_BYTES: u64 = 32 * 1024 * 1024;
 pub(crate) const MAX_SMALL_JSON_BYTES: u64 = 4 * 1024 * 1024;
 pub(crate) const MAX_THREADS_DB_VERSION: i64 = 20;
@@ -48,20 +47,20 @@ pub(crate) fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
 
 pub(crate) fn validate_profile_dir(profile: &Path) -> Result<bool, &'static str> {
     if profile.as_os_str().is_empty() {
-        return Err(NEEDS_HOST);
+        return Err("invalid_path");
     }
     if profile.to_str().is_some_and(|s| s.contains('\0')) {
-        return Err(NEEDS_HOST);
+        return Err("invalid_path");
     }
     match fs::symlink_metadata(profile) {
         Ok(meta) => {
             if is_symlink_or_reparse(&meta) || !meta.is_dir() {
-                return Err(NEEDS_HOST);
+                return Err("operation_restricted");
             }
             Ok(true)
         }
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
-        Err(_) => Err(NEEDS_HOST),
+        Err(_) => Err("request_failed"),
     }
 }
 
@@ -82,7 +81,7 @@ pub(crate) fn resolve_safe_path(
     expect_dir: bool,
 ) -> Result<Option<PathBuf>, &'static str> {
     if parts.is_empty() {
-        return Err(NEEDS_HOST);
+        return Err("invalid_path");
     }
     if !validate_profile_dir(profile)? {
         return Ok(None);
@@ -90,36 +89,39 @@ pub(crate) fn resolve_safe_path(
     let mut cur = profile.to_path_buf();
     for (idx, part) in parts.iter().enumerate() {
         if !is_safe_segment(part) {
-            return Err(NEEDS_HOST);
+            return Err("invalid_path");
         }
         cur.push(part);
         let is_last = idx + 1 == parts.len();
         match fs::symlink_metadata(&cur) {
             Ok(meta) => {
                 if is_symlink_or_reparse(&meta) {
-                    return Err(NEEDS_HOST);
+                    return Err("operation_restricted");
                 }
                 if is_last {
                     if expect_dir && !meta.is_dir() {
-                        return Err(NEEDS_HOST);
+                        return Err("request_failed");
                     }
                     if !expect_dir && !meta.is_file() {
-                        return Err(NEEDS_HOST);
+                        return Err("request_failed");
                     }
                 } else if !meta.is_dir() {
-                    return Err(NEEDS_HOST);
+                    return Err("request_failed");
                 }
             }
             Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(_) => return Err(NEEDS_HOST),
+            Err(_) => return Err("request_failed"),
         }
     }
     Ok(Some(cur))
 }
 
 fn open_safe_regular_file(path: &Path, lstat_meta: &fs::Metadata) -> Result<File, &'static str> {
-    if is_symlink_or_reparse(lstat_meta) || !lstat_meta.is_file() {
-        return Err(NEEDS_HOST);
+    if is_symlink_or_reparse(lstat_meta) {
+        return Err("operation_restricted");
+    }
+    if !lstat_meta.is_file() {
+        return Err("request_failed");
     }
     let mut opts = OpenOptions::new();
     opts.read(true);
@@ -129,16 +131,19 @@ fn open_safe_regular_file(path: &Path, lstat_meta: &fs::Metadata) -> Result<File
         const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
         opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
-    let file = opts.open(path).map_err(|_| NEEDS_HOST)?;
-    let opened_meta = file.metadata().map_err(|_| NEEDS_HOST)?;
-    if is_symlink_or_reparse(&opened_meta) || !opened_meta.is_file() {
-        return Err(NEEDS_HOST);
+    let file = opts.open(path).map_err(|_| "request_failed")?;
+    let opened_meta = file.metadata().map_err(|_| "request_failed")?;
+    if is_symlink_or_reparse(&opened_meta) {
+        return Err("operation_restricted");
+    }
+    if !opened_meta.is_file() {
+        return Err("request_failed");
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         if opened_meta.dev() != lstat_meta.dev() || opened_meta.ino() != lstat_meta.ino() {
-            return Err(NEEDS_HOST);
+            return Err("operation_restricted");
         }
     }
     Ok(file)
@@ -152,17 +157,20 @@ pub(crate) fn read_safe_bytes(
     let Some(path) = resolve_safe_path(profile, parts, false)? else {
         return Ok(None);
     };
-    let meta = fs::symlink_metadata(&path).map_err(|_| NEEDS_HOST)?;
-    if is_symlink_or_reparse(&meta) || !meta.is_file() || meta.len() > max_bytes {
-        return Err(NEEDS_HOST);
+    let meta = fs::symlink_metadata(&path).map_err(|_| "request_failed")?;
+    if is_symlink_or_reparse(&meta) {
+        return Err("operation_restricted");
+    }
+    if !meta.is_file() || meta.len() > max_bytes {
+        return Err("request_failed");
     }
     let file = open_safe_regular_file(&path, &meta)?;
     let mut buf = Vec::with_capacity(meta.len().min(65_536) as usize);
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut buf)
-        .map_err(|_| NEEDS_HOST)?;
+        .map_err(|_| "request_failed")?;
     if buf.len() as u64 > max_bytes {
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     }
     Ok(Some(buf))
 }
@@ -175,12 +183,12 @@ pub(crate) fn read_safe_json(
     let Some(buf) = read_safe_bytes(profile, parts, max_bytes)? else {
         return Ok(None);
     };
-    let parsed: Value = serde_json::from_slice(&buf).map_err(|_| NEEDS_HOST)?;
+    let parsed: Value = serde_json::from_slice(&buf).map_err(|_| "request_failed")?;
     Ok(Some(parsed))
 }
 
 /// Rejects symlinks and fails closed whenever pending startup recovery or
-/// project-move markers require the full Node host.
+/// project-move markers indicate the profile is busy.
 pub(crate) fn check_profile_ready(profile: &Path) -> Result<bool, &'static str> {
     if !validate_profile_dir(profile)? {
         return Ok(false);
@@ -197,24 +205,24 @@ pub(crate) fn check_profile_ready(profile: &Path) -> Result<bool, &'static str> 
             match fs::symlink_metadata(&cur) {
                 Ok(meta) => {
                     if is_symlink_or_reparse(&meta) {
-                        return Err(NEEDS_HOST);
+                        return Err("operation_restricted");
                     }
                     if idx + 1 == marker.len() {
-                        return Err(NEEDS_HOST);
+                        return Err("profile_busy");
                     }
                     if !meta.is_dir() {
-                        return Err(NEEDS_HOST);
+                        return Err("request_failed");
                     }
                 }
                 Err(err) if err.kind() == ErrorKind::NotFound => {
                     missing = true;
                     break;
                 }
-                Err(_) => return Err(NEEDS_HOST),
+                Err(_) => return Err("request_failed"),
             }
         }
         if !missing {
-            return Err(NEEDS_HOST);
+            return Err("profile_busy");
         }
     }
     Ok(true)
@@ -242,8 +250,11 @@ fn write_bytes_atomic(
         if is_last {
             match fs::symlink_metadata(&cur) {
                 Ok(meta) => {
-                    if is_symlink_or_reparse(&meta) || !meta.is_file() {
-                        return Err(NEEDS_HOST);
+                    if is_symlink_or_reparse(&meta) {
+                        return Err("operation_restricted");
+                    }
+                    if !meta.is_file() {
+                        return Err("request_failed");
                     }
                 }
                 Err(err) if err.kind() == ErrorKind::NotFound => {}
@@ -252,8 +263,11 @@ fn write_bytes_atomic(
         } else {
             match fs::symlink_metadata(&cur) {
                 Ok(meta) => {
-                    if is_symlink_or_reparse(&meta) || !meta.is_dir() {
-                        return Err(NEEDS_HOST);
+                    if is_symlink_or_reparse(&meta) {
+                        return Err("operation_restricted");
+                    }
+                    if !meta.is_dir() {
+                        return Err("request_failed");
                     }
                 }
                 Err(err) if err.kind() == ErrorKind::NotFound => {
@@ -307,54 +321,63 @@ pub(crate) fn write_compact_json_atomic(
 // SQLite helpers for state/threads.db
 // ---------------------------------------------------------------------------
 
-pub(crate) fn open_threads_readonly(profile: &Path) -> Result<Option<Connection>, &'static str> {
-    let Some(path) = resolve_safe_path(profile, &["state", "threads.db"], false)? else {
-        return Ok(None);
-    };
-    let conn = crate::desktop::read_database(&path)?;
-    conn.busy_timeout(Duration::from_millis(SQLITE_READ_BUSY_MS))
-        .map_err(|_| NEEDS_HOST)?;
-    let version: i64 = conn
-        .query_row("PRAGMA user_version", [], |row| row.get(0))
-        .map_err(|_| NEEDS_HOST)?;
-    if !(0..=MAX_THREADS_DB_VERSION).contains(&version) {
-        return Err(NEEDS_HOST);
-    }
-    Ok(Some(conn))
-}
-
-/// Opens an existing `state/threads.db` read-write without creating or migrating it.
-/// Fails closed with `Err("needs_host")` if symlinks exist or `user_version != 20`.
-pub(crate) fn open_threads_readwrite(profile: &Path) -> Result<Option<Connection>, &'static str> {
-    let Some(path) = resolve_safe_path(profile, &["state", "threads.db"], false)? else {
-        return Ok(None);
-    };
+fn validate_sqlite_sidecars(path: &Path) -> Result<(), &'static str> {
     for suffix in ["-wal", "-shm", "-journal"] {
         let mut sidecar = path.as_os_str().to_owned();
         sidecar.push(suffix);
         match fs::symlink_metadata(&sidecar) {
             Ok(meta) => {
-                if is_symlink_or_reparse(&meta) || !meta.is_file() {
-                    return Err(NEEDS_HOST);
+                if is_symlink_or_reparse(&meta) {
+                    return Err("operation_restricted");
+                }
+                if !meta.is_file() {
+                    return Err("request_failed");
                 }
             }
             Err(err) if err.kind() == ErrorKind::NotFound => {}
-            Err(_) => return Err(NEEDS_HOST),
+            Err(_) => return Err("request_failed"),
         }
     }
+    Ok(())
+}
+
+pub(crate) fn open_threads_readonly(profile: &Path) -> Result<Option<Connection>, &'static str> {
+    let Some(path) = resolve_safe_path(profile, &["state", "threads.db"], false)? else {
+        return Ok(None);
+    };
+    validate_sqlite_sidecars(&path)?;
+    let conn = crate::desktop::read_database(&path).map_err(|_| "request_failed")?;
+    conn.busy_timeout(Duration::from_millis(SQLITE_READ_BUSY_MS))
+        .map_err(|_| "request_failed")?;
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(|_| "request_failed")?;
+    if !(0..=MAX_THREADS_DB_VERSION).contains(&version) {
+        return Err("request_failed");
+    }
+    Ok(Some(conn))
+}
+
+/// Opens an existing `state/threads.db` read-write without creating or migrating it.
+/// Fails closed if symlinks exist or `user_version != 20`.
+pub(crate) fn open_threads_readwrite(profile: &Path) -> Result<Option<Connection>, &'static str> {
+    let Some(path) = resolve_safe_path(profile, &["state", "threads.db"], false)? else {
+        return Ok(None);
+    };
+    validate_sqlite_sidecars(&path)?;
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
         | OpenFlags::SQLITE_OPEN_NO_MUTEX
         | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-    let conn = Connection::open_with_flags(&path, flags).map_err(|_| NEEDS_HOST)?;
+    let conn = Connection::open_with_flags(&path, flags).map_err(|_| "request_failed")?;
     conn.busy_timeout(Duration::from_millis(SQLITE_WRITE_BUSY_MS))
-        .map_err(|_| NEEDS_HOST)?;
+        .map_err(|_| "request_failed")?;
     conn.execute_batch("PRAGMA trusted_schema = OFF;")
-        .map_err(|_| NEEDS_HOST)?;
+        .map_err(|_| "request_failed")?;
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
-        .map_err(|_| NEEDS_HOST)?;
+        .map_err(|_| "request_failed")?;
     if version != EXPECTED_THREADS_DB_VERSION {
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     }
     Ok(Some(conn))
 }
@@ -367,7 +390,7 @@ pub(crate) fn sqlite_table_exists(conn: &Connection, table: &str) -> Result<bool
             |row| row.get(0),
         )
         .optional()
-        .map_err(|_| NEEDS_HOST)?;
+        .map_err(|_| "request_failed")?;
     Ok(found.is_some())
 }
 
@@ -377,10 +400,10 @@ pub(crate) fn sqlite_column_exists(
     column: &str,
 ) -> Result<bool, &'static str> {
     let pragma = format!("PRAGMA table_info({table})");
-    let mut stmt = conn.prepare(&pragma).map_err(|_| NEEDS_HOST)?;
-    let mut rows = stmt.query([]).map_err(|_| NEEDS_HOST)?;
-    while let Some(row) = rows.next().map_err(|_| NEEDS_HOST)? {
-        let name: String = row.get(1).map_err(|_| NEEDS_HOST)?;
+    let mut stmt = conn.prepare(&pragma).map_err(|_| "request_failed")?;
+    let mut rows = stmt.query([]).map_err(|_| "request_failed")?;
+    while let Some(row) = rows.next().map_err(|_| "request_failed")? {
+        let name: String = row.get(1).map_err(|_| "request_failed")?;
         if name == column {
             return Ok(true);
         }
@@ -620,12 +643,12 @@ pub(crate) fn load_authorized_projects(
     let Some(raw) = read_safe_json(profile, &["state", "projects.json"], MAX_JSON_BYTES)? else {
         return Ok(Vec::new());
     };
-    let obj = raw.as_object().ok_or(NEEDS_HOST)?;
+    let obj = raw.as_object().ok_or("request_failed")?;
     if obj.get("version").and_then(Value::as_i64) != Some(1) {
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     }
     let Some(projects) = obj.get("projects").and_then(Value::as_array) else {
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     };
     let mut out = Vec::new();
     for entry in projects {
@@ -720,9 +743,9 @@ impl SessionsSnapshot {
             &["state", "running-sessions.json"],
             MAX_SMALL_JSON_BYTES,
         )? {
-            let obj = raw.as_object().ok_or(NEEDS_HOST)?;
+            let obj = raw.as_object().ok_or("request_failed")?;
             if obj.get("version").and_then(Value::as_i64) != Some(1) {
-                return Err(NEEDS_HOST);
+                return Err("request_failed");
             }
             if let Some(entries) = obj.get("sessions").and_then(Value::as_array) {
                 for entry in entries {
@@ -734,25 +757,25 @@ impl SessionsSnapshot {
                     {
                         snap.running_ids.insert(id.to_owned());
                     } else {
-                        return Err(NEEDS_HOST);
+                        return Err("request_failed");
                     }
                 }
             } else if obj.get("sessions").is_some() {
-                return Err(NEEDS_HOST);
+                return Err("request_failed");
             }
         }
         let Some(raw) = read_safe_json(profile, &["state", "sessions.json"], MAX_JSON_BYTES)?
         else {
             return Ok(snap);
         };
-        let obj = raw.as_object().ok_or(NEEDS_HOST)?;
+        let obj = raw.as_object().ok_or("request_failed")?;
         if obj.get("version").and_then(Value::as_i64) != Some(1) {
-            return Err(NEEDS_HOST);
+            return Err("request_failed");
         }
         let sessions = obj
             .get("sessions")
             .and_then(Value::as_array)
-            .ok_or(NEEDS_HOST)?;
+            .ok_or("request_failed")?;
         for entry in sessions {
             let Some(rec) = entry.as_object() else {
                 continue;
@@ -881,4 +904,129 @@ impl SessionsSnapshot {
         }
         Ok(snap)
     }
+}
+
+/// Synchronizes `unread` and `manualUnread` on non-archived, non-subagent sessions in
+/// `state/sessions.json`, matching `HostInboxController::markRead` and `markAllRead`.
+pub(crate) fn sync_sessions_unread(
+    profile: &Path,
+    session_ids: &HashSet<String>,
+    unread: bool,
+) -> Result<(), &'static str> {
+    if session_ids.is_empty() {
+        return Ok(());
+    }
+    let Some(mut raw) = read_safe_json(profile, &["state", "sessions.json"], MAX_JSON_BYTES)?
+    else {
+        return Ok(());
+    };
+    let obj = raw.as_object_mut().ok_or("request_failed")?;
+    if obj.get("version").and_then(Value::as_i64) != Some(1) {
+        return Err("request_failed");
+    }
+    let sessions = obj
+        .get_mut("sessions")
+        .and_then(Value::as_array_mut)
+        .ok_or("request_failed")?;
+    let mut changed = false;
+    for entry in sessions.iter_mut() {
+        let Some(rec) = entry.as_object_mut() else {
+            continue;
+        };
+        let Some(id) = rec.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        if !session_ids.contains(id) {
+            continue;
+        }
+        let is_archived = rec.get("archivedAt").is_some_and(|v| !v.is_null());
+        let is_subagent = rec
+            .get("parentId")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+            || rec.get("origin").and_then(Value::as_str) == Some("subagent");
+        if is_archived || is_subagent {
+            continue;
+        }
+        if unread {
+            let cur_unread = rec.get("unread").and_then(Value::as_bool) == Some(true);
+            let cur_manual = rec.get("manualUnread").and_then(Value::as_bool) == Some(true);
+            if !cur_unread || !cur_manual {
+                rec.insert("unread".into(), Value::Bool(true));
+                rec.insert("manualUnread".into(), Value::Bool(true));
+                rec.insert("lastViewedAt".into(), serde_json::json!(0));
+                changed = true;
+            }
+        } else {
+            let cur_unread = rec.get("unread").and_then(Value::as_bool) == Some(true);
+            let cur_manual = rec.get("manualUnread").and_then(Value::as_bool) == Some(true);
+            if cur_unread || cur_manual {
+                rec.insert("unread".into(), Value::Bool(false));
+                rec.remove("manualUnread");
+                let updated_at = rec
+                    .get("updatedAt")
+                    .and_then(json_safe_non_neg_i64)
+                    .unwrap_or(0);
+                if rec
+                    .get("lastViewedAt")
+                    .and_then(json_safe_non_neg_i64)
+                    .is_some_and(|ts| ts < updated_at)
+                {
+                    rec.insert("lastViewedAt".into(), serde_json::json!(updated_at));
+                }
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        write_json_atomic(profile, &["state", "sessions.json"], &raw)?;
+    }
+    Ok(())
+}
+
+/// Propagates a workflow task rename to local step sessions in `state/sessions.json`.
+pub(crate) fn sync_task_title_in_sessions(
+    profile: &Path,
+    session_ids: &[String],
+    new_title: &str,
+) -> Result<(), &'static str> {
+    if session_ids.is_empty() {
+        return Ok(());
+    }
+    let Some(mut raw) = read_safe_json(profile, &["state", "sessions.json"], MAX_JSON_BYTES)?
+    else {
+        return Ok(());
+    };
+    let obj = raw.as_object_mut().ok_or("request_failed")?;
+    if obj.get("version").and_then(Value::as_i64) != Some(1) {
+        return Err("request_failed");
+    }
+    let sessions = obj
+        .get_mut("sessions")
+        .and_then(Value::as_array_mut)
+        .ok_or("request_failed")?;
+    let target: HashSet<&str> = session_ids.iter().map(String::as_str).collect();
+    let mut changed = false;
+    for entry in sessions.iter_mut() {
+        let Some(rec) = entry.as_object_mut() else {
+            continue;
+        };
+        let Some(id) = rec.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        if !target.contains(id) {
+            continue;
+        }
+        let Some(task_obj) = rec.get_mut("task").and_then(Value::as_object_mut) else {
+            continue;
+        };
+        if task_obj.get("taskTitle").and_then(Value::as_str) != Some(new_title) {
+            task_obj.insert("taskTitle".into(), Value::String(new_title.to_owned()));
+            changed = true;
+        }
+    }
+    if changed {
+        write_json_atomic(profile, &["state", "sessions.json"], &raw)?;
+    }
+    Ok(())
 }

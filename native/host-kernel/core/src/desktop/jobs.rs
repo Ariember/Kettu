@@ -1,7 +1,7 @@
 //! Local pure-Rust desktop services for `"tasks"` and `"inbox"`.
 //!
-//! Runs synchronously on the broker host thread without starting Node.js,
-//! preserving exact persisted schema compatibility with:
+//! Runs synchronously on the broker host thread, preserving exact persisted
+//! schema compatibility with:
 //! - `<profile>/state/threads.db` (`PRAGMA user_version == 20`, table `workflow_tasks` and `entries`)
 //! - `<profile>/state/agent-inbox.json` (`version: 1`)
 //! - `<profile>/overview-layout.json`
@@ -9,13 +9,9 @@
 //!   `<profile>/state/running-sessions.json`, `<profile>/state/workflows.json`
 //!
 //! Wire schemas match `native/desktop/preview/live-tasks.ts` and
-//! `native/desktop/preview/live-inbox.ts`, enabling GPUI automatic `tasks.list`,
-//! `inbox.list`, detail reads, step-session transcript inspection, layout
-//! persistence, and settled local management mutations without waking Node.
-//!
-//! An unowned running workflow task, live session delivery, startup migration or
-//! reconciliation, corrupt/unsupported schema, or symlink/reparse entry fails
-//! closed with `Err("needs_host")` strictly before any mutation.
+//! `native/desktop/preview/live-inbox.ts`, handling task/inbox reads, detail
+//! inspection, layout persistence, native inbox migration/reconciliation, and
+//! local management mutations directly.
 
 mod inbox;
 mod locale;
@@ -47,7 +43,7 @@ pub fn service(profile: &Path, service: &str, data: &Value) -> Result<Value, &'s
 /// `(response, notifications)`.
 ///
 /// - `profile`: resolved Oinas profile root directory.
-/// - `service`: `"tasks"` or `"inbox"`; any other name returns `Err("needs_host")`.
+/// - `service`: `"tasks"` or `"inbox"`; any other name returns `Err("unsupported_op")`.
 /// - `data`: raw request JSON payload (`{ "action": ... }`).
 /// - `projects`: optional slice of authorized `(project_path, handle)` pairs from
 ///   the broker catalog; when `None`, non-archived projects are read from
@@ -69,7 +65,7 @@ pub fn service_with_events(
     match service {
         "tasks" => tasks::handle(profile, data, projects, locale, now_ms, &Default::default()),
         "inbox" => inbox::handle(profile, data, now_ms),
-        _ => Err(storage::NEEDS_HOST),
+        _ => Err("unsupported_op"),
     }
 }
 

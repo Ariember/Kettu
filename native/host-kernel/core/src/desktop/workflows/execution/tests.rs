@@ -318,10 +318,7 @@ fn broker_previews_without_creating_storage_and_projects_only_owned_work() {
     let projects = [(env.project_str(), "project".to_owned())];
     let owned = HashSet::from([task.task_id.clone()]);
     let get = json!({"action":"get", "taskId":task.task_id});
-    assert_eq!(
-        jobs::service(profile, "tasks", &get).unwrap_err(),
-        "needs_host"
-    );
+    assert!(jobs::service(profile, "tasks", &get).is_err());
     let (view, _) = jobs::broker_tasks(profile, &get, Some(&projects), "en", T0, &owned).unwrap();
     assert_eq!(view["task"]["rounds"][0]["state"], "starting");
     let sid = "s-1";
@@ -584,7 +581,7 @@ fn preflight_enforces_approval_project_agent_role_and_unsupported_features_befor
     );
     let _ = fs::remove_file(env.profile().join("state/agents.json"));
 
-    // Unsupported types fail closed with needs_host BEFORE any mutation:
+    // Unsupported capabilities fail closed with domain errors BEFORE any mutation:
     // 1. Explicit worktree request
     assert_eq!(
         start(
@@ -602,9 +599,9 @@ fn preflight_enforces_approval_project_agent_role_and_unsupported_features_befor
             T0,
         )
         .unwrap_err(),
-        "needs_host"
+        "operation_restricted"
     );
-    // 2. Originating `from` session
+    // 2. Originating `from` session fails with invalid_session_id when absent, succeeds when active.
     assert_eq!(
         start(
             env.profile(),
@@ -621,7 +618,7 @@ fn preflight_enforces_approval_project_agent_role_and_unsupported_features_befor
             T0,
         )
         .unwrap_err(),
-        "needs_host"
+        "invalid_session_id"
     );
     // 3. Remote step host
     let remote_yaml = r#"format: 2
@@ -652,7 +649,7 @@ steps:
             T0,
         )
         .unwrap_err(),
-        "needs_host"
+        "operation_restricted"
     );
     // 4. Step allowed_paths
     let paths_yaml = r#"format: 2
@@ -683,29 +680,43 @@ steps:
             T0,
         )
         .unwrap_err(),
-        "needs_host"
+        "operation_restricted"
     );
-    // 5. Active remote hosting in settings
-    let mut hosted_raw = raw.clone();
-    hosted_raw["hosting"] = json!({ "enabled": true });
-    assert_eq!(
-        start(
-            env.profile(),
-            &hosted_raw,
-            &json!({
-                "action": "start",
-                "workflowId": "feature",
+    // 5. Active hosting in settings and valid `from` session both work locally.
+    env.write_json(
+        "state/sessions.json",
+        &json!({
+            "version": 1,
+            "sessions": [{
+                "id": "sess-1",
+                "origin": "user",
                 "projectPath": env.project_str(),
                 "agentId": "codex",
-                "text": "Build feature"
-            }),
-            None,
-            T0,
-        )
-        .unwrap_err(),
-        "needs_host"
+                "archivedAt": Value::Null
+            }]
+        }),
     );
-    // 6. Wrong threads.db schema version
+    let mut hosted_raw = raw.clone();
+    hosted_raw["hosting"] = json!({ "enabled": true });
+    let hosted_started = start(
+        env.profile(),
+        &hosted_raw,
+        &json!({
+            "action": "start",
+            "workflowId": "feature",
+            "projectPath": env.project_str(),
+            "agentId": "codex",
+            "text": "Build feature",
+            "from": { "sessionId": "sess-1" }
+        }),
+        None,
+        T0,
+    )
+    .expect("start with hosting enabled and known originating session");
+    let stored = env.read_task(&hosted_started.task_id);
+    assert_eq!(stored["from"]["sessionId"], json!("sess-1"));
+
+    // 6. Wrong threads.db schema version returns unsupported_version.
     env.init_threads_db(19);
     assert_eq!(
         start(
@@ -722,7 +733,7 @@ steps:
             T0,
         )
         .unwrap_err(),
-        "needs_host"
+        "unsupported_version"
     );
 }
 
@@ -1775,7 +1786,7 @@ fn workflows_service_wires_local_check_roles_and_keeps_start_delegated() {
         "operation_restricted"
     );
 
-    // Missing workflowId fails closed to needs_host with zero side effects.
+    // Missing workflowId returns not_found with zero side effects.
     assert_eq!(
         crate::desktop::workflows::service(
             env.profile(),
@@ -1784,25 +1795,31 @@ fn workflows_service_wires_local_check_roles_and_keeps_start_delegated() {
             &json!({ "action": "checkRoles", "workflowId": "unknown-wf" }),
         )
         .unwrap_err(),
-        "needs_host"
+        "not_found"
     );
 
-    // Role-bearing step targeting a remote host fails closed to needs_host.
+    // Role-bearing step targeting a remote host is reported in `unchecked`.
+    let remote_checked = crate::desktop::workflows::service(
+        env.profile(),
+        &raw,
+        "workflows",
+        &json!({
+            "action": "checkRoles",
+            "workflowId": "feature",
+            "stepOverrides": {
+                "plan": { "agentId": "codex", "model": null, "effort": null, "host": "build-box" }
+            }
+        }),
+    )
+    .expect("remote role check reports unchecked host");
+    assert_eq!(remote_checked["missing"], json!([]));
     assert_eq!(
-        crate::desktop::workflows::service(
-            env.profile(),
-            &raw,
-            "workflows",
-            &json!({
-                "action": "checkRoles",
-                "workflowId": "feature",
-                "stepOverrides": {
-                    "plan": { "agentId": "codex", "model": null, "effort": null, "host": "build-box" }
-                }
-            }),
-        )
-        .unwrap_err(),
-        "needs_host"
+        remote_checked["unchecked"],
+        json!([{
+            "host": "build-box",
+            "why": "unsupported",
+            "steps": [{ "id": "plan", "hostId": Value::Null, "host": "build-box" }]
+        }])
     );
 
     // workflows::service never executes `start` directly (broker dispatches ExecutionOutcome).
@@ -1816,11 +1833,11 @@ fn workflows_service_wires_local_check_roles_and_keeps_start_delegated() {
                 "workflowId": "feature",
                 "projectPath": env.project_str(),
                 "agentId": "codex",
-                "text": "Start via service must delegate"
+                "text": "Start via service must route through broker"
             }),
         )
         .unwrap_err(),
-        "needs_host"
+        "operation_restricted"
     );
     assert_eq!(env.task_count(), 0);
 }
@@ -2063,7 +2080,7 @@ steps:
         );
     }
 
-    // Host-only execution actions validate strictly and fail closed with needs_host before mutation.
+    // Execution actions validate strictly and return precise domain errors before mutation.
     assert_eq!(
         try_execute(
             env.profile(),
@@ -2075,24 +2092,39 @@ steps:
         .unwrap_err(),
         "unexpected_field"
     );
-    for host_only in [
-        json!({ "action": "runLocal", "taskId": "t-0123456789ab", "stepId": "plan" }),
-        json!({ "action": "ignorePlanLimits", "taskId": "t-0123456789ab" }),
-        json!({ "action": "overviewStep", "taskId": "t-0123456789ab", "stepId": "plan", "mode": "queue", "roundId": null, "text": "Hi" }),
-        json!({ "action": "promptStepSession", "taskId": "t-0123456789ab", "sessionId": "s-1", "text": "Hi" }),
-        json!({ "action": "cancelStepSession", "taskId": "t-0123456789ab", "sessionId": "s-1" }),
+    for (req, expected) in [
+        (
+            json!({ "action": "runLocal", "taskId": "t-0123456789ab", "stepId": "plan" }),
+            "not_found",
+        ),
+        (
+            json!({ "action": "ignorePlanLimits", "taskId": "t-0123456789ab" }),
+            "not_found",
+        ),
+        (
+            json!({ "action": "overviewStep", "taskId": "t-0123456789ab", "stepId": "plan", "mode": "queue", "roundId": null, "text": "Hi" }),
+            "not_found",
+        ),
+        (
+            json!({ "action": "promptStepSession", "taskId": "t-0123456789ab", "sessionId": "s-1", "text": "Hi" }),
+            "operation_restricted",
+        ),
+        (
+            json!({ "action": "cancelStepSession", "taskId": "t-0123456789ab", "sessionId": "s-1" }),
+            "operation_restricted",
+        ),
     ] {
         assert!(is_execution_action(
             "tasks",
-            host_only["action"].as_str().unwrap()
+            req["action"].as_str().unwrap()
         ));
         assert_eq!(
-            preflight_execute_at(env.profile(), &raw, "tasks", &host_only, T0).unwrap_err(),
-            "needs_host"
+            preflight_execute_at(env.profile(), &raw, "tasks", &req, T0).unwrap_err(),
+            expected
         );
         assert_eq!(
-            try_execute(env.profile(), &raw, "tasks", &host_only, T0).unwrap_err(),
-            "needs_host"
+            try_execute(env.profile(), &raw, "tasks", &req, T0).unwrap_err(),
+            expected
         );
     }
 
@@ -2131,7 +2163,7 @@ steps:
     assert!(pf_human.target_agents.is_empty());
     assert_eq!(env.task_count(), 0);
 
-    // Pin-level project override fails closed with needs_host before any DB write.
+    // Pin-level project override fails closed with operation_restricted before any DB write.
     let step_proj_yaml = r#"format: 2
 name: Step Project
 description: Local step overridden with separate project path.
@@ -2161,12 +2193,12 @@ steps:
                         "project": "/other/repo"
                     }
                 },
-                "text": "Should delegate"
+                "text": "Should fail closed"
             }),
             T0,
         )
         .unwrap_err(),
-        "needs_host"
+        "operation_restricted"
     );
     assert_eq!(env.task_count(), 0);
 }
@@ -2347,12 +2379,16 @@ steps:
                 "taskId": started.task_id,
                 "stepId": "gate",
                 "choice": "Proceed",
-                "attachments": [{ "kind": "file", "name": "spec.md", "path": "/tmp/spec.md" }]
+                "attachments": [{
+                    "kind": "image",
+                    "name": "shot.png",
+                    "dataUrl": "data:image/png;base64,AAAA"
+                }]
             }),
             T0 + 36,
         )
         .unwrap_err(),
-        "needs_host"
+        "operation_restricted"
     );
     let gated = try_execute(
         env.profile(),
@@ -2363,12 +2399,24 @@ steps:
             "taskId": started.task_id,
             "stepId": "gate",
             "choice": "Proceed",
-            "text": "Go ahead"
+            "text": "Go ahead",
+            "attachments": [{ "kind": "file", "name": "spec.md", "path": "/tmp/spec.md" }]
         }),
         T0 + 40,
     )
     .unwrap()
     .unwrap();
+    let stored_after_gate = env.read_task(&started.task_id);
+    let gate_round = stored_after_gate["rounds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["stepId"] == "gate")
+        .expect("gate round");
+    assert_eq!(
+        gate_round["userInput"]["attachments"][0]["name"],
+        json!("spec.md")
+    );
     let verify_r1 = match &gated.actions[0] {
         ExecutionAction::DispatchAgent(d) => d.clone(),
         other => panic!("expected verify DispatchAgent, got {other:?}"),
@@ -2828,4 +2876,201 @@ fn single_writer_serializes_concurrent_notes_and_racing_cancellations() {
     });
     assert_eq!(succeeded, 1, "exactly one concurrent cancel must win");
     assert_eq!(conflicts, 3, "other concurrent cancels must see conflict");
+}
+
+#[test]
+fn run_local_ignore_plan_limits_overview_step_and_session_helpers() {
+    let env = ExecTestEnv::new("local-escapes-overview");
+    let raw = env.settings();
+    let simple_yaml = r#"format: 2
+name: Simple Flow
+description: Single agent step.
+steps:
+  - id: work
+    name: Work
+    mode: auto
+    prompt: Do the work.
+    next: done
+"#;
+    env.install_workflow("simple", simple_yaml, true, false);
+
+    let started = try_execute(
+        env.profile(),
+        &raw,
+        "workflows",
+        &json!({
+            "action": "start",
+            "workflowId": "simple",
+            "projectPath": env.project_str(),
+            "agentId": "codex",
+            "text": "Run task"
+        }),
+        T0,
+    )
+    .unwrap()
+    .unwrap();
+    let first = match &started.actions[0] {
+        ExecutionAction::DispatchAgent(d) => d.clone(),
+        other => panic!("expected DispatchAgent, got {other:?}"),
+    };
+    begin_dispatch(
+        env.profile(),
+        &started.task_id,
+        &first.round_id,
+        "s-work-1",
+        T0 + 1,
+    )
+    .unwrap();
+    record_turn_started(
+        env.profile(),
+        &started.task_id,
+        &first.round_id,
+        false,
+        T0 + 2,
+    )
+    .unwrap();
+
+    // `overviewStep` in `queue` mode emits SendMessage for an active working step.
+    let queued = try_execute(
+        env.profile(),
+        &raw,
+        "tasks",
+        &json!({
+            "action": "overviewStep",
+            "taskId": started.task_id,
+            "stepId": "work",
+            "mode": "queue",
+            "roundId": first.round_id,
+            "text": "Check edge cases too"
+        }),
+        T0 + 5,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        queued.reply,
+        json!({
+            "action": "overviewStep",
+            "taskId": started.task_id,
+            "stepId": "work",
+            "mode": "queue"
+        })
+    );
+    assert!(matches!(
+        &queued.actions[..],
+        [ExecutionAction::SendMessage { session_id, text, .. }]
+            if session_id == "s-work-1" && text == "Check edge cases too"
+    ));
+
+    // Wrong mode for an active working step rejects with conflict.
+    assert_eq!(
+        try_execute(
+            env.profile(),
+            &raw,
+            "tasks",
+            &json!({
+                "action": "overviewStep",
+                "taskId": started.task_id,
+                "stepId": "work",
+                "mode": "retrigger",
+                "roundId": first.round_id,
+                "text": "Cannot retrigger while queueable"
+            }),
+            T0 + 6,
+        )
+        .unwrap_err(),
+        "conflict"
+    );
+
+    // Mark the live round as limit-paused, then clear via `ignorePlanLimits`.
+    {
+        let mut conn = store::open_threads_rw(env.profile()).unwrap();
+        let mut task = store::load_task(&conn, &started.task_id).unwrap().unwrap();
+        task["rounds"][0]["limited"] = json!({ "at": T0 + 7, "detail": "quota" });
+        store::save_task(&mut conn, &task).unwrap();
+    }
+    let resumed = try_execute(
+        env.profile(),
+        &raw,
+        "tasks",
+        &json!({
+            "action": "ignorePlanLimits",
+            "taskId": started.task_id,
+            "stepId": "work",
+            "note": "Use extra credits"
+        }),
+        T0 + 8,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(matches!(
+        &resumed.actions[..],
+        [ExecutionAction::SendMessage { session_id, text, .. }]
+            if session_id == "s-work-1" && text.contains("Use extra credits")
+    ));
+    let after_limit = env.read_task(&started.task_id);
+    assert_eq!(after_limit["ignorePlanLimits"], json!(true));
+    assert_eq!(after_limit["rounds"][0]["limited"], Value::Null);
+
+    // Simulate a stuck remote round and recover it locally via `runLocal`.
+    {
+        let mut conn = store::open_threads_rw(env.profile()).unwrap();
+        let mut task = store::load_task(&conn, &started.task_id).unwrap().unwrap();
+        task["rounds"][0]["state"] = json!("stuck");
+        task["rounds"][0]["hostId"] = json!("remote-box");
+        store::save_task(&mut conn, &task).unwrap();
+    }
+    let local_res = try_execute(
+        env.profile(),
+        &raw,
+        "tasks",
+        &json!({
+            "action": "runLocal",
+            "taskId": started.task_id,
+            "stepId": "work"
+        }),
+        T0 + 10,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(
+        local_res
+            .actions
+            .iter()
+            .any(|a| matches!(a, ExecutionAction::DispatchAgent(d) if d.step_id == "work"))
+    );
+    let after_local = env.read_task(&started.task_id);
+    assert_eq!(after_local["pins"]["work"]["host"], Value::Null);
+
+    // `session_source` resolves persisted task session metadata and rejects cross-task access.
+    env.write_json(
+        "state/sessions.json",
+        &json!({
+            "version": 1,
+            "sessions": [{
+                "id": "s-work-1",
+                "origin": "task",
+                "archivedAt": Value::Null,
+                "task": { "taskId": started.task_id, "stepId": "work", "roundId": first.round_id }
+            }]
+        }),
+    );
+    let found = session_source(env.profile(), &started.task_id, "work", "s-work-1")
+        .unwrap()
+        .expect("session source found");
+    assert_eq!(found["taskId"], json!(started.task_id));
+    assert_eq!(
+        session_source(env.profile(), "other-task", "work", "s-work-1").unwrap_err(),
+        "operation_restricted"
+    );
+    assert_eq!(
+        session_source(env.profile(), &started.task_id, "work", "missing-sid").unwrap(),
+        None
+    );
+
+    // `default_safe_step_mode` returns rank-1 safe defaults for ranked harnesses and None for external.
+    assert_eq!(default_safe_step_mode("codex"), Some("read-only"));
+    assert_eq!(default_safe_step_mode("claude-code"), Some("default"));
+    assert_eq!(default_safe_step_mode("droid"), Some("normal"));
+    assert_eq!(default_safe_step_mode("fake-agent"), None);
 }

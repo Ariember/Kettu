@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -13,12 +12,10 @@ use sha2::{Digest, Sha256};
 use crate::desktop::account::vault::CredentialCipher;
 
 use super::super::state::DeliveryStoreKind;
-use super::super::{
-    DeliveryOutcome, InboundGate, InboundPreflight, InboundRequest, preflight_with_cipher,
-};
+use super::super::{InboundGate, InboundPreflight, InboundRequest, preflight_with_cipher};
 use super::{
-    DeniedOutcome, NeedsHostReason, RepeatSource, RouteDecision, RouteError, RouteState,
-    StorageErrorKind, WakeReason, route_with_cipher_at,
+    DeniedOutcome, RepeatSource, RouteDecision, RouteError, RouteState, StorageErrorKind,
+    WakeReason, route_with_cipher_at,
 };
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -385,14 +382,19 @@ fn signed_keyed_req(
     .expect("valid signed keyed request")
 }
 
-fn native_profile(label: &str) -> (TempProfile, TestXorCipher, RouteState, Connection) {
-    let (profile, cipher, _) = setup_profile(label, Some(5), None);
-    let conn = profile.create_bots_db_v1();
-    let mut raw = bot_json(BOT_ID, false, Some(5), None);
+fn native_bot_profile(label: &str, max_daily: Option<i64>) -> (TempProfile, TestXorCipher) {
+    let (profile, cipher, _) = setup_profile(label, max_daily, None);
+    let mut raw = bot_json(BOT_ID, false, max_daily, None);
     raw["agentId"] = json!("codex");
     raw["model"] = json!("test-model");
     profile.write_json(&format!("bots/{BOT_ID}/bot.json"), &raw);
     profile.write(&format!("bots/{BOT_ID}/ROLE.md"), "Check the build.");
+    (profile, cipher)
+}
+
+fn native_profile(label: &str) -> (TempProfile, TestXorCipher, RouteState, Connection) {
+    let (profile, cipher) = native_bot_profile(label, Some(5));
+    let conn = profile.create_bots_db_v1();
     let gate = build_gate(&profile, &cipher);
     let route = RouteState::open_native(profile.path(), gate, NOW_MS).unwrap();
     assert!(super::super::state::work::supported(profile.path()).is_ok());
@@ -602,7 +604,11 @@ fn native_queue_rechecks_changes_before_dispatch() {
     assert!(result.is_committed());
     let file = format!("bots/{BOT_ID}/bot.json");
     let raw = p.read_json(&file);
-    for key in ["maxLevel", "callbackUrl", "project"] {
+    for (key, expected) in [
+        ("maxLevel", "webhook_changed"),
+        ("callbackUrl", "webhook_changed"),
+        ("project", "operation_restricted"),
+    ] {
         let mut changed = raw.clone();
         changed["webhooks"][0][key] = match key {
             "maxLevel" => json!("full"),
@@ -610,8 +616,8 @@ fn native_queue_rechecks_changes_before_dispatch() {
             _ => json!({"path":"/repo","hostId":"other"}),
         };
         p.write_json(&file, &changed);
-        assert_eq!(work::supported(p.path()), Err("needs_host"));
-        assert_eq!(work::next(p.path(), NOW_MS).err(), Some("needs_host"));
+        assert_eq!(work::supported(p.path()), Err(expected));
+        assert_eq!(work::next(p.path(), NOW_MS).err(), Some(expected));
     }
     p.write_json(&file, &raw);
     let mut work = work::next(p.path(), NOW_MS).unwrap().unwrap();
@@ -645,18 +651,6 @@ fn token_keyed_req(
         NOW_MS,
     )
     .expect("valid token keyed request")
-}
-
-struct FailingWriter;
-
-impl io::Write for FailingWriter {
-    fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
-        Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe"))
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe"))
-    }
 }
 
 #[test]
@@ -1048,8 +1042,8 @@ fn denied_decisions_emit_exact_ack_frames_without_side_effects_or_poisoning() {
 }
 
 #[test]
-fn unkeyed_delivery_hands_off_privately_coalesces_duplicates_and_redacts_debug() {
-    let (profile, cipher, mut state) = setup_profile("handoff-unkeyed", None, None);
+fn unkeyed_delivery_commits_natively_and_deduplicates_signed_replay() {
+    let (profile, cipher, mut state) = setup_profile("native-unkeyed", None, None);
     let raw_body: Vec<u8> = vec![
         0x7b, 0x22, 0x73, 0x65, 0x63, 0x72, 0x65, 0x74, 0xff, 0x00, 0x7d,
     ];
@@ -1080,41 +1074,17 @@ fn unkeyed_delivery_hands_off_privately_coalesces_duplicates_and_redacts_debug()
         &cipher,
         &TimeZone::UTC,
     )
-    .expect("handoff decision");
+    .expect("commit decision");
 
-    assert!(dec.is_needs_host());
-    assert!(
-        dec.acks().is_empty(),
-        "must never ack before worker handles"
-    );
-    assert_eq!(
-        dec.wake_reason(),
-        Some(WakeReason::LiveWebhookHandoff(
-            NeedsHostReason::RequiresAgentContinuation
-        ))
-    );
-    assert!(!profile.path().join("state/bots-runtime.json").exists());
-    assert_eq!(state.in_flight_count(), 1);
+    assert!(dec.is_committed());
+    assert_eq!(dec.acks().len(), 1);
+    assert_eq!(dec.acks()[0].http_status, 202);
+    assert_eq!(dec.wake_reason(), Some(WakeReason::DrainQueuedWebhook));
+    assert!(profile.path().join("state/bots-runtime.json").exists());
+    assert_eq!(state.in_flight_count(), 0);
+    assert_eq!(state.signed_seen_count(), 1);
 
-    let handoff = match dec {
-        RouteDecision::NeedsHost(h) => h,
-        other => panic!("expected NeedsHost, got {other:?}"),
-    };
-    assert_eq!(handoff.delivery_id(), "wh_live1");
-    assert_eq!(handoff.entry_id(), ENTRY_SIG);
-    assert_eq!(handoff.bot_id(), Some(BOT_ID));
-    assert_eq!(handoff.auth_kind(), Some("github"));
-    assert!(handoff.has_signed_lease());
-
-    // Debug output must never expose secrets, headers, query, or body bytes.
-    let dbg = format!("{handoff:?}");
-    assert!(!dbg.contains(TEST_SECRET));
-    assert!(!dbg.contains(&sig));
-    assert!(!dbg.contains(canary_hdr));
-    assert!(!dbg.contains("qry_canary"));
-    assert!(!dbg.contains("secret"));
-
-    // Concurrent duplicate signed delivery coalesces as InFlight (no ack, no second handoff).
+    // Replaying the same signed unkeyed request returns RepeatAccepted without double-queueing.
     let dup_req = InboundRequest::from_parts(
         "wh_live2".into(),
         ENTRY_SIG.into(),
@@ -1133,114 +1103,65 @@ fn unkeyed_delivery_hands_off_privately_coalesces_duplicates_and_redacts_debug()
         &cipher,
         &TimeZone::UTC,
     )
-    .expect("in-flight decision");
-    assert!(dup_dec.acks().is_empty());
+    .expect("repeat decision");
+    assert_eq!(dup_dec.acks().len(), 1);
+    assert_eq!(dup_dec.acks()[0].http_status, 202);
     assert_eq!(dup_dec.wake_reason(), None);
     assert!(matches!(
         dup_dec,
-        RouteDecision::InFlight {
-            ref delivery_id,
-            ref primary_delivery_id,
+        RouteDecision::RepeatAccepted {
+            source: RepeatSource::InMemorySignedReplay,
             ..
-        } if delivery_id == "wh_live2" && primary_delivery_id == "wh_live1"
+        }
     ));
-
-    // Single-use private stdin write produces one exact NDJSON connector frame.
-    let mut stdin_pipe = Vec::new();
-    let lease = handoff
-        .write_private_stdin_line(&mut stdin_pipe)
-        .expect("write stdin line");
-    assert_eq!(stdin_pipe.last(), Some(&b'\n'));
-    let line = std::str::from_utf8(&stdin_pipe[..stdin_pipe.len() - 1]).expect("utf8 line");
-    assert!(!line.contains('\n'));
-    let round_tripped = InboundRequest::parse_connector_frame(line)
-        .expect("parse handoff frame")
-        .expect("webhook frame");
-    assert_eq!(round_tripped, req);
-
-    // Worker accepts primary -> settles BOTH primary and coalesced waiter!
-    let settled = state.settle_handoff(lease, DeliveryOutcome::Accepted, NOW_MS + 500);
-    assert!(settled.persisted_changed);
-    assert_eq!(state.in_flight_count(), 0);
-    assert_eq!(state.signed_seen_count(), 1);
-    assert_eq!(settled.acks.len(), 2);
-    assert_eq!(settled.acks[0].delivery_id, "wh_live1");
-    assert_eq!(settled.acks[0].http_status, 202);
-    assert_eq!(settled.acks[1].delivery_id, "wh_live2");
-    assert_eq!(settled.acks[1].http_status, 202);
 }
 
 #[test]
-fn failed_stdin_write_and_cancel_release_lease_without_poisoning_or_false_ack() {
-    let (profile, cipher, mut state) = setup_profile("handoff-cancel", None, None);
-    let body = br#"{"hello":"world"}"#;
-    let sig = github_sig(TEST_SECRET, body);
-    let make_req = |id: &str| {
-        InboundRequest::from_parts(
-            id.into(),
-            ENTRY_SIG.into(),
-            "POST",
-            hdrs(&[("x-hub-signature-256", &sig)]),
-            None,
-            body.to_vec(),
-            NOW_MS,
-        )
-        .expect("valid req")
-    };
+fn native_route_initializes_bots_db_on_fresh_profile_for_unkeyed_work() {
+    use super::super::state::work;
+    let (profile, cipher) = native_bot_profile("fresh-db-init", None);
+    assert!(!profile.path().join("state/bots.db").exists());
+    assert!(work::supported(profile.path()).is_ok());
 
-    // Write failure returns lease while scrubbing payload; settling Failed clears in_flight.
-    let dec = route_with_cipher_at(
-        &mut state,
-        profile.path(),
-        &make_req("wh_fail1"),
+    let mut route = RouteState::open_native(profile.path(), build_gate(&profile, &cipher), NOW_MS)
+        .expect("open native on fresh profile");
+    let req = InboundRequest::from_parts(
+        "wh_fresh1".into(),
+        ENTRY_TOK.into(),
+        "POST",
+        hdrs(&[
+            ("x-kettu-token", TEST_SECRET),
+            ("content-type", "application/json"),
+        ]),
+        None,
+        br#"{"hello":"fresh"}"#.to_vec(),
         NOW_MS,
-        &cipher,
-        &TimeZone::UTC,
     )
-    .expect("handoff");
-    let handoff = match dec {
-        RouteDecision::NeedsHost(h) => h,
-        other => panic!("expected NeedsHost, got {other:?}"),
-    };
-    let err = handoff
-        .write_private_stdin_line(&mut FailingWriter)
-        .expect_err("broken pipe");
-    let err_dbg = format!("{err:?}");
-    assert!(!err_dbg.contains(TEST_SECRET));
-    assert!(!err_dbg.contains(&sig));
-    let settled = state.settle_handoff(err.into_lease(), DeliveryOutcome::Failed, NOW_MS + 10);
-    assert!(settled.acks.is_empty());
-    assert!(!settled.persisted_changed);
-    assert_eq!(state.in_flight_count(), 0);
-    assert_eq!(state.signed_seen_count(), 0);
+    .expect("valid fresh req");
+    let dec = route
+        .route_with_cipher_at(profile.path(), &req, NOW_MS, &cipher, &TimeZone::UTC)
+        .expect("fresh commit");
+    assert!(dec.is_committed());
+    assert!(profile.path().join("state/bots.db").exists());
 
-    // Retry executes fresh (dedup was NOT poisoned), and `cancel_handoff` cleans up.
-    let dec2 = route_with_cipher_at(
-        &mut state,
-        profile.path(),
-        &make_req("wh_fail2"),
-        NOW_MS + 20,
-        &cipher,
-        &TimeZone::UTC,
-    )
-    .expect("retry handoff");
-    let handoff2 = match dec2 {
-        RouteDecision::NeedsHost(h) => h,
-        other => panic!("expected NeedsHost, got {other:?}"),
-    };
-    let cancelled = state.cancel_handoff(handoff2, NOW_MS + 30);
-    assert!(cancelled.acks.is_empty());
-    assert_eq!(state.in_flight_count(), 0);
-    assert_eq!(state.signed_seen_count(), 0);
+    let mut job = work::next(profile.path(), NOW_MS)
+        .expect("next work")
+        .expect("queued job");
+    assert_eq!(job.mode, "read-only");
+    job.claim(profile.path(), NOW_MS).expect("claim");
+    job.bind(profile.path(), "s-fresh", NOW_MS + 1)
+        .expect("bind");
+    job.finish(profile.path(), Ok("done"), NOW_MS + 2)
+        .expect("finish");
 }
 
 #[test]
-fn preflight_needs_host_reasons_cover_secret_store_schema_migration_and_runtime_version() {
-    // 1. Secret store unavailable (cipher disabled) -> pure preflight NeedsHost.
+fn preflight_route_errors_cover_secret_store_schema_migration_session_busy_and_runtime_version() {
+    // 1. Secret store unavailable (cipher disabled) -> SecretStoreUnavailable without side effects.
     let (profile, _cipher, mut state) = setup_profile("preflight-secret", None, None);
     let disabled = TestXorCipher::disabled();
     let req = signed_keyed_req("wh_sec1", "k1", None, br#"{"x":1}"#);
-    let dec = route_with_cipher_at(
+    let err = route_with_cipher_at(
         &mut state,
         profile.path(),
         &req,
@@ -1248,32 +1169,20 @@ fn preflight_needs_host_reasons_cover_secret_store_schema_migration_and_runtime_
         &disabled,
         &TimeZone::UTC,
     )
-    .expect("secret preflight handoff");
-    match dec {
-        RouteDecision::NeedsHost(h) => {
-            assert_eq!(h.reason(), NeedsHostReason::SecretStoreUnavailable);
-            assert_eq!(h.bot_id(), None);
-            assert_eq!(h.auth_kind(), None);
-            assert!(!h.has_signed_lease());
-            let (payload, lease) = h.into_private_stdin_payload();
-            let parsed = InboundRequest::parse_connector_frame(payload.as_str().expect("utf8"))
-                .expect("valid frame")
-                .expect("webhook");
-            assert_eq!(parsed, req);
-            let settled = state.settle_handoff(lease, DeliveryOutcome::Accepted, NOW_MS + 10);
-            assert_eq!(settled.acks.len(), 1);
-            assert_eq!(settled.acks[0].http_status, 202);
-        }
-        other => panic!("expected NeedsHost(SecretStoreUnavailable), got {other:?}"),
-    }
+    .expect_err("secret preflight error");
+    assert_eq!(err, RouteError::SecretStoreUnavailable);
+    assert_eq!(err.code(), "secret_store_unavailable");
+    assert!(!err.is_ambiguous_storage());
+    assert_eq!(state.in_flight_count(), 0);
+    assert_eq!(state.signed_seen_count(), 0);
 
-    // 2. Active running-sessions.json -> RequiresAgentContinuation.
+    // 2. Active running-sessions.json -> SessionBusy, lease released without poisoning dedup.
     let (profile2, cipher2, mut state2) = setup_profile("preflight-running", None, None);
     profile2.write_json(
         "state/running-sessions.json",
         &json!({ "version": 1, "sessions": [{ "id": "sess-1" }] }),
     );
-    let dec2 = route_with_cipher_at(
+    let err2 = route_with_cipher_at(
         &mut state2,
         profile2.path(),
         &signed_keyed_req("wh_run1", "k1", None, br#"{"x":1}"#),
@@ -1281,21 +1190,20 @@ fn preflight_needs_host_reasons_cover_secret_store_schema_migration_and_runtime_
         &cipher2,
         &TimeZone::UTC,
     )
-    .expect("running sessions handoff");
-    assert!(matches!(
-        dec2,
-        RouteDecision::NeedsHost(ref h)
-            if h.reason() == NeedsHostReason::RequiresAgentContinuation
-    ));
+    .expect_err("running sessions error");
+    assert_eq!(err2, RouteError::SessionBusy);
+    assert_eq!(err2.code(), "session_busy");
+    assert_eq!(state2.in_flight_count(), 0);
+    assert_eq!(state2.signed_seen_count(), 0);
 
-    // 3. Incompatible bots.db schema version -> IncompatibleDbSchema.
+    // 3. Incompatible bots.db schema version -> IncompatibleSchema.
     let (profile3, cipher3, mut state3) = setup_profile("preflight-dbver", None, None);
     {
         let conn = profile3.create_bots_db_v1();
         conn.execute_batch("PRAGMA user_version = 99;")
             .expect("bump user_version");
     }
-    let dec3 = route_with_cipher_at(
+    let err3 = route_with_cipher_at(
         &mut state3,
         profile3.path(),
         &signed_keyed_req("wh_dbv1", "k1", None, br#"{"x":1}"#),
@@ -1303,13 +1211,12 @@ fn preflight_needs_host_reasons_cover_secret_store_schema_migration_and_runtime_
         &cipher3,
         &TimeZone::UTC,
     )
-    .expect("db schema handoff");
-    assert!(matches!(
-        dec3,
-        RouteDecision::NeedsHost(ref h) if h.reason() == NeedsHostReason::IncompatibleDbSchema
-    ));
+    .expect_err("db schema error");
+    assert_eq!(err3, RouteError::IncompatibleSchema);
+    assert_eq!(err3.code(), "incompatible_schema");
+    assert_eq!(state3.in_flight_count(), 0);
 
-    // 4. Unmigrated legacy bots-requests.json -> RequiresHostMigration.
+    // 4. Unmigrated legacy bots-requests.json -> MigrationRequired.
     let (profile4, cipher4, mut state4) = setup_profile("preflight-legacy", None, None);
     profile4.write_json(
         "state/bots-requests.json",
@@ -1318,7 +1225,7 @@ fn preflight_needs_host_reasons_cover_secret_store_schema_migration_and_runtime_
             "requests": [{ "id": "req-legacy-1", "updatedAt": NOW_MS }]
         }),
     );
-    let dec4 = route_with_cipher_at(
+    let err4 = route_with_cipher_at(
         &mut state4,
         profile4.path(),
         &signed_keyed_req("wh_leg1", "k1", None, br#"{"x":1}"#),
@@ -1326,16 +1233,15 @@ fn preflight_needs_host_reasons_cover_secret_store_schema_migration_and_runtime_
         &cipher4,
         &TimeZone::UTC,
     )
-    .expect("legacy migration handoff");
-    assert!(matches!(
-        dec4,
-        RouteDecision::NeedsHost(ref h) if h.reason() == NeedsHostReason::RequiresHostMigration
-    ));
+    .expect_err("legacy migration error");
+    assert_eq!(err4, RouteError::MigrationRequired);
+    assert_eq!(err4.code(), "migration_required");
+    assert_eq!(state4.in_flight_count(), 0);
 
-    // 5. Unsupported bots-runtime.json version -> UnsupportedStateVersion.
+    // 5. Unsupported bots-runtime.json version -> UnsupportedVersion.
     let (profile5, cipher5, mut state5) = setup_profile("preflight-rtver", None, None);
     profile5.write_json("state/bots-runtime.json", &json!({ "version": 2 }));
-    let dec5 = route_with_cipher_at(
+    let err5 = route_with_cipher_at(
         &mut state5,
         profile5.path(),
         &signed_keyed_req("wh_rtv1", "k1", None, br#"{"x":1}"#),
@@ -1343,19 +1249,18 @@ fn preflight_needs_host_reasons_cover_secret_store_schema_migration_and_runtime_
         &cipher5,
         &TimeZone::UTC,
     )
-    .expect("runtime version handoff");
-    assert!(matches!(
-        dec5,
-        RouteDecision::NeedsHost(ref h) if h.reason() == NeedsHostReason::UnsupportedStateVersion
-    ));
+    .expect_err("runtime version error");
+    assert_eq!(err5, RouteError::UnsupportedVersion);
+    assert_eq!(err5.code(), "unsupported_version");
+    assert_eq!(state5.in_flight_count(), 0);
 
-    // 6. Wrong shape bots-runtime.json -> IncompatibleRuntimeState.
+    // 6. Wrong shape bots-runtime.json -> WrongShape.
     let (profile6, cipher6, mut state6) = setup_profile("preflight-shape", None, None);
     profile6.write_json(
         "state/bots-runtime.json",
         &json!({ "version": 1, "webhookSignedSeen": "not-an-object" }),
     );
-    let dec6 = route_with_cipher_at(
+    let err6 = route_with_cipher_at(
         &mut state6,
         profile6.path(),
         &signed_keyed_req("wh_shp1", "k1", None, br#"{"x":1}"#),
@@ -1363,16 +1268,14 @@ fn preflight_needs_host_reasons_cover_secret_store_schema_migration_and_runtime_
         &cipher6,
         &TimeZone::UTC,
     )
-    .expect("runtime shape handoff");
-    assert!(matches!(
-        dec6,
-        RouteDecision::NeedsHost(ref h)
-            if h.reason() == NeedsHostReason::IncompatibleRuntimeState
-    ));
+    .expect_err("runtime shape error");
+    assert_eq!(err6, RouteError::WrongShape);
+    assert_eq!(err6.code(), "wrong_shape");
+    assert_eq!(state6.in_flight_count(), 0);
 }
 
 #[test]
-fn ambiguous_storage_and_profile_errors_are_isolated_from_needs_host() {
+fn ambiguous_storage_and_profile_errors_are_typed_and_release_leases() {
     // 1. Negative timestamp -> InvalidInput before touching gate.
     let (profile, cipher, mut state) = setup_profile("err-isolation", None, None);
     let req = signed_keyed_req("wh_err1", "k1", None, br#"{"x":1}"#);
@@ -1402,7 +1305,7 @@ fn ambiguous_storage_and_profile_errors_are_isolated_from_needs_host() {
     );
 
     // 2. DatabaseError (corrupt request JSON inside valid v1 bots.db) -> AmbiguousStorage::Database,
-    //    never NeedsHost, lease released cleanly.
+    //    lease released cleanly.
     {
         let conn = profile.create_bots_db_v1();
         conn.execute(
@@ -1435,7 +1338,7 @@ fn ambiguous_storage_and_profile_errors_are_isolated_from_needs_host() {
     assert_eq!(state.in_flight_count(), 0);
     assert_eq!(state.signed_seen_count(), 0);
 
-    // 3. Invalid profile layout (`state` is a regular file, not a dir) -> InvalidProfile, never NeedsHost.
+    // 3. Invalid profile layout (`state` is a regular file, not a dir) -> InvalidProfile.
     let (profile2, cipher2, mut state2) = setup_profile("err-state-file", None, None);
     profile2.write("state", "not a directory");
     let prof_err = route_with_cipher_at(
@@ -1451,7 +1354,7 @@ fn ambiguous_storage_and_profile_errors_are_isolated_from_needs_host() {
     assert_eq!(state2.in_flight_count(), 0);
     assert_eq!(state2.signed_seen_count(), 0);
 
-    // 4. Pre-write SQLite busy lock (`BEGIN EXCLUSIVE` held) -> retryable 429 Denied, not NeedsHost.
+    // 4. Pre-write SQLite busy lock (`BEGIN EXCLUSIVE` held) -> retryable 429 Denied.
     let (profile3, cipher3, mut state3) = setup_profile("err-db-busy", None, None);
     let locker = profile3.create_bots_db_v1();
     locker
@@ -1466,7 +1369,7 @@ fn ambiguous_storage_and_profile_errors_are_isolated_from_needs_host() {
         &TimeZone::UTC,
     )
     .expect("busy is retryable 429");
-    assert!(!busy_dec.is_needs_host());
+    assert!(!busy_dec.is_committed());
     assert_eq!(busy_dec.acks().len(), 1);
     assert_eq!(busy_dec.acks()[0].http_status, 429);
     assert!(matches!(
@@ -1485,7 +1388,7 @@ fn ambiguous_storage_and_profile_errors_are_isolated_from_needs_host() {
 
 #[cfg(windows)]
 #[test]
-fn windows_locked_runtime_file_triggers_ambiguous_io_not_needs_host() {
+fn windows_locked_runtime_file_triggers_ambiguous_io_error() {
     use std::os::windows::fs::OpenOptionsExt;
 
     let (profile, cipher, mut state) = setup_profile("err-win-io", None, None);
@@ -1633,6 +1536,11 @@ fn native_bot_uses_only_explicit_full_access_and_respects_pending_holds() {
         assert_eq!(work.mode, mode);
         raw["grantHolds"] = json!([{"kind":"webhook","webhookId":ENTRY_SIG}]);
         p.write_json(&file, &raw);
-        assert_eq!(work::next(p.path(), NOW_MS).err(), Some("needs_host"));
+        let expected = if agent == "codex" {
+            "webhook_changed"
+        } else {
+            "operation_restricted"
+        };
+        assert_eq!(work::next(p.path(), NOW_MS).err(), Some(expected));
     }
 }

@@ -8,9 +8,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use rusqlite::Connection;
 use serde_json::{Map, Value, json};
 
-use super::content::{
-    has_kettu_diagram_refs, has_reference_images, rewrite_inline_markdown_images,
-};
+use super::content::{has_kettu_diagram_refs, rewrite_inline_markdown_images};
 use super::db;
 use super::html::{count_pages, decode_text};
 use super::office::{
@@ -22,9 +20,8 @@ use super::sheet_csv::{
     csv_as, csv_office_summary, csv_over, csv_shape_of, export_sheet_csv, read_csv_workbook,
 };
 use super::state::{
-    FileStamp, ProfileContext, clear_project_file_sync, create_isolated_scratch_dir,
-    is_symlink_or_reparse, load_project_files, now_ms, read_content_bytes, save_office_link,
-    save_project_file_sync,
+    FileStamp, ProfileContext, clear_project_file_sync, is_symlink_or_reparse, load_project_files,
+    now_ms, read_content_bytes, save_office_link, save_project_file_sync,
 };
 use super::types::*;
 use super::validate::{parse_canvas_doc_validate, parse_deck_validate, parse_workbook_validate};
@@ -39,14 +36,6 @@ enum ProjectProbe {
     Missing,
     File(FileStamp),
     Directory,
-}
-
-fn no_host_after_commit(err: &'static str) -> &'static str {
-    if err == NEEDS_HOST {
-        "request_failed"
-    } else {
-        err
-    }
 }
 
 fn stamp_from_meta(meta: &fs::Metadata) -> FileStamp {
@@ -458,7 +447,13 @@ pub(crate) fn handle_save_to_project(
     sync: bool,
     replace: bool,
 ) -> Result<(String, bool), &'static str> {
-    let head = db::get_found_version(conn, id, None, ctx.account_id.as_deref())?;
+    let head = db::get_found_version(
+        conn,
+        id,
+        None,
+        ctx.account_id.as_deref(),
+        &ctx.legacy_owners,
+    )?;
     if head.artifact.deleted_at.is_some() {
         return Err("conflict");
     }
@@ -477,7 +472,13 @@ pub(crate) fn handle_save_to_project(
         return Err("project_unavailable");
     }
 
-    let found = db::get_found_version(conn, id, Some(version), ctx.account_id.as_deref())?;
+    let found = db::get_found_version(
+        conn,
+        id,
+        Some(version),
+        ctx.account_id.as_deref(),
+        &ctx.legacy_owners,
+    )?;
     if found.type_info.as_ref().map(|t| t.name.as_str()) != Some("document") {
         return Err("operation_restricted");
     }
@@ -488,8 +489,8 @@ pub(crate) fn handle_save_to_project(
         .ok_or("request_failed")?;
     let doc_bytes = read_content_bytes(profile, &entry.hash, MAX_DISK_FILE_BYTES)?;
     let doc_text = String::from_utf8_lossy(&doc_bytes);
-    if has_kettu_diagram_refs(&doc_text) || has_reference_images(&doc_text) {
-        return Err(NEEDS_HOST);
+    if has_kettu_diagram_refs(&doc_text) {
+        return Err("operation_restricted");
     }
 
     let root = resolve_project_root(&found.artifact.project)?;
@@ -756,13 +757,118 @@ pub(crate) fn handle_save_to_project(
             saved_images_dir.as_deref(),
             &md_stamp,
             saved_pictures.as_ref(),
-        )
-        .map_err(no_host_after_commit)?
+        )?
     } else {
-        clear_project_file_sync(profile, id).map_err(no_host_after_commit)?
+        clear_project_file_sync(profile, id)?
     };
-    ctx.project_files = load_project_files(profile).map_err(no_host_after_commit)?;
+    ctx.project_files = load_project_files(profile)?;
     Ok((file.to_owned(), changed))
+}
+
+/// Synchronizes a newly committed version to an actively synced project Markdown or Office file,
+/// stopping sync and returning a `syncStopped` event if the file changed externally on disk.
+pub(crate) fn sync_after_write(
+    profile: &Path,
+    conn: &Connection,
+    ctx: &mut ProfileContext,
+    projects: &[(String, String)],
+    id: &str,
+    version: i64,
+) -> Option<Value> {
+    if let Some(synced_path) = ctx.project_files.synced.get(id).cloned() {
+        let expected_stamp = ctx
+            .project_files
+            .synced_entry_raw(id)
+            .and_then(|e| e.get("stamp"))
+            .and_then(Value::as_object)
+            .and_then(|s| {
+                let mtime = s
+                    .get("mtime")
+                    .and_then(Value::as_f64)
+                    .filter(|m| m.is_finite() && *m >= 0.0)?;
+                let size = s.get("size").and_then(safe_i64).filter(|&n| n >= 0)?;
+                Some(FileStamp { mtime, size })
+            });
+        if let Some(ref exp) = expected_stamp
+            && let Ok(art) =
+                db::get_artifact_record(conn, id, ctx.account_id.as_deref(), &ctx.legacy_owners)
+            && let Ok(root) = resolve_project_root(&art.project)
+        {
+            let cur = project_stamp(&root, &synced_path).ok().flatten();
+            if !same_stamp(exp, cur.as_ref()) {
+                let _ = clear_project_file_sync(profile, id);
+                if let Ok(reloaded) = load_project_files(profile) {
+                    ctx.project_files = reloaded;
+                }
+                return Some(json!({
+                    "event": "syncStopped",
+                    "id": id,
+                    "path": sanitize_line(&synced_path, 260),
+                }));
+            }
+        }
+        let _ = handle_save_to_project(
+            profile,
+            conn,
+            ctx,
+            projects,
+            id,
+            version,
+            &synced_path,
+            true,
+            true,
+        );
+        return None;
+    }
+
+    let office_sync_path = ctx
+        .project_files
+        .office
+        .get(id)
+        .filter(|v| v.get("sync").and_then(Value::as_bool) == Some(true))
+        .and_then(|v| v.get("path"))
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    if let Some(office_path) = office_sync_path {
+        match handle_save_back(profile, conn, ctx, projects, id, version, None, None, false) {
+            Ok(_) => {}
+            Err("conflict") => {
+                if let Some(Value::Object(mut link)) =
+                    ctx.project_files.office_link_raw(id).cloned()
+                {
+                    link.insert("sync".into(), json!(false));
+                    link.insert("stopped".into(), json!("changed"));
+                    let _ = save_office_link(profile, id, Value::Object(link));
+                    if let Ok(reloaded) = load_project_files(profile) {
+                        ctx.project_files = reloaded;
+                    }
+                }
+                return Some(json!({
+                    "event": "syncStopped",
+                    "id": id,
+                    "path": sanitize_line(&office_path, 260),
+                }));
+            }
+            Err("invalid_request") => {
+                if let Some(Value::Object(mut link)) =
+                    ctx.project_files.office_link_raw(id).cloned()
+                {
+                    link.insert("sync".into(), json!(false));
+                    let _ = save_office_link(profile, id, Value::Object(link));
+                    if let Ok(reloaded) = load_project_files(profile) {
+                        ctx.project_files = reloaded;
+                    }
+                }
+                return Some(json!({
+                    "event": "syncStopped",
+                    "id": id,
+                    "path": sanitize_line(&office_path, 260),
+                }));
+            }
+            Err(_) => {}
+        }
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -1096,7 +1202,7 @@ fn store_for_create<'a>(
 ) -> Result<&'a mut Connection, &'static str> {
     if db.is_none() {
         crate::desktop::threads::create_if_missing(profile)?;
-        *db = Some(db::open_write(profile).map_err(no_host_after_commit)?);
+        *db = Some(db::open_write(profile)?);
     }
     db.as_mut().ok_or("request_failed")
 }
@@ -1108,10 +1214,6 @@ pub(crate) fn handle_import(
     chosen_path: &str,
     project: Option<&str>,
 ) -> Result<(Value, bool), &'static str> {
-    if project.is_none() && ctx.has_custom_scratch_root() {
-        return Err(NEEDS_HOST);
-    }
-
     let target_project = match project {
         Some(p) => {
             if resolve_project_root(p).is_err() {
@@ -1131,7 +1233,6 @@ pub(crate) fn handle_import(
 
     let payload = match read_import_source(chosen_path) {
         Ok(p) => p,
-        Err(NEEDS_HOST) => return Err(NEEDS_HOST),
         Err(reason) => {
             return Ok((
                 json!({
@@ -1149,8 +1250,8 @@ pub(crate) fn handle_import(
     let (folder, created_scratch) = match target_project {
         Some(p) => (p, None),
         None => {
-            let dir = create_isolated_scratch_dir(profile, at)?;
-            (dir.to_string_lossy().into_owned(), Some(dir))
+            let (dir, created) = ctx.create_scratch_dir(profile, at)?;
+            (dir.to_string_lossy().into_owned(), created.then_some(dir))
         }
     };
     let id = match new_artifact_id(at) {
@@ -1159,7 +1260,7 @@ pub(crate) fn handle_import(
             if let Some(dir) = created_scratch {
                 let _ = fs::remove_dir(dir);
             }
-            return Err(no_host_after_commit(e));
+            return Err(e);
         }
     };
     if let Err(e) = db::create_artifact(
@@ -1179,7 +1280,7 @@ pub(crate) fn handle_import(
         if let Some(dir) = created_scratch {
             let _ = fs::remove_dir(dir);
         }
-        return Err(no_host_after_commit(e));
+        return Err(e);
     }
     Ok((
         json!({
@@ -1324,7 +1425,7 @@ pub(crate) fn handle_open_office_file(
         Some(&type_info),
         at,
         ctx.account_id.as_deref(),
-    ).map_err(no_host_after_commit)?;
+    )?;
 
     let lost_json: Vec<Value> = lost
         .iter()
@@ -1342,8 +1443,8 @@ pub(crate) fn handle_open_office_file(
         link.insert("csv".into(), json!({ "bom": bom, "crlf": crlf }));
     }
     link.insert("stamp".into(), stamp.to_json());
-    save_office_link(profile, &id, Value::Object(link)).map_err(no_host_after_commit)?;
-    ctx.project_files = load_project_files(profile).map_err(no_host_after_commit)?;
+    save_office_link(profile, &id, Value::Object(link))?;
+    ctx.project_files = load_project_files(profile)?;
     Ok(id)
 }
 
@@ -1359,7 +1460,8 @@ pub(crate) fn handle_save_back(
     ask_opt: Option<bool>,
     replace: bool,
 ) -> Result<String, &'static str> {
-    let artifact = db::get_artifact_record(conn, id, ctx.account_id.as_deref())?;
+    let artifact =
+        db::get_artifact_record(conn, id, ctx.account_id.as_deref(), &ctx.legacy_owners)?;
     if artifact.deleted_at.is_some() {
         return Err("conflict");
     }
@@ -1395,7 +1497,13 @@ pub(crate) fn handle_save_back(
             .and_then(Value::as_str)
             .ok_or("request_failed")?,
     );
-    let found = db::get_found_version(conn, id, Some(version), ctx.account_id.as_deref())?;
+    let found = db::get_found_version(
+        conn,
+        id,
+        Some(version),
+        ctx.account_id.as_deref(),
+        &ctx.legacy_owners,
+    )?;
     if found.type_info.as_ref().map(|t| t.name.as_str()) != Some(expected_type) {
         return Err("invalid_request");
     }
@@ -1439,8 +1547,7 @@ pub(crate) fn handle_save_back(
                 .collect();
             updated_link.insert("lost".into(), Value::Array(lost_json));
             updated_link.insert("hides".into(), json!(true));
-            save_office_link(profile, id, Value::Object(updated_link.clone()))
-                .map_err(no_host_after_commit)?;
+            save_office_link(profile, id, Value::Object(updated_link.clone()))?;
         }
         return Err("invalid_request");
     }
@@ -1533,7 +1640,7 @@ pub(crate) fn handle_save_back(
             let doc_bytes = read_content_bytes(profile, &entry.hash, MAX_DISK_FILE_BYTES)?;
             let doc_text = String::from_utf8_lossy(&doc_bytes);
             if has_kettu_diagram_refs(&doc_text) {
-                return Err(NEEDS_HOST);
+                return Err("operation_restricted");
             }
             let mut images = HashMap::new();
             for f in &found.files {
@@ -1598,7 +1705,7 @@ pub(crate) fn handle_save_back(
     if next_sync {
         updated_link.remove("stopped");
     }
-    save_office_link(profile, id, Value::Object(updated_link)).map_err(no_host_after_commit)?;
-    ctx.project_files = load_project_files(profile).map_err(no_host_after_commit)?;
+    save_office_link(profile, id, Value::Object(updated_link))?;
+    ctx.project_files = load_project_files(profile)?;
     Ok(rel_path)
 }

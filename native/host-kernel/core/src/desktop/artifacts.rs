@@ -2,21 +2,26 @@
 //! `<profile>/artifacts/content/`, `<profile>/state/artifact-positions.json`, and
 //! `<profile>/state/artifact-project-files.json`.
 //!
-//! Covers daily local reads, listings, content projections, version inspection/restore,
-//! comments, positions, HTML inspection/edits, document writes, and consent/sync management
-//! while preserving exact account ownership, project/session authorization, and payload bounds.
-//! Operations requiring JS engines, Office/export/import pipelines, live canvases, or host-owned
-//! frame/runtime state fail closed with `Err("needs_host")` before performing any write.
+//! Covers local reads, listings, content projections (including diagram SVG layout), version
+//! inspection/restore, comments (including node-anchored re-anchoring), positions, HTML
+//! inspection/edits, canvas operations/conversion, document/typed writes with project sync,
+//! Office import/export/save-back, offline frames/captures, runtime capabilities, and consent
+//! management while preserving exact account ownership, project/session authorization, and payload
+//! bounds.
 
+mod canvas;
 mod content;
 mod db;
+mod diagram;
 mod export;
+mod frame;
 mod html;
 mod image;
 pub mod mcp;
 mod office;
 mod parse;
 mod project_fs;
+mod runtime;
 mod sheet_csv;
 mod state;
 mod types;
@@ -35,7 +40,7 @@ use serde_json::{Map, Value, json};
 use content::{
     check_document_for_write, compute_version_changes, extract_document_anchors,
     extract_document_images, extract_sheet_content, extract_slides_content, extract_web_overview,
-    find_document_anchor, read_canvas_overview, sanitize_thread_wire,
+    find_document_anchor, read_canvas_overview, reanchor_node_threads, sanitize_thread_wire,
 };
 use html::{
     HtmlPreviewMode, count_pages, edit_element, find_html_anchor, html_preview_mode,
@@ -44,8 +49,9 @@ use html::{
 use image::build_image_response;
 use parse::{ParsedCommentAnchorInput, ParsedRequest, parse_request};
 use state::{
-    ProfileContext, check_profile_ready_for_local, keep_local_position, load_project_files, now_ms,
-    read_content_bytes, read_legacy_kettu_owner_ids, read_local_position, stop_project_file_sync,
+    ProfileContext, check_profile_ready_for_local, ensure_profile_root_for_create,
+    keep_local_position, load_project_files, now_ms, read_content_bytes, read_local_position,
+    stop_project_file_sync,
 };
 use types::*;
 
@@ -103,16 +109,25 @@ fn dispatch(
     let profile_exists = check_profile_ready_for_local(profile)?;
 
     if !profile_exists {
-        return handle_without_profile(&req, projects).map(|v| (v, Vec::new()));
+        match &req {
+            ParsedRequest::OpenOfficeFile { project_path, .. } => {
+                if !is_authorized_project(project_path, projects) {
+                    return Err("project_unavailable");
+                }
+                ensure_profile_root_for_create(profile)?;
+            }
+            ParsedRequest::Import { .. } => {
+                ensure_profile_root_for_create(profile)?;
+            }
+            _ => return handle_without_profile(&req, projects).map(|v| (v, Vec::new())),
+        }
     }
 
     let mut ctx = ProfileContext::load(profile, sessions)?;
-    let legacy_owner_ids = read_legacy_kettu_owner_ids(profile)?;
 
     match req {
         ParsedRequest::List => {
             let conn = db::open_read(profile)?;
-            check_legacy_owners(conn.as_ref(), &legacy_owner_ids)?;
             let lists = fetch_lists_from_conn(conn.as_ref(), &ctx)?;
             let mut obj = lists;
             obj.insert("action".into(), json!("list"));
@@ -120,9 +135,8 @@ fn dispatch(
         }
         ParsedRequest::Hidden => {
             let conn = db::open_read(profile)?;
-            check_legacy_owners(conn.as_ref(), &legacy_owner_ids)?;
             let ids = match conn.as_ref() {
-                Some(c) => db::hidden_ids(c, ctx.account_id.as_deref())?,
+                Some(c) => db::hidden_ids(c, ctx.account_id.as_deref(), &ctx.legacy_owners)?,
                 None => Vec::new(),
             };
             Ok((
@@ -138,19 +152,11 @@ fn dispatch(
             id,
             version,
             mark_seen,
-        } => handle_read(
-            profile,
-            &ctx,
-            &legacy_owner_ids,
-            projects,
-            &id,
-            version,
-            mark_seen,
-        ),
+        } => handle_read(profile, &ctx, projects, &id, version, mark_seen),
         ParsedRequest::Rename { id, title } => {
-            let mut conn = open_write_checked(profile, &legacy_owner_ids)?;
+            let mut conn = open_write_checked(profile, &ctx.legacy_owners)?;
             let changed = db::rename_artifact(&mut conn, &id, &title, ctx.account_id.as_deref())?;
-            let mut lists = fetch_lists_from_conn(Some(&conn), &ctx).map_err(post_commit_err)?;
+            let mut lists = fetch_lists_from_conn(Some(&conn), &ctx)?;
             lists.insert("action".into(), json!("rename"));
             lists.insert("id".into(), json!(id));
             lists.insert("title".into(), json!(title));
@@ -162,25 +168,25 @@ fn dispatch(
             Ok((Value::Object(lists), events))
         }
         ParsedRequest::Trash { id } => {
-            let mut conn = open_write_checked(profile, &legacy_owner_ids)?;
+            let mut conn = open_write_checked(profile, &ctx.legacy_owners)?;
             db::trash_artifact(&mut conn, &id, now_ms(), ctx.account_id.as_deref())?;
-            let mut lists = fetch_lists_from_conn(Some(&conn), &ctx).map_err(post_commit_err)?;
+            let mut lists = fetch_lists_from_conn(Some(&conn), &ctx)?;
             lists.insert("action".into(), json!("trash"));
             lists.insert("id".into(), json!(id));
             Ok((Value::Object(lists), vec![event_changed()]))
         }
         ParsedRequest::Restore { id } => {
-            let mut conn = open_write_checked(profile, &legacy_owner_ids)?;
+            let mut conn = open_write_checked(profile, &ctx.legacy_owners)?;
             db::restore_artifact(&mut conn, &id, ctx.account_id.as_deref())?;
-            let mut lists = fetch_lists_from_conn(Some(&conn), &ctx).map_err(post_commit_err)?;
+            let mut lists = fetch_lists_from_conn(Some(&conn), &ctx)?;
             lists.insert("action".into(), json!("restore"));
             lists.insert("id".into(), json!(id));
             Ok((Value::Object(lists), vec![event_changed()]))
         }
         ParsedRequest::Erase { id } => {
-            let mut conn = open_write_checked(profile, &legacy_owner_ids)?;
+            let mut conn = open_write_checked(profile, &ctx.legacy_owners)?;
             db::erase_artifact(&mut conn, profile, &id, ctx.account_id.as_deref())?;
-            let mut lists = fetch_lists_from_conn(Some(&conn), &ctx).map_err(post_commit_err)?;
+            let mut lists = fetch_lists_from_conn(Some(&conn), &ctx)?;
             lists.insert("action".into(), json!("erase"));
             lists.insert("id".into(), json!(id));
             Ok((Value::Object(lists), vec![event_changed()]))
@@ -190,23 +196,22 @@ fn dispatch(
             version,
             base_version,
         } => {
-            let mut conn = open_write_checked(profile, &legacy_owner_ids)?;
-            let artifact = db::get_artifact_record(&conn, &id, ctx.account_id.as_deref())?;
+            let mut conn = open_write_checked(profile, &ctx.legacy_owners)?;
+            let artifact =
+                db::get_artifact_record(&conn, &id, ctx.account_id.as_deref(), &ctx.legacy_owners)?;
             if artifact.deleted_at.is_some() {
                 return Err("conflict");
             }
             if artifact.head != base_version || version >= artifact.head {
                 return Err("conflict");
             }
-            // Verify target version exists and can be rendered locally before writing.
-            let target =
-                db::get_found_version(&conn, &id, Some(version), ctx.account_id.as_deref())?;
-            if ctx.project_files.is_actively_synced(&id)
-                || target.type_info.as_ref().map(|t| t.name.as_str()) == Some("diagram")
-                || db::has_node_anchored_threads(&conn, &id)?
-            {
-                return Err(NEEDS_HOST);
-            }
+            let _target = db::get_found_version(
+                &conn,
+                &id,
+                Some(version),
+                ctx.account_id.as_deref(),
+                &ctx.legacy_owners,
+            )?;
             let next_ver = db::restore_version(
                 &mut conn,
                 &id,
@@ -215,6 +220,8 @@ fn dispatch(
                 now_ms(),
                 ctx.account_id.as_deref(),
             )?;
+            let sync_event =
+                project_fs::sync_after_write(profile, &conn, &mut ctx, projects, &id, next_ver);
             let (detail, _) = build_detail(
                 profile,
                 &conn,
@@ -224,28 +231,33 @@ fn dispatch(
                 Some(next_ver),
                 false,
                 false,
-            )
-            .map_err(post_commit_err)?;
-            let mut lists = fetch_lists_from_conn(Some(&conn), &ctx).map_err(post_commit_err)?;
+            )?;
+            let mut lists = fetch_lists_from_conn(Some(&conn), &ctx)?;
             lists.insert("action".into(), json!("restoreVersion"));
             lists.insert("id".into(), json!(id));
             lists.insert("version".into(), json!(next_ver));
             lists.insert("detail".into(), detail);
-            Ok((
-                Value::Object(lists),
-                vec![event_changed(), event_version(&id, next_ver)],
-            ))
+            let mut events = vec![event_changed(), event_version(&id, next_ver)];
+            if let Some(ev) = sync_event {
+                events.push(ev);
+            }
+            Ok((Value::Object(lists), events))
         }
         ParsedRequest::Watch { id } => {
             let Some(conn) = db::open_read(profile)? else {
                 return Err("not_found");
             };
-            check_legacy_owners(Some(&conn), &legacy_owner_ids)?;
-            let found = db::get_found_version(&conn, &id, None, ctx.account_id.as_deref())?;
+            let found = db::get_found_version(
+                &conn,
+                &id,
+                None,
+                ctx.account_id.as_deref(),
+                &ctx.legacy_owners,
+            )?;
             if let Some(ti) = &found.type_info
                 && ti.format != 1
             {
-                return Err(NEEDS_HOST);
+                return Err("operation_restricted");
             }
             Ok((json!({ "action": "watch", "id": id }), Vec::new()))
         }
@@ -254,8 +266,8 @@ fn dispatch(
             let Some(conn) = db::open_read(profile)? else {
                 return Err("not_found");
             };
-            check_legacy_owners(Some(&conn), &legacy_owner_ids)?;
-            let _ = db::get_artifact_record(&conn, &id, ctx.account_id.as_deref())?;
+            let _ =
+                db::get_artifact_record(&conn, &id, ctx.account_id.as_deref(), &ctx.legacy_owners)?;
             Ok((
                 json!({ "action": "view", "id": id, "page": page }),
                 Vec::new(),
@@ -265,8 +277,8 @@ fn dispatch(
             let Some(conn) = db::open_read(profile)? else {
                 return Err("not_found");
             };
-            check_legacy_owners(Some(&conn), &legacy_owner_ids)?;
-            let _ = db::get_artifact_record(&conn, &id, ctx.account_id.as_deref())?;
+            let _ =
+                db::get_artifact_record(&conn, &id, ctx.account_id.as_deref(), &ctx.legacy_owners)?;
             let pos = read_local_position(profile, &id)?;
             Ok((
                 json!({ "action": "position", "id": id, "position": pos }),
@@ -277,8 +289,8 @@ fn dispatch(
             let Some(conn) = db::open_read(profile)? else {
                 return Err("not_found");
             };
-            check_legacy_owners(Some(&conn), &legacy_owner_ids)?;
-            let artifact = db::get_artifact_record(&conn, &id, ctx.account_id.as_deref())?;
+            let artifact =
+                db::get_artifact_record(&conn, &id, ctx.account_id.as_deref(), &ctx.legacy_owners)?;
             if artifact.deleted_at.is_some() {
                 return Err("conflict");
             }
@@ -289,8 +301,13 @@ fn dispatch(
             let Some(conn) = db::open_read(profile)? else {
                 return Err("not_found");
             };
-            check_legacy_owners(Some(&conn), &legacy_owner_ids)?;
-            let found = db::get_found_version(&conn, &id, None, ctx.account_id.as_deref())?;
+            let found = db::get_found_version(
+                &conn,
+                &id,
+                None,
+                ctx.account_id.as_deref(),
+                &ctx.legacy_owners,
+            )?;
             let raw_threads = read_and_reanchor_threads(profile, &conn, &found, &ctx)?;
             let truncated = raw_threads.len() > MAX_THREADS;
             let threads: Vec<Value> = raw_threads
@@ -309,8 +326,14 @@ fn dispatch(
             ))
         }
         ParsedRequest::Comment { id, body, anchor } => {
-            let mut conn = open_write_checked(profile, &legacy_owner_ids)?;
-            let found = db::get_found_version(&conn, &id, None, ctx.account_id.as_deref())?;
+            let mut conn = open_write_checked(profile, &ctx.legacy_owners)?;
+            let found = db::get_found_version(
+                &conn,
+                &id,
+                None,
+                ctx.account_id.as_deref(),
+                &ctx.legacy_owners,
+            )?;
             if found.artifact.deleted_at.is_some() {
                 return Err("conflict");
             }
@@ -342,7 +365,7 @@ fn dispatch(
             thread_id,
             body,
         } => {
-            let mut conn = open_write_checked(profile, &legacy_owner_ids)?;
+            let mut conn = open_write_checked(profile, &ctx.legacy_owners)?;
             let updated = db::reply_thread(
                 &mut conn,
                 &id,
@@ -362,7 +385,7 @@ fn dispatch(
             thread_id,
             resolved,
         } => {
-            let mut conn = open_write_checked(profile, &legacy_owner_ids)?;
+            let mut conn = open_write_checked(profile, &ctx.legacy_owners)?;
             let updated = db::resolve_thread(
                 &mut conn,
                 &id,
@@ -378,7 +401,7 @@ fn dispatch(
             ))
         }
         ParsedRequest::DeleteComment { id, thread_id } => {
-            let mut conn = open_write_checked(profile, &legacy_owner_ids)?;
+            let mut conn = open_write_checked(profile, &ctx.legacy_owners)?;
             db::delete_thread(&mut conn, &id, &thread_id, ctx.account_id.as_deref())?;
             Ok((
                 json!({ "action": "deleteComment", "id": id, "threadId": thread_id }),
@@ -390,7 +413,7 @@ fn dispatch(
             thread_id,
             comment_n,
         } => {
-            let mut conn = open_write_checked(profile, &legacy_owner_ids)?;
+            let mut conn = open_write_checked(profile, &ctx.legacy_owners)?;
             let updated = db::delete_comment_message(
                 &mut conn,
                 &id,
@@ -418,8 +441,14 @@ fn dispatch(
             thread_id,
             anchor,
         } => {
-            let mut conn = open_write_checked(profile, &legacy_owner_ids)?;
-            let found = db::get_found_version(&conn, &id, None, ctx.account_id.as_deref())?;
+            let mut conn = open_write_checked(profile, &ctx.legacy_owners)?;
+            let found = db::get_found_version(
+                &conn,
+                &id,
+                None,
+                ctx.account_id.as_deref(),
+                &ctx.legacy_owners,
+            )?;
             if found.artifact.deleted_at.is_some() {
                 return Err("conflict");
             }
@@ -448,7 +477,7 @@ fn dispatch(
             session_id,
             sent_comments,
         } => {
-            let mut conn = open_write_checked(profile, &legacy_owner_ids)?;
+            let mut conn = open_write_checked(profile, &ctx.legacy_owners)?;
             db::mark_threads_sent(
                 &mut conn,
                 &id,
@@ -472,9 +501,13 @@ fn dispatch(
             let Some(conn) = db::open_read(profile)? else {
                 return Err("not_found");
             };
-            check_legacy_owners(Some(&conn), &legacy_owner_ids)?;
-            let found =
-                db::get_found_version(&conn, &id, Some(version), ctx.account_id.as_deref())?;
+            let found = db::get_found_version(
+                &conn,
+                &id,
+                Some(version),
+                ctx.account_id.as_deref(),
+                &ctx.legacy_owners,
+            )?;
             if found.version.version != version {
                 return Err("conflict");
             }
@@ -524,9 +557,13 @@ fn dispatch(
             let Some(conn) = db::open_read(profile)? else {
                 return Err("not_found");
             };
-            check_legacy_owners(Some(&conn), &legacy_owner_ids)?;
-            let found =
-                db::get_found_version(&conn, &id, Some(version), ctx.account_id.as_deref())?;
+            let found = db::get_found_version(
+                &conn,
+                &id,
+                Some(version),
+                ctx.account_id.as_deref(),
+                &ctx.legacy_owners,
+            )?;
             let entry = found
                 .files
                 .iter()
@@ -552,9 +589,13 @@ fn dispatch(
             let Some(conn) = db::open_read(profile)? else {
                 return Err("not_found");
             };
-            check_legacy_owners(Some(&conn), &legacy_owner_ids)?;
-            let found =
-                db::get_found_version(&conn, &id, Some(version), ctx.account_id.as_deref())?;
+            let found = db::get_found_version(
+                &conn,
+                &id,
+                Some(version),
+                ctx.account_id.as_deref(),
+                &ctx.legacy_owners,
+            )?;
             let entry = found
                 .files
                 .iter()
@@ -580,8 +621,14 @@ fn dispatch(
             path,
             values,
         } => {
-            let mut conn = open_write_checked(profile, &legacy_owner_ids)?;
-            let found = db::get_found_version(&conn, &id, None, ctx.account_id.as_deref())?;
+            let mut conn = open_write_checked(profile, &ctx.legacy_owners)?;
+            let found = db::get_found_version(
+                &conn,
+                &id,
+                None,
+                ctx.account_id.as_deref(),
+                &ctx.legacy_owners,
+            )?;
             if found.artifact.deleted_at.is_some() {
                 return Err("conflict");
             }
@@ -600,11 +647,6 @@ fn dispatch(
                 .ok_or("not_found")?;
             if !is_html_path(&file.path) {
                 return Err("not_found");
-            }
-            if ctx.project_files.is_actively_synced(&id)
-                || db::has_node_anchored_threads(&conn, &id)?
-            {
-                return Err(NEEDS_HOST);
             }
             db::check_from_base(&conn, &found.artifact, base_version, &[path.clone()], false)?;
             let raw_bytes = read_content_bytes(profile, &file.hash, MAX_DISK_FILE_BYTES)?;
@@ -635,9 +677,8 @@ fn dispatch(
                 Some(next_ver),
                 false,
                 false,
-            )
-            .map_err(post_commit_err)?;
-            let mut lists = fetch_lists_from_conn(Some(&conn), &ctx).map_err(post_commit_err)?;
+            )?;
+            let mut lists = fetch_lists_from_conn(Some(&conn), &ctx)?;
             lists.insert("action".into(), json!("setParams"));
             lists.insert("id".into(), json!(id));
             lists.insert("version".into(), json!(next_ver));
@@ -655,8 +696,14 @@ fn dispatch(
             style,
             text,
         } => {
-            let mut conn = open_write_checked(profile, &legacy_owner_ids)?;
-            let found = db::get_found_version(&conn, &id, None, ctx.account_id.as_deref())?;
+            let mut conn = open_write_checked(profile, &ctx.legacy_owners)?;
+            let found = db::get_found_version(
+                &conn,
+                &id,
+                None,
+                ctx.account_id.as_deref(),
+                &ctx.legacy_owners,
+            )?;
             if found.artifact.deleted_at.is_some() {
                 return Err("conflict");
             }
@@ -675,11 +722,6 @@ fn dispatch(
                 .ok_or("not_found")?;
             if !is_html_path(&file.path) {
                 return Err("not_found");
-            }
-            if ctx.project_files.is_actively_synced(&id)
-                || db::has_node_anchored_threads(&conn, &id)?
-            {
-                return Err(NEEDS_HOST);
             }
             db::check_from_base(&conn, &found.artifact, base_version, &[path.clone()], false)?;
             let raw_bytes = read_content_bytes(profile, &file.hash, MAX_DISK_FILE_BYTES)?;
@@ -718,9 +760,8 @@ fn dispatch(
                 Some(next_ver),
                 false,
                 false,
-            )
-            .map_err(post_commit_err)?;
-            let mut lists = fetch_lists_from_conn(Some(&conn), &ctx).map_err(post_commit_err)?;
+            )?;
+            let mut lists = fetch_lists_from_conn(Some(&conn), &ctx)?;
             lists.insert("action".into(), json!("editElement"));
             lists.insert("id".into(), json!(id));
             lists.insert("version".into(), json!(next_ver));
@@ -735,8 +776,14 @@ fn dispatch(
             base_version,
             text,
         } => {
-            let mut conn = open_write_checked(profile, &legacy_owner_ids)?;
-            let found = db::get_found_version(&conn, &id, None, ctx.account_id.as_deref())?;
+            let mut conn = open_write_checked(profile, &ctx.legacy_owners)?;
+            let found = db::get_found_version(
+                &conn,
+                &id,
+                None,
+                ctx.account_id.as_deref(),
+                &ctx.legacy_owners,
+            )?;
             if found.artifact.deleted_at.is_some() {
                 return Err("conflict");
             }
@@ -744,21 +791,7 @@ fn dispatch(
                 return Err("operation_restricted");
             };
             if type_info.format != 1 {
-                return Err(NEEDS_HOST);
-            }
-            if type_info.name == "diagram" {
-                // Validate diagram JSON before delegating; rendering diagram detail needs host SVG engine.
-                validate::parse_diagram_validate(&text)?;
-                return Err(NEEDS_HOST);
-            }
-            if found.artifact.head != base_version {
-                return Err("conflict");
-            }
-            // Active project/office sync or node-anchored threads delegate to Node before any write.
-            if ctx.project_files.is_actively_synced(&id)
-                || db::has_node_anchored_threads(&conn, &id)?
-            {
-                return Err(NEEDS_HOST);
+                return Err("operation_restricted");
             }
             let bytes = text.as_bytes();
             if bytes.len() > MAX_INLINE_FILE_BYTES {
@@ -783,8 +816,15 @@ fn dispatch(
                     validate::parse_workbook_validate(&text)?;
                     SHEET_ENTRY
                 }
+                "diagram" => {
+                    validate::parse_diagram_validate(&text)?;
+                    DIAGRAM_ENTRY
+                }
                 _ => return Err("operation_restricted"),
             };
+            if found.artifact.head != base_version {
+                return Err("conflict");
+            }
             let next_ver = db::write_single_file_version(
                 &mut conn,
                 profile,
@@ -797,6 +837,8 @@ fn dispatch(
                 now_ms(),
                 ctx.account_id.as_deref(),
             )?;
+            let sync_event =
+                project_fs::sync_after_write(profile, &conn, &mut ctx, projects, &id, next_ver);
             let (detail, _) = build_detail(
                 profile,
                 &conn,
@@ -806,17 +848,17 @@ fn dispatch(
                 Some(next_ver),
                 false,
                 false,
-            )
-            .map_err(post_commit_err)?;
-            let mut lists = fetch_lists_from_conn(Some(&conn), &ctx).map_err(post_commit_err)?;
+            )?;
+            let mut lists = fetch_lists_from_conn(Some(&conn), &ctx)?;
             lists.insert("action".into(), json!("writeContent"));
             lists.insert("id".into(), json!(id));
             lists.insert("version".into(), json!(next_ver));
             lists.insert("detail".into(), detail);
-            Ok((
-                Value::Object(lists),
-                vec![event_changed(), event_version(&id, next_ver)],
-            ))
+            let mut events = vec![event_changed(), event_version(&id, next_ver)];
+            if let Some(ev) = sync_event {
+                events.push(ev);
+            }
+            Ok((Value::Object(lists), events))
         }
         ParsedRequest::StopSync {
             id,
@@ -826,8 +868,13 @@ fn dispatch(
             let Some(conn) = db::open_read(profile)? else {
                 return Err("not_found");
             };
-            check_legacy_owners(Some(&conn), &legacy_owner_ids)?;
-            let found = db::get_found_version(&conn, &id, None, ctx.account_id.as_deref())?;
+            let found = db::get_found_version(
+                &conn,
+                &id,
+                None,
+                ctx.account_id.as_deref(),
+                &ctx.legacy_owners,
+            )?;
             if found.artifact.deleted_at.is_some() {
                 return Err("conflict");
             }
@@ -881,7 +928,7 @@ fn dispatch(
             if !stop_project_file_sync(profile, &id)? {
                 return Err("conflict");
             }
-            ctx.project_files = load_project_files(profile).map_err(post_commit_err)?;
+            ctx.project_files = load_project_files(profile)?;
             if (is_doc_sync && ctx.project_files.synced.contains_key(&id))
                 || (is_office_sync
                     && ctx
@@ -894,7 +941,7 @@ fn dispatch(
             {
                 return Err("request_failed");
             }
-            let mut lists = fetch_lists_from_conn(Some(&conn), &ctx).map_err(post_commit_err)?;
+            let mut lists = fetch_lists_from_conn(Some(&conn), &ctx)?;
             lists.insert("action".into(), json!("stopSync"));
             lists.insert("id".into(), json!(id));
             lists.insert("version".into(), json!(found.artifact.head));
@@ -903,19 +950,14 @@ fn dispatch(
         }
         ParsedRequest::Consents => {
             let conn = db::open_read(profile)?;
-            check_legacy_owners(conn.as_ref(), &legacy_owner_ids)?;
             let rows = match conn.as_ref() {
-                Some(c) => db::list_consents(c, ctx.account_id.as_deref())?,
+                Some(c) => db::list_consents(c, ctx.account_id.as_deref(), &ctx.legacy_owners)?,
                 None => Vec::new(),
             };
-            if !admin
-                && rows
-                    .iter()
-                    .any(|r| r.capabilities.iter().any(|c| c == "sample"))
-            {
-                return Err(NEEDS_HOST);
-            }
-            let wire_rows: Vec<Value> = rows.iter().map(project_consent_row).collect();
+            let wire_rows: Vec<Value> = rows
+                .iter()
+                .map(|r| project_consent_row(r, &ctx, admin))
+                .collect();
             Ok((
                 json!({ "action": "consents", "rows": wire_rows }),
                 Vec::new(),
@@ -928,19 +970,13 @@ fn dispatch(
                     Vec::new(),
                 ));
             }
-            let mut conn = open_write_checked(profile, &legacy_owner_ids)?;
-            let existing = db::list_consents(&conn, ctx.account_id.as_deref())?;
-            if !admin
-                && existing
-                    .iter()
-                    .any(|r| r.id != id && r.capabilities.iter().any(|c| c == "sample"))
-            {
-                return Err(NEEDS_HOST);
-            }
+            let mut conn = open_write_checked(profile, &ctx.legacy_owners)?;
             let changed = db::revoke_consent(&mut conn, &id, ctx.account_id.as_deref())?;
-            let after =
-                db::list_consents(&conn, ctx.account_id.as_deref()).map_err(post_commit_err)?;
-            let wire_rows: Vec<Value> = after.iter().map(project_consent_row).collect();
+            let after = db::list_consents(&conn, ctx.account_id.as_deref(), &ctx.legacy_owners)?;
+            let wire_rows: Vec<Value> = after
+                .iter()
+                .map(|r| project_consent_row(r, &ctx, admin))
+                .collect();
             let events = if changed {
                 vec![event_consents_changed()]
             } else {
@@ -961,11 +997,10 @@ fn dispatch(
             let Some(conn) = db::open_read(profile)? else {
                 return Err("not_found");
             };
-            check_legacy_owners(Some(&conn), &legacy_owner_ids)?;
             let (saved_path, sync_changed) = project_fs::handle_save_to_project(
                 profile, &conn, &mut ctx, projects, &id, version, &path, sync, replace,
             )?;
-            let mut lists = fetch_lists_from_conn(Some(&conn), &ctx).map_err(post_commit_err)?;
+            let mut lists = fetch_lists_from_conn(Some(&conn), &ctx)?;
             lists.insert("action".into(), json!("saveToProject"));
             lists.insert("id".into(), json!(id));
             lists.insert("version".into(), json!(version));
@@ -994,7 +1029,9 @@ fn dispatch(
                 return Err("project_unavailable");
             }
             let mut conn = db::open_write_if_exists(profile)?;
-            check_legacy_owners(conn.as_ref(), &legacy_owner_ids)?;
+            if let Some(ref mut c) = conn {
+                db::claim_legacy_owners(c, &ctx.legacy_owners)?;
+            }
             let id = project_fs::handle_open_office_file(
                 profile,
                 &mut conn,
@@ -1003,7 +1040,7 @@ fn dispatch(
                 &path,
                 sync,
             )?;
-            let mut lists = fetch_lists_from_conn(conn.as_ref(), &ctx).map_err(post_commit_err)?;
+            let mut lists = fetch_lists_from_conn(conn.as_ref(), &ctx)?;
             lists.insert("action".into(), json!("openOfficeFile"));
             lists.insert("id".into(), json!(id));
             Ok((Value::Object(lists), vec![event_changed()]))
@@ -1018,32 +1055,142 @@ fn dispatch(
             let Some(conn) = db::open_read(profile)? else {
                 return Err("not_found");
             };
-            check_legacy_owners(Some(&conn), &legacy_owner_ids)?;
             let saved_path = project_fs::handle_save_back(
                 profile, &conn, &mut ctx, projects, &id, version, sync, ask, replace,
             )?;
-            let mut lists = fetch_lists_from_conn(Some(&conn), &ctx).map_err(post_commit_err)?;
+            let mut lists = fetch_lists_from_conn(Some(&conn), &ctx)?;
             lists.insert("action".into(), json!("saveBack"));
             lists.insert("id".into(), json!(id));
             lists.insert("version".into(), json!(version));
             lists.insert("path".into(), json!(saved_path));
             Ok((Value::Object(lists), vec![event_changed()]))
         }
-        ParsedRequest::CanvasOps { id } | ParsedRequest::CanvasConvert { id } => {
-            let Some(conn) = db::open_read(profile)? else {
-                return Err("not_found");
-            };
-            check_legacy_owners(Some(&conn), &legacy_owner_ids)?;
-            let found = db::get_found_version(&conn, &id, None, ctx.account_id.as_deref())?;
+        ParsedRequest::CanvasOps {
+            id,
+            ops,
+            client: _,
+            client_seq,
+        } => {
+            let mut conn = open_write_checked(profile, &ctx.legacy_owners)?;
+            let found = db::get_found_version(
+                &conn,
+                &id,
+                None,
+                ctx.account_id.as_deref(),
+                &ctx.legacy_owners,
+            )?;
             if found.artifact.deleted_at.is_some() {
                 return Err("conflict");
             }
-            let is_canvas = found.files.iter().any(|f| f.path == CANVAS_FILE)
-                || (found.type_info.is_none() && found.version.pages >= 2);
-            if !is_canvas {
+            let Some(canvas_file) = found.files.iter().find(|f| f.path == CANVAS_FILE) else {
+                return Err("operation_restricted");
+            };
+            let raw_bytes = read_content_bytes(profile, &canvas_file.hash, MAX_INLINE_FILE_BYTES)?;
+            let current_json = decode_utf8_ignore_bom(&raw_bytes);
+            let avail: HashSet<String> = found.files.iter().map(|f| f.path.clone()).collect();
+            let (next_json, _next_doc, page_count) =
+                canvas::apply_canvas_ops_to_doc(&current_json, &ops, &avail)?;
+            let next_ver = db::write_single_file_version(
+                &mut conn,
+                profile,
+                &id,
+                found.artifact.head,
+                CANVAS_FILE,
+                next_json.as_bytes(),
+                Some(page_count as i64),
+                None,
+                now_ms(),
+                ctx.account_id.as_deref(),
+            )?;
+            let updated_found = db::get_found_version(
+                &conn,
+                &id,
+                Some(next_ver),
+                ctx.account_id.as_deref(),
+                &ctx.legacy_owners,
+            )?;
+            let overview = read_canvas_overview(profile, &updated_found, true).ok();
+            let seq = client_seq.saturating_add(1).max(1);
+            Ok((
+                json!({
+                    "action": "canvasOps",
+                    "id": id,
+                    "seq": seq,
+                    "overview": overview,
+                }),
+                vec![event_changed(), event_version(&id, next_ver)],
+            ))
+        }
+        ParsedRequest::CanvasConvert { id } => {
+            let mut conn = open_write_checked(profile, &ctx.legacy_owners)?;
+            let found = db::get_found_version(
+                &conn,
+                &id,
+                None,
+                ctx.account_id.as_deref(),
+                &ctx.legacy_owners,
+            )?;
+            if found.artifact.deleted_at.is_some() {
+                return Err("conflict");
+            }
+            if found.type_info.is_some() {
                 return Err("operation_restricted");
             }
-            Err(NEEDS_HOST)
+            let prev_head = found.artifact.head;
+            let (next_ver, from_ver) = if found.files.iter().any(|f| f.path == CANVAS_FILE) {
+                (prev_head, Value::Null)
+            } else {
+                let entry = found
+                    .files
+                    .iter()
+                    .find(|f| f.path == ARTIFACT_ENTRY)
+                    .ok_or("operation_restricted")?;
+                let bytes = read_content_bytes(profile, &entry.hash, MAX_DISK_FILE_BYTES)?;
+                let html = decode_utf8_ignore_bom(&bytes);
+                let (_doc, split_files, page_count) = canvas::split_legacy_canvas(&html)?;
+                let mut file_map: HashMap<&str, Option<&[u8]>> = HashMap::new();
+                file_map.insert(ARTIFACT_ENTRY, None);
+                for (path, data) in &split_files {
+                    file_map.insert(path.as_str(), Some(data.as_slice()));
+                }
+                let next = db::write_version(
+                    &mut conn,
+                    profile,
+                    &id,
+                    prev_head,
+                    db::VersionEdit {
+                        files: file_map,
+                        pages: Some(page_count as i64),
+                        expected_type: None,
+                        agent: None,
+                    },
+                    now_ms(),
+                    ctx.account_id.as_deref(),
+                )?;
+                (next, json!(prev_head))
+            };
+            let (detail, _) = build_detail(
+                profile,
+                &conn,
+                &ctx,
+                projects,
+                &id,
+                Some(next_ver),
+                false,
+                false,
+            )?;
+            let mut lists = fetch_lists_from_conn(Some(&conn), &ctx)?;
+            lists.insert("action".into(), json!("canvasConvert"));
+            lists.insert("id".into(), json!(id));
+            lists.insert("version".into(), json!(next_ver));
+            lists.insert("from".into(), from_ver);
+            lists.insert("detail".into(), detail);
+            let events = if next_ver > prev_head {
+                vec![event_changed(), event_version(&id, next_ver)]
+            } else {
+                Vec::new()
+            };
+            Ok((Value::Object(lists), events))
         }
         ParsedRequest::Export {
             id,
@@ -1054,7 +1201,6 @@ fn dispatch(
             let Some(conn) = db::open_read(profile)? else {
                 return Err("not_found");
             };
-            check_legacy_owners(Some(&conn), &legacy_owner_ids)?;
             let result = export::handle_export(profile, &conn, &ctx, &id, version, &format, sheet)?;
             Ok((result, Vec::new()))
         }
@@ -1064,16 +1210,29 @@ fn dispatch(
             prefer_static,
             version,
             path,
-            has_legacy_page,
+            theme,
+            locale,
+            legacy_page,
         } => {
             let Some(conn) = db::open_read(profile)? else {
                 return Err("not_found");
             };
-            check_legacy_owners(Some(&conn), &legacy_owner_ids)?;
-            let head = db::get_found_version(&conn, &id, None, ctx.account_id.as_deref())?;
+            let head = db::get_found_version(
+                &conn,
+                &id,
+                None,
+                ctx.account_id.as_deref(),
+                &ctx.legacy_owners,
+            )?;
             let found = match version {
                 None => head.clone(),
-                Some(v) => db::get_found_version(&conn, &id, Some(v), ctx.account_id.as_deref())?,
+                Some(v) => db::get_found_version(
+                    &conn,
+                    &id,
+                    Some(v),
+                    ctx.account_id.as_deref(),
+                    &ctx.legacy_owners,
+                )?,
             };
             let kind = classify_kind(
                 head.type_info.as_ref().map(|t| t.name.as_str()),
@@ -1083,13 +1242,13 @@ fn dispatch(
             if inline
                 && prefer_static
                 && kind == "web"
-                && !has_legacy_page
+                && legacy_page.is_none()
                 && found.type_info.is_none()
                 && found.files.len() == 1
                 && !db::is_strict_artifact(&conn, &id, head.artifact.head)?
             {
-                let target_path = match path {
-                    Some(p) if found.files.iter().any(|f| f.path == p.as_str()) => p,
+                let target_path = match path.as_deref() {
+                    Some(p) if found.files.iter().any(|f| f.path == p) => p.to_owned(),
                     _ => {
                         if found.files.iter().any(|f| f.path == ARTIFACT_ENTRY) {
                             ARTIFACT_ENTRY.to_owned()
@@ -1143,11 +1302,26 @@ fn dispatch(
                     }
                 }
             }
-            Err(NEEDS_HOST)
+            let reply = frame::handle_open_frame(
+                profile,
+                &conn,
+                &ctx,
+                &head,
+                &found,
+                kind,
+                inline,
+                path.as_deref(),
+                &theme,
+                &locale,
+                legacy_page,
+            )?;
+            Ok((reply, Vec::new()))
         }
         ParsedRequest::Import { path, project } => {
             let mut conn = db::open_write_if_exists(profile)?;
-            check_legacy_owners(conn.as_ref(), &legacy_owner_ids)?;
+            if let Some(ref mut c) = conn {
+                db::claim_legacy_owners(c, &ctx.legacy_owners)?;
+            }
             let (resp, imported) =
                 project_fs::handle_import(profile, &mut conn, &ctx, &path, project.as_deref())?;
             let events = if imported {
@@ -1157,16 +1331,47 @@ fn dispatch(
             };
             Ok((resp, events))
         }
-        ParsedRequest::Runtime { artifact_id }
-        | ParsedRequest::PrepareCapture { id: artifact_id } => {
+        ParsedRequest::Runtime {
+            artifact_id,
+            message,
+            stream: _,
+        } => {
             let Some(conn) = db::open_read(profile)? else {
                 return Err("not_found");
             };
-            check_legacy_owners(Some(&conn), &legacy_owner_ids)?;
-            let _ = db::get_artifact_record(&conn, &artifact_id, ctx.account_id.as_deref())?;
-            Err(NEEDS_HOST)
+            runtime::handle_runtime(profile, &conn, &ctx, projects, &artifact_id, &message)
         }
-        ParsedRequest::Consent => Err(NEEDS_HOST),
+        ParsedRequest::PrepareCapture {
+            id,
+            thread,
+            version,
+            path,
+            theme,
+            locale,
+            width,
+            height,
+            legacy_page,
+        } => {
+            let Some(conn) = db::open_read(profile)? else {
+                return Err("not_found");
+            };
+            let reply = frame::handle_prepare_capture(
+                profile,
+                &conn,
+                &ctx,
+                &id,
+                thread,
+                version,
+                path.as_deref(),
+                &theme,
+                &locale,
+                width,
+                height,
+                legacy_page,
+            )?;
+            Ok((reply, Vec::new()))
+        }
+        ParsedRequest::Consent { request_id, allow } => runtime::handle_consent(&request_id, allow),
     }
 }
 
@@ -1205,24 +1410,10 @@ fn handle_without_profile(
             }
             project_fs::handle_office_summary(project_path, path)
         }
-        ParsedRequest::OpenOfficeFile { project_path, .. } => {
-            if !is_authorized_project(project_path, projects) {
-                return Err("project_unavailable");
-            }
-            Err(NEEDS_HOST)
+        ParsedRequest::Consent { request_id, allow } => {
+            runtime::handle_consent(request_id, *allow).map(|(v, _)| v)
         }
-        ParsedRequest::Consent | ParsedRequest::Import { .. } => Err(NEEDS_HOST),
         _ => Err("not_found"),
-    }
-}
-
-fn post_commit_err(err: &'static str) -> &'static str {
-    // Once a write has committed locally, never return `needs_host` or the broker
-    // would start the sidecar and replay the mutation a second time.
-    if err == NEEDS_HOST {
-        "request_failed"
-    } else {
-        err
     }
 }
 
@@ -1246,23 +1437,12 @@ fn event_consents_changed() -> Value {
     json!({ "event": "consentsChanged" })
 }
 
-fn check_legacy_owners(
-    conn: Option<&Connection>,
-    legacy_ids: &[String],
-) -> Result<(), &'static str> {
-    if let Some(c) = conn
-        && db::has_unclaimed_legacy_owners(c, legacy_ids)?
-    {
-        return Err(NEEDS_HOST);
-    }
-    Ok(())
-}
-
-fn open_write_checked(profile: &Path, legacy_ids: &[String]) -> Result<Connection, &'static str> {
-    let conn = db::open_write(profile)?;
-    if db::has_unclaimed_legacy_owners(&conn, legacy_ids)? {
-        return Err(NEEDS_HOST);
-    }
+fn open_write_checked(
+    profile: &Path,
+    legacy_owners: &HashMap<String, String>,
+) -> Result<Connection, &'static str> {
+    let mut conn = db::open_write(profile)?;
+    db::claim_legacy_owners(&mut conn, legacy_owners)?;
     Ok(conn)
 }
 
@@ -1281,8 +1461,13 @@ pub(crate) fn step_document(
     }
     let ctx = ProfileContext::load(profile, &[])?;
     let conn = db::open_read(profile)?.ok_or("not_found")?;
-    check_legacy_owners(Some(&conn), &read_legacy_kettu_owner_ids(profile)?)?;
-    let doc = db::get_found_version(&conn, id, None, ctx.account_id.as_deref())?;
+    let doc = db::get_found_version(
+        &conn,
+        id,
+        None,
+        ctx.account_id.as_deref(),
+        &ctx.legacy_owners,
+    )?;
     if doc.artifact.project != project
         || doc.artifact.session_id != session
         || doc.artifact.deleted_at.is_some()
@@ -1328,7 +1513,7 @@ pub fn create_step_document(
         return Err("invalid_request");
     }
     check_document_for_write(content, &HashSet::new())?;
-    let mut conn = open_write_checked(profile, &read_legacy_kettu_owner_ids(profile)?)?;
+    let mut conn = open_write_checked(profile, &ctx.legacy_owners)?;
     let at = now_ms();
     let id = new_artifact_id(at)?;
     db::create_artifact(
@@ -1347,8 +1532,7 @@ pub fn create_step_document(
         }),
         at,
         ctx.account_id.as_deref(),
-    )
-    .map_err(post_commit_err)?;
+    )?;
     Ok(id)
 }
 
@@ -1456,9 +1640,9 @@ fn fetch_lists_from_conn(
         m.insert("deletedTruncated".into(), json!(false));
         return Ok(m);
     };
-    let raw_active = db::list_artifacts(c, ctx.account_id.as_deref(), false)?;
-    let raw_deleted = db::list_artifacts(c, ctx.account_id.as_deref(), true)?;
-    let hidden_ids = db::hidden_ids(c, ctx.account_id.as_deref())?;
+    let raw_active = db::list_artifacts(c, ctx.account_id.as_deref(), &ctx.legacy_owners, false)?;
+    let raw_deleted = db::list_artifacts(c, ctx.account_id.as_deref(), &ctx.legacy_owners, true)?;
+    let hidden_ids = db::hidden_ids(c, ctx.account_id.as_deref(), &ctx.legacy_owners)?;
 
     let items_truncated = raw_active.len() > MAX_ARTIFACTS;
     let deleted_truncated = raw_deleted.len() > MAX_ARTIFACTS;
@@ -1496,7 +1680,7 @@ fn fetch_lists_from_conn(
     Ok(out)
 }
 
-fn project_consent_row(row: &ConsentDbRow) -> Value {
+fn project_consent_row(row: &ConsentDbRow, ctx: &ProfileContext, admin: bool) -> Value {
     let project = if !row.project.is_empty()
         && utf16_len(&row.project) <= MAX_PROJECT_CHARS
         && !has_control_chars(&row.project)
@@ -1514,13 +1698,18 @@ fn project_consent_row(row: &ConsentDbRow) -> Value {
             cleaned
         }
     };
+    let agent = if !admin && row.capabilities.iter().any(|c| c == "sample") {
+        ctx.sample_agent_name(&row.project)
+    } else {
+        None
+    };
     json!({
         "artifactId": row.id,
         "title": title,
         "project": project,
         "projectName": project_name,
         "capabilities": row.capabilities,
-        "agent": Value::Null,
+        "agent": agent,
     })
 }
 
@@ -1571,16 +1760,46 @@ fn read_and_reanchor_threads(
     found_head: &FoundVersion,
     ctx: &ProfileContext,
 ) -> Result<Vec<CommentThreadRow>, &'static str> {
-    let mut threads = db::read_threads(conn, &found_head.artifact.id, ctx.account_id.as_deref())?;
+    let mut threads = db::read_threads(
+        conn,
+        &found_head.artifact.id,
+        ctx.account_id.as_deref(),
+        &ctx.legacy_owners,
+    )?;
     let head = found_head.artifact.head;
-    let has_nodes = threads.iter().any(|t| t.anchor.has_nodes);
-    if has_nodes {
-        return Err(NEEDS_HOST);
+    let mut moved: Vec<(String, CommentAnchor)> = Vec::new();
+
+    if threads
+        .iter()
+        .any(|t| t.anchor.has_nodes && t.anchor.version != head)
+    {
+        let diagram_text = found_head
+            .files
+            .iter()
+            .find(|f| f.path == DIAGRAM_ENTRY)
+            .and_then(|f| read_content_bytes(profile, &f.hash, MAX_STRUCTURED_BYTES).ok())
+            .map(|b| String::from_utf8_lossy(&b).into_owned());
+        moved.extend(reanchor_node_threads(
+            diagram_text.as_deref(),
+            head,
+            &mut threads,
+        ));
     }
+
     let has_stale = threads
         .iter()
-        .any(|t| t.anchor.offset.is_some() && t.anchor.version != head);
+        .any(|t| !t.anchor.has_nodes && t.anchor.offset.is_some() && t.anchor.version != head);
     if !has_stale {
+        if !moved.is_empty()
+            && let Ok(mut wconn) = db::open_write(profile)
+        {
+            let _ = db::reanchor_threads(
+                &mut wconn,
+                &found_head.artifact.id,
+                &moved,
+                ctx.account_id.as_deref(),
+            );
+        }
         return Ok(threads);
     }
 
@@ -1602,8 +1821,10 @@ fn read_and_reanchor_threads(
     };
 
     let mut text_cache: HashMap<String, Option<String>> = HashMap::new();
-    let mut moved: Vec<(String, CommentAnchor)> = Vec::new();
     for thread in &mut threads {
+        if thread.anchor.has_nodes {
+            continue;
+        }
         let Some(old_offset) = thread.anchor.offset else {
             continue;
         };
@@ -1686,7 +1907,6 @@ fn read_and_reanchor_threads(
 fn handle_read(
     profile: &Path,
     ctx: &ProfileContext,
-    legacy_ids: &[String],
     projects: &[(String, String)],
     id: &str,
     version: Option<i64>,
@@ -1695,7 +1915,6 @@ fn handle_read(
     let Some(conn) = db::open_read(profile)? else {
         return Err("not_found");
     };
-    check_legacy_owners(Some(&conn), legacy_ids)?;
     let (detail, seen_event) =
         build_detail(profile, &conn, ctx, projects, id, version, mark_seen, true)?;
     let events = seen_event.into_iter().collect();
@@ -1713,14 +1932,26 @@ fn build_detail(
     mark_seen: bool,
     allow_seen_write: bool,
 ) -> Result<(Value, Option<Value>), &'static str> {
-    let found = db::get_found_version(conn, id, version, ctx.account_id.as_deref())?;
+    let found = db::get_found_version(
+        conn,
+        id,
+        version,
+        ctx.account_id.as_deref(),
+        &ctx.legacy_owners,
+    )?;
     let found_head = if version.is_none() || found.version.version == found.artifact.head {
         found.clone()
     } else {
-        db::get_found_version(conn, id, None, ctx.account_id.as_deref())?
+        db::get_found_version(
+            conn,
+            id,
+            None,
+            ctx.account_id.as_deref(),
+            &ctx.legacy_owners,
+        )?
     };
 
-    let raw_versions = db::get_versions(conn, id, ctx.account_id.as_deref())?;
+    let raw_versions = db::get_versions(conn, id, ctx.account_id.as_deref(), &ctx.legacy_owners)?;
     let shown_version = found.version.version.max(1);
     let versions_truncated = raw_versions.len() > MAX_VERSIONS;
     let versions: Vec<Value> = raw_versions
@@ -1791,7 +2022,7 @@ fn build_detail(
     );
     let is_latest = version.is_none() || shown_version >= latest_version;
 
-    // Build safe content projection (diagram rendering delegates to Node before any seen update).
+    // Build safe content projection.
     let content_val = read_safe_content(profile, &found, &summary, projects, is_latest)?;
 
     // Version changes comparison.
@@ -1806,12 +2037,23 @@ fn build_detail(
     };
     let (changes, changes_error) = match compare_from {
         Some(from_v) if from_v < compare_to => {
-            let before_res =
-                db::get_found_version(conn, id, Some(from_v), ctx.account_id.as_deref());
+            let before_res = db::get_found_version(
+                conn,
+                id,
+                Some(from_v),
+                ctx.account_id.as_deref(),
+                &ctx.legacy_owners,
+            );
             let after_res = if compare_to == found.version.version {
                 Ok(found.clone())
             } else {
-                db::get_found_version(conn, id, Some(compare_to), ctx.account_id.as_deref())
+                db::get_found_version(
+                    conn,
+                    id,
+                    Some(compare_to),
+                    ctx.account_id.as_deref(),
+                    &ctx.legacy_owners,
+                )
             };
             match (before_res, after_res) {
                 (Ok(b), Ok(a)) => compute_version_changes(profile, &b, &a),
@@ -1840,7 +2082,6 @@ fn build_detail(
                     .collect();
                 (Value::Array(list), trunc, Value::Null)
             }
-            Err(NEEDS_HOST) => return Err(NEEDS_HOST),
             Err(code) => (Value::Null, false, json!(code)),
         };
 
@@ -2039,8 +2280,22 @@ fn read_safe_content(
                         "maxBytes": MAX_STRUCTURED_BYTES,
                     }));
                 }
-                // Diagram layout and SVG rendering stays in the JS diagram engine.
-                return Err(NEEDS_HOST);
+                let bytes = match read_content_bytes(profile, &entry.hash, MAX_STRUCTURED_BYTES) {
+                    Ok(b) => b,
+                    Err("text_too_long") => {
+                        return Ok(json!({
+                            "kind": "tooLarge",
+                            "size": entry.size.max(0),
+                            "maxBytes": MAX_STRUCTURED_BYTES,
+                        }));
+                    }
+                    Err(e) => return Err(e),
+                };
+                return Ok(diagram::diagram_preview(
+                    &String::from_utf8_lossy(&bytes),
+                    MAX_STRUCTURED_BYTES,
+                    MAX_PREVIEW_CHARS,
+                ));
             }
             _ => {
                 return Ok(json!({

@@ -541,6 +541,38 @@ pub fn is_output_allowed(task: &Value) -> bool {
     background_task_output_readable(task) && task.get("schedule").is_none_or(Value::is_null)
 }
 
+pub fn default_cancel_task_prompt(task: &Value) -> String {
+    let raw_title = task
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            task.get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("background task");
+    let sanitized_title = sanitize_board_text(raw_title, false, MAX_TITLE_CHARS);
+    let title = if sanitized_title.is_empty() {
+        "background task".to_owned()
+    } else {
+        sanitized_title
+    };
+    let command = task
+        .get("command")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|c| sanitize_board_text(c, false, MAX_COMMAND_CHARS))
+        .filter(|c| !c.is_empty() && c != &title);
+    match command {
+        Some(cmd) => format!("Please cancel the scheduled background task \"{title}\" ({cmd})."),
+        None => format!("Please cancel the scheduled background task \"{title}\"."),
+    }
+}
+
 fn safe_timestamp(value: Option<&Value>) -> u64 {
     value.and_then(parse_strict_u64).unwrap_or(0)
 }
@@ -966,7 +998,10 @@ pub fn load_stored_session_view(
     if !meta.is_file() {
         return Err("request_failed");
     }
-    let conn = super::read_database(&db_path).map_err(|_| "request_failed")?;
+    let conn = super::read_database(&db_path).map_err(|err| match err {
+        "operation_restricted" => "operation_restricted",
+        _ => "request_failed",
+    })?;
     let _ = conn.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS));
     let raw_json: Option<String> = conn
         .query_row(

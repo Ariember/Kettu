@@ -1,15 +1,16 @@
-//! Read-only loader and sanitizer for `<profile>/state/bot-groups.json`.
+//! Loader, sanitizer, and atomic writer for `<profile>/state/bot-groups.json`.
 //!
-//! Mirrors `@shared/bot-groups::parseBotGroups` and
-//! `@shared/project-groups::parseProjectGroups` without mutating disk state.
+//! Mirrors `@shared/bot-groups::parseBotGroups`,
+//! `@shared/project-groups::parseProjectGroups`, and `src/agent-host/bots/bot-groups.ts`.
 
 use std::collections::{BTreeMap, HashSet};
+use std::fmt::Write as _;
 use std::path::Path;
 
 use serde_json::{Map, Value, json};
 
-use super::NEEDS_HOST;
-use super::storage::{MAX_SMALL_JSON_BYTES, read_safe_json};
+use super::storage::{MAX_SMALL_JSON_BYTES, ensure_safe_state_dir, read_safe_json};
+use crate::desktop::account::store::{check_store_file, write_file_atomic};
 
 const MAX_BOT_GROUPS: usize = 100;
 const MAX_BOT_GROUP_NAME_CHARS: usize = 100;
@@ -21,6 +22,19 @@ pub(crate) struct BotGroup {
     pub(crate) name: String,
     pub(crate) order: usize,
     pub(crate) pinned_at: Option<u64>,
+}
+
+impl BotGroup {
+    pub(crate) fn to_wire_json(&self) -> Value {
+        let mut obj = Map::new();
+        obj.insert("id".into(), json!(self.id));
+        obj.insert("name".into(), json!(self.name));
+        obj.insert("order".into(), json!(self.order));
+        if let Some(pinned_at) = self.pinned_at {
+            obj.insert("pinnedAt".into(), json!(pinned_at));
+        }
+        Value::Object(obj)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -38,20 +52,7 @@ pub(crate) struct BotGroupsState {
 
 impl BotGroupsState {
     pub(crate) fn to_wire_json(&self) -> Value {
-        let groups: Vec<Value> = self
-            .groups
-            .iter()
-            .map(|g| {
-                let mut obj = Map::new();
-                obj.insert("id".into(), json!(g.id));
-                obj.insert("name".into(), json!(g.name));
-                obj.insert("order".into(), json!(g.order));
-                if let Some(pinned_at) = g.pinned_at {
-                    obj.insert("pinnedAt".into(), json!(pinned_at));
-                }
-                Value::Object(obj)
-            })
-            .collect();
+        let groups: Vec<Value> = self.groups.iter().map(BotGroup::to_wire_json).collect();
 
         let mut members = Map::new();
         for (bot_id, group_id) in &self.members {
@@ -77,6 +78,177 @@ impl BotGroupsState {
 
         Value::Object(root)
     }
+
+    pub(crate) fn create_group(
+        &mut self,
+        raw_name: &str,
+        bot_ids: &[String],
+        existing_bots: &HashSet<String>,
+    ) -> Result<BotGroup, &'static str> {
+        let name = valid_group_name(raw_name).ok_or("invalid_request")?;
+        if self.groups.len() >= MAX_BOT_GROUPS {
+            return Err("invalid_request");
+        }
+        let id = new_group_id()?;
+        let group = BotGroup {
+            id: id.clone(),
+            name,
+            order: self.groups.len(),
+            pinned_at: None,
+        };
+        self.groups.push(group.clone());
+        for bot_id in bot_ids {
+            if existing_bots.contains(bot_id) {
+                self.members.insert(bot_id.clone(), id.clone());
+            }
+        }
+        Ok(group)
+    }
+
+    pub(crate) fn rename_group(
+        &mut self,
+        id: &str,
+        raw_name: &str,
+    ) -> Result<BotGroup, &'static str> {
+        if !is_valid_group_id(id) {
+            return Err("invalid_request");
+        }
+        let name = valid_group_name(raw_name).ok_or("invalid_request")?;
+        let group = self
+            .groups
+            .iter_mut()
+            .find(|g| g.id == id)
+            .ok_or("not_found")?;
+        group.name = name;
+        Ok(group.clone())
+    }
+
+    pub(crate) fn delete_group(&mut self, id: &str) -> Result<(), &'static str> {
+        if !is_valid_group_id(id) {
+            return Err("invalid_request");
+        }
+        let before = self.groups.len();
+        self.groups.retain(|g| g.id != id);
+        if self.groups.len() == before {
+            return Err("not_found");
+        }
+        for (idx, g) in self.groups.iter_mut().enumerate() {
+            g.order = idx;
+        }
+        self.members.retain(|_, gid| gid != id);
+        Ok(())
+    }
+
+    pub(crate) fn reorder_groups(&mut self, ids: &[String]) -> Result<(), &'static str> {
+        for id in ids {
+            if !is_valid_group_id(id) {
+                return Err("invalid_request");
+            }
+        }
+        let mut by_id: BTreeMap<String, BotGroup> =
+            self.groups.drain(..).map(|g| (g.id.clone(), g)).collect();
+        let mut reordered = Vec::with_capacity(by_id.len());
+        let mut seen = HashSet::new();
+        for id in ids {
+            if seen.insert(id.as_str())
+                && let Some(group) = by_id.remove(id)
+            {
+                reordered.push(group);
+            }
+        }
+        let mut rest: Vec<BotGroup> = by_id.into_values().collect();
+        rest.sort_by_key(|g| g.order);
+        reordered.extend(rest);
+        for (idx, group) in reordered.iter_mut().enumerate() {
+            group.order = idx;
+        }
+        self.groups = reordered;
+        Ok(())
+    }
+
+    pub(crate) fn set_group(
+        &mut self,
+        bot_id: &str,
+        group_id: Option<&str>,
+    ) -> Result<(), &'static str> {
+        if let Some(gid) = group_id {
+            if !is_valid_group_id(gid) {
+                return Err("invalid_request");
+            }
+            if !self.groups.iter().any(|g| g.id == gid) {
+                return Err("not_found");
+            }
+            self.members.insert(bot_id.to_owned(), gid.to_owned());
+        } else {
+            self.members.remove(bot_id);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn pin_bot(&mut self, bot_id: &str, pinned: bool, now_ms: i64) {
+        if !pinned {
+            self.pins.remove(bot_id);
+            return;
+        }
+        let at = now_ms.max(0) as u64;
+        self.pins.entry(bot_id.to_owned()).or_insert(BotPin {
+            pinned_at: at,
+            pin_scope: None,
+        });
+    }
+
+    pub(crate) fn pin_group(
+        &mut self,
+        id: &str,
+        pinned: bool,
+        now_ms: i64,
+    ) -> Result<BotGroup, &'static str> {
+        if !is_valid_group_id(id) {
+            return Err("invalid_request");
+        }
+        let group = self
+            .groups
+            .iter_mut()
+            .find(|g| g.id == id)
+            .ok_or("not_found")?;
+        if pinned {
+            if group.pinned_at.is_none() {
+                group.pinned_at = Some(now_ms.max(0) as u64);
+            }
+        } else {
+            group.pinned_at = None;
+        }
+        Ok(group.clone())
+    }
+}
+
+fn new_group_id() -> Result<String, &'static str> {
+    let mut b = [0u8; 16];
+    getrandom::fill(&mut b).map_err(|_| "request_failed")?;
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let mut out = String::with_capacity(36);
+    let _ = write!(
+        &mut out,
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0],
+        b[1],
+        b[2],
+        b[3],
+        b[4],
+        b[5],
+        b[6],
+        b[7],
+        b[8],
+        b[9],
+        b[10],
+        b[11],
+        b[12],
+        b[13],
+        b[14],
+        b[15]
+    );
+    Ok(out)
 }
 
 pub(crate) fn load_bot_groups(profile: &Path) -> Result<BotGroupsState, &'static str> {
@@ -85,14 +257,49 @@ pub(crate) fn load_bot_groups(profile: &Path) -> Result<BotGroupsState, &'static
         return Ok(BotGroupsState::default());
     };
     let Some(obj) = val.as_object() else {
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     };
     if let Some(version) = obj.get("version") {
         if version.as_i64() != Some(1) {
-            return Err(NEEDS_HOST);
+            return Err("unsupported_version");
         }
     }
     Ok(parse_bot_groups(&val))
+}
+
+pub(crate) fn save_bot_groups(profile: &Path, state: &BotGroupsState) -> Result<(), &'static str> {
+    let state_dir = ensure_safe_state_dir(profile)?;
+    let file = state_dir.join("bot-groups.json");
+    check_store_file(&file)?;
+    let mut obj = match state.to_wire_json() {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    };
+    obj.insert("version".into(), json!(1));
+    let mut text =
+        serde_json::to_string_pretty(&Value::Object(obj)).map_err(|_| "request_failed")?;
+    text.push('\n');
+    write_file_atomic(&file, text.as_bytes())
+}
+
+pub(crate) fn is_valid_group_id(value: &str) -> bool {
+    let utf16_len = value.encode_utf16().count();
+    utf16_len > 0
+        && utf16_len <= MAX_BOT_GROUP_ID_CHARS
+        && !value.contains('\0')
+        && !value.chars().any(char::is_whitespace)
+}
+
+pub(crate) fn valid_group_name(raw: &str) -> Option<String> {
+    if raw.contains('\0') || raw.chars().any(char::is_control) {
+        return None;
+    }
+    let trimmed = raw.trim();
+    let utf16_len = trimmed.encode_utf16().count();
+    if utf16_len == 0 || utf16_len > MAX_BOT_GROUP_NAME_CHARS {
+        return None;
+    }
+    Some(trimmed.to_owned())
 }
 
 pub(crate) fn parse_bot_groups(raw: &Value) -> BotGroupsState {
@@ -196,26 +403,6 @@ fn parse_project_groups(raw: Option<&Value>) -> Vec<BotGroup> {
             pinned_at,
         })
         .collect()
-}
-
-fn is_valid_group_id(value: &str) -> bool {
-    let utf16_len = value.encode_utf16().count();
-    utf16_len > 0
-        && utf16_len <= MAX_BOT_GROUP_ID_CHARS
-        && !value.contains('\0')
-        && !value.chars().any(char::is_whitespace)
-}
-
-fn valid_group_name(raw: &str) -> Option<String> {
-    if raw.contains('\0') {
-        return None;
-    }
-    let trimmed = raw.trim();
-    let utf16_len = trimmed.encode_utf16().count();
-    if utf16_len == 0 || utf16_len > MAX_BOT_GROUP_NAME_CHARS {
-        return None;
-    }
-    Some(trimmed.to_owned())
 }
 
 fn safe_non_neg_order(val: Option<&Value>) -> Option<u64> {

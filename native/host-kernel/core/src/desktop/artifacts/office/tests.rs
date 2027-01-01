@@ -932,7 +932,7 @@ fn xlsx_shared_formulas_resolve_natively_and_orphans_delegate_without_side_effec
             &projects,
             &[],
         ),
-        Err("needs_host")
+        Err("invalid_request")
     );
     assert_eq!(
         service(
@@ -942,7 +942,7 @@ fn xlsx_shared_formulas_resolve_natively_and_orphans_delegate_without_side_effec
             &projects,
             &[],
         ),
-        Err("needs_host")
+        Err("invalid_request")
     );
     // Only the valid shared.xlsx artifact exists; orphan.xlsx created nothing.
     let list = service(&profile, &json!({ "action": "list" }), None, &projects, &[]).unwrap();
@@ -1145,7 +1145,7 @@ fn docx_summary_open_export_save_back_and_diagram_delegation() {
     assert_eq!(disk_sum["tables"], 1);
     assert_eq!(disk_sum["pictures"], 1);
 
-    // 5. Document with kettu:// diagram ref delegates export and saveBack to needs_host with zero writes.
+    // 5. Document with kettu:// diagram ref rejects DOCX export and saveBack with zero writes.
     add_version_raw(
         &profile,
         &doc_id,
@@ -1166,7 +1166,7 @@ fn docx_summary_open_export_save_back_and_diagram_delegation() {
             &projects,
             &[],
         ),
-        Err("needs_host")
+        Err("operation_restricted")
     );
     assert_eq!(
         service(
@@ -1176,11 +1176,11 @@ fn docx_summary_open_export_save_back_and_diagram_delegation() {
             &projects,
             &[],
         ),
-        Err("needs_host")
+        Err("operation_restricted")
     );
     assert_eq!(fs::read(&docx_path).unwrap(), before_bytes);
 
-    // 6. altChunk in DOCX delegates to needs_host before writes.
+    // 6. altChunk in DOCX fails cleanly with invalid_request before writes.
     let alt_docx = build_raw_zip(&[(
         "word/document.xml",
         br#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:altChunk r:id="rId1" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"/></w:body></w:document>"#,
@@ -1195,7 +1195,7 @@ fn docx_summary_open_export_save_back_and_diagram_delegation() {
             &projects,
             &[],
         ),
-        Err("needs_host")
+        Err("invalid_request")
     );
 }
 
@@ -1331,7 +1331,7 @@ fn pptx_summary_open_import_export_save_back_and_diagram_delegation() {
     let rich_read = read_pptx_deck(&rich_bytes).unwrap();
     assert_eq!(rich_read.deck["slides"][0]["notes"], "Welcome everyone.");
 
-    // 4. saveBack on deck succeeds, and adding an embedded diagram delegates to needs_host.
+    // 4. saveBack on deck succeeds, and adding an embedded diagram refuses PPTX export/saveBack.
     let saved = service(
         &profile,
         &json!({ "action": "saveBack", "id": deck_id, "version": 1, "sync": false, "ask": false }),
@@ -1364,7 +1364,7 @@ fn pptx_summary_open_import_export_save_back_and_diagram_delegation() {
             &projects,
             &[],
         ),
-        Err("needs_host")
+        Err("operation_restricted")
     );
     assert_eq!(
         service(
@@ -1374,7 +1374,7 @@ fn pptx_summary_open_import_export_save_back_and_diagram_delegation() {
             &projects,
             &[],
         ),
-        Err("needs_host")
+        Err("operation_restricted")
     );
     assert_eq!(fs::read(&pptx_path).unwrap(), before);
 }
@@ -1463,7 +1463,7 @@ fn pptx_smartart_diagram_import_and_embedded_diagram_delegation() {
     assert_eq!(els[0]["text"], "Ingest");
     assert_eq!(els[0]["fill"], "#1f6feb");
 
-    // Bullets slide with embedded Oinas diagram also delegates export cleanly to NeedsHost.
+    // Bullets slide with embedded Oinas diagram returns Unsupported cleanly.
     let bullets_with_diagram = json!({
         "slides": [{
             "layout": "bullets",
@@ -1479,7 +1479,7 @@ fn pptx_smartart_diagram_import_and_embedded_diagram_delegation() {
             &HashMap::new(),
             6 * 1024 * 1024
         ),
-        Err(OfficeError::NeedsHost)
+        Err(OfficeError::Unsupported)
     );
     let element_diagram = json!({
         "slides": [{
@@ -1493,7 +1493,7 @@ fn pptx_smartart_diagram_import_and_embedded_diagram_delegation() {
     });
     assert_eq!(
         export_pptx_bytes("Deck", &element_diagram, &HashMap::new(), 6 * 1024 * 1024),
-        Err(OfficeError::NeedsHost)
+        Err(OfficeError::Unsupported)
     );
 }
 

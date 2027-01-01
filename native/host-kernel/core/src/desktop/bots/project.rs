@@ -16,8 +16,6 @@ use jiff::tz::TimeZone;
 use regex::Regex;
 use serde_json::{Map, Value, json};
 
-use super::NEEDS_HOST;
-
 pub(crate) const MAX_LIST_BOTS: usize = 200;
 pub(crate) const MAX_LIST_REQUESTS: usize = 300;
 
@@ -157,7 +155,7 @@ fn is_mcp_identifier(value: &str) -> bool {
             .any(|c| c.is_whitespace() || matches!(c, '*' | '?' | ',' | ';'))
 }
 
-fn has_control(value: &str) -> bool {
+pub(crate) fn has_control(value: &str) -> bool {
     value.chars().any(char::is_control)
 }
 
@@ -188,7 +186,7 @@ fn clip_client_text(text: &str, max_units: usize) -> String {
     s
 }
 
-fn clean_single_line(value: &str, max_units: usize) -> String {
+pub(crate) fn clean_single_line(value: &str, max_units: usize) -> String {
     let mut out = String::with_capacity(value.len().min(max_units));
     let mut prev_ws = false;
     for ch in value.chars() {
@@ -231,7 +229,7 @@ fn clean_multiline(value: &str, max_units: usize) -> String {
     out
 }
 
-fn folder_basename(path: &str) -> String {
+pub(crate) fn folder_basename(path: &str) -> String {
     let trimmed = path.trim_end_matches(['/', '\\']);
     if trimmed.is_empty() {
         return path.to_owned();
@@ -502,7 +500,7 @@ fn normalize_path_segments(raw_segs: impl Iterator<Item = impl AsRef<str>>) -> V
     out
 }
 
-fn is_safe_extra_folder(folder_path: &str) -> bool {
+pub(crate) fn is_safe_extra_folder(folder_path: &str) -> bool {
     let trimmed = folder_path.trim();
     if trimmed.is_empty() || trimmed.contains(['\0', '\r', '\n']) {
         return false;
@@ -876,23 +874,35 @@ pub(crate) fn parse_stored_bot(
     expected_id: &str,
     saved_chats: &[StoredBotChat],
 ) -> Result<StoredBot, &'static str> {
-    let o = raw.as_object().ok_or(NEEDS_HOST)?;
+    let o = raw.as_object().ok_or("request_failed")?;
 
-    let id = o.get("id").and_then(Value::as_str).ok_or(NEEDS_HOST)?;
+    let id = o
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or("request_failed")?;
     if id != expected_id || !is_bot_id(id) {
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     }
-    let name = o.get("name").and_then(Value::as_str).ok_or(NEEDS_HOST)?;
+    let name = o
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or("request_failed")?;
     if name.is_empty() || utf16_len(name) > BOT_NAME_CHARS {
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     }
-    let handle = o.get("handle").and_then(Value::as_str).ok_or(NEEDS_HOST)?;
+    let handle = o
+        .get("handle")
+        .and_then(Value::as_str)
+        .ok_or("request_failed")?;
     if !is_bot_handle(handle) {
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     }
-    let agent_id = o.get("agentId").and_then(Value::as_str).ok_or(NEEDS_HOST)?;
+    let agent_id = o
+        .get("agentId")
+        .and_then(Value::as_str)
+        .ok_or("request_failed")?;
     if !is_agent_id(agent_id) {
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     }
 
     let is_external =
@@ -1871,7 +1881,7 @@ fn empty_main_chat(id: String, main_session_id: Option<&str>, created_at: i64) -
     }
 }
 
-fn bot_default_chat(
+pub(crate) fn bot_default_chat(
     chats: &[StoredBotChat],
     main_session_id: Option<&str>,
     default_chat_id: Option<&str>,
@@ -1909,7 +1919,7 @@ fn bot_default_chat(
     sorted.first().map(|&c| c.clone())
 }
 
-fn bot_chats(
+pub(crate) fn bot_chats(
     raw: &[StoredBotChat],
     main_session_id: Option<&str>,
     default_chat_id: Option<&str>,
@@ -2007,7 +2017,7 @@ fn normalize_bot_chats(
     bot_chats(&valid, main_session_id, default_chat_id, created_at)
 }
 
-fn page_of<T: Clone, F: Fn(&T) -> PageCursor>(
+pub(crate) fn page_of<T: Clone, F: Fn(&T) -> PageCursor>(
     items: &[T],
     cursor_of: F,
     before: Option<&PageCursor>,
@@ -2044,14 +2054,14 @@ fn page_of<T: Clone, F: Fn(&T) -> PageCursor>(
     (page.into_iter().map(|(i, _)| i).collect(), next_before)
 }
 
-fn chat_cursor(chat: &StoredBotChat) -> PageCursor {
+pub(crate) fn chat_cursor(chat: &StoredBotChat) -> PageCursor {
     PageCursor {
         at: chat.updated_at.max(0) as u64,
         id: chat.id.clone(),
     }
 }
 
-fn request_cursor(req: &StoredBotRequest) -> PageCursor {
+pub(crate) fn request_cursor(req: &StoredBotRequest) -> PageCursor {
     PageCursor {
         at: req.created_at.max(0) as u64,
         id: req.id.clone(),
@@ -2222,6 +2232,13 @@ pub(crate) fn parse_stored_request(raw: &Value) -> Option<StoredBotRequest> {
 }
 
 pub(crate) fn parse_handoff_view(raw: &Value) -> Option<StoredHandoffView> {
+    parse_handoff_view_with_running(raw, false)
+}
+
+pub(crate) fn parse_handoff_view_with_running(
+    raw: &Value,
+    preserve_running: bool,
+) -> Option<StoredHandoffView> {
     let o = raw.as_object()?;
     let id = o.get("id").and_then(Value::as_str)?;
     let to_bot_id = o.get("toBotId").and_then(Value::as_str)?;
@@ -2260,11 +2277,10 @@ pub(crate) fn parse_handoff_view(raw: &Value) -> Option<StoredHandoffView> {
     chain.retain(|x| x != to_bot_id);
     chain.push(to_bot_id.to_owned());
 
-    // Ended history items never stay `running` (matches `storage.ts::parseHandoffView`).
-    let status = if raw_status == "completed" {
-        "completed"
-    } else {
-        "failed"
+    let status = match raw_status {
+        "completed" => "completed",
+        "running" if preserve_running => "running",
+        _ => "failed",
     };
 
     Some(StoredHandoffView {
@@ -2344,9 +2360,14 @@ pub(crate) fn list_requests(
                 requests.push(item);
             }
         }
-        // Keep unseen failures (open requests in `isOpenBotRequest`).
+        // Keep open requests (non-terminal, unseen failures, or waiting delivery).
         for req in bot_reqs {
-            if is_unseen_failure(&req) && seen.insert(req.id.clone()) {
+            let open = !is_terminal_status(&req.status)
+                || is_unseen_failure(&req)
+                || (req.archived_at.is_none()
+                    && req.superseded_by.is_none()
+                    && bot_delivery_waits(req.delivery.as_ref()));
+            if open && seen.insert(req.id.clone()) {
                 requests.push(req);
             }
         }
@@ -2453,6 +2474,69 @@ fn is_bot_idle_eligible(bot: &StoredBot, last_activity_at: Option<i64>, now_ms: 
     now_ms.saturating_sub(ref_at) >= BOT_IDLE_MS
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct BotWorkCounts {
+    pub(crate) active: usize,
+    pub(crate) needs_you: usize,
+    pub(crate) pending_host: usize,
+}
+
+pub(crate) fn project_chat_wire(
+    bot: &StoredBot,
+    chat: &StoredBotChat,
+    default_chat_id: Option<&str>,
+) -> Option<Value> {
+    if chat.id.is_empty() || has_control(&chat.id) {
+        return None;
+    }
+    let is_channel = chat.kind == "channel";
+    let session_id = chat
+        .session_id
+        .as_deref()
+        .filter(|s| !s.is_empty() && !has_control(s));
+    let is_default = !is_channel && !chat.archived && default_chat_id == Some(chat.id.as_str());
+    let ceiling = if is_channel
+        && let Some(ref ch) = chat.channel
+        && !ch.direct
+        && bot.grant_holds.iter().any(|h| {
+            matches!(&h.target, StoredGrantHoldRef::Channel { channel_key } if channel_key == &ch.channel_key)
+        }) {
+        "read"
+    } else {
+        "full"
+    };
+
+    let mut cobj = Map::new();
+    cobj.insert("id".into(), json!(chat.id));
+    cobj.insert("kind".into(), json!(chat.kind));
+    cobj.insert("sessionId".into(), json!(session_id));
+    cobj.insert(
+        "title".into(),
+        json!(clean_single_line(&chat.title, BOT_CHAT_TITLE_CHARS)),
+    );
+    cobj.insert("isDefault".into(), json!(is_default));
+    cobj.insert("archived".into(), json!(chat.archived));
+    cobj.insert("level".into(), json!(chat.level));
+    cobj.insert("createdAt".into(), json!(chat.created_at.max(0)));
+    cobj.insert("updatedAt".into(), json!(chat.updated_at.max(0)));
+    if is_channel && let Some(ref ch) = chat.channel {
+        let ch_title = ch
+            .key_title
+            .as_deref()
+            .or(ch.chat_title.as_deref())
+            .map(|s| clean_single_line(s, 120))
+            .unwrap_or_default();
+        if !ch_title.is_empty() {
+            cobj.insert("channelTitle".into(), json!(ch_title));
+        }
+        cobj.insert("channelDirect".into(), json!(ch.direct));
+    }
+    if ceiling != "full" {
+        cobj.insert("ceiling".into(), json!(ceiling));
+    }
+    Some(Value::Object(cobj))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn project_bot(
     bot: &StoredBot,
@@ -2460,6 +2544,7 @@ pub(crate) fn project_bot(
     role_hash: &str,
     memory_count: usize,
     today_count: usize,
+    counts: BotWorkCounts,
     last_activity_at: Option<i64>,
     work_failed: bool,
     needed_chats: &HashSet<String>,
@@ -2480,7 +2565,15 @@ pub(crate) fn project_bot(
     } else {
         ""
     };
-    let status = if bot.paused { "paused" } else { "idle" };
+    let status = if counts.needs_you > 0 {
+        "needs_you"
+    } else if counts.active > 0 {
+        "running"
+    } else if bot.paused {
+        "paused"
+    } else {
+        "idle"
+    };
 
     // Project grants strictly without credentials.
     let mut project_grants = Vec::new();
@@ -2984,9 +3077,9 @@ pub(crate) fn project_bot(
     obj.insert("createdBy".into(), json!(created_by));
     obj.insert("channelChatCount".into(), json!(channel_chat_count));
     obj.insert("channels".into(), json!([]));
-    obj.insert("activeCount".into(), json!(0));
-    obj.insert("needsYouCount".into(), json!(0));
-    obj.insert("pendingHostCount".into(), json!(0));
+    obj.insert("activeCount".into(), json!(counts.active));
+    obj.insert("needsYouCount".into(), json!(counts.needs_you));
+    obj.insert("pendingHostCount".into(), json!(counts.pending_host));
     obj.insert("todayCount".into(), json!(today_count));
     obj.insert("memoryCount".into(), json!(memory_count));
     obj.insert(

@@ -164,19 +164,27 @@ pub(crate) enum ParsedRequest {
     },
     CanvasOps {
         id: String,
+        ops: Vec<Value>,
+        client: String,
+        client_seq: i64,
     },
     CanvasConvert {
         id: String,
     },
     Runtime {
         artifact_id: String,
+        message: Value,
+        stream: Option<String>,
     },
     WriteContent {
         id: String,
         base_version: i64,
         text: String,
     },
-    Consent,
+    Consent {
+        request_id: String,
+        allow: bool,
+    },
     Consents,
     RevokeConsent {
         id: String,
@@ -198,7 +206,9 @@ pub(crate) enum ParsedRequest {
         prefer_static: bool,
         version: Option<i64>,
         path: Option<String>,
-        has_legacy_page: bool,
+        theme: String,
+        locale: String,
+        legacy_page: Option<(i64, i64)>,
     },
     ReadFile {
         id: String,
@@ -211,6 +221,14 @@ pub(crate) enum ParsedRequest {
     },
     PrepareCapture {
         id: String,
+        thread: bool,
+        version: Option<i64>,
+        path: Option<String>,
+        theme: String,
+        locale: String,
+        width: Option<i64>,
+        height: Option<i64>,
+        legacy_page: Option<(i64, i64)>,
     },
 }
 
@@ -902,12 +920,12 @@ fn validate_export_sheet(val: Option<&Value>, format: &str) -> Result<Option<i64
     Ok(Some(n))
 }
 
-fn validate_legacy_page(val: Option<&Value>) -> Result<(), &'static str> {
+fn validate_legacy_page(val: Option<&Value>) -> Result<Option<(i64, i64)>, &'static str> {
     let Some(v) = val else {
-        return Ok(());
+        return Ok(None);
     };
     if v.is_null() {
-        return Ok(());
+        return Ok(None);
     }
     let obj = v.as_object().ok_or("invalid_request")?;
     let group = obj
@@ -921,7 +939,7 @@ fn validate_legacy_page(val: Option<&Value>) -> Result<(), &'static str> {
     if group < 0 || index < 1 {
         return Err("invalid_request");
     }
-    Ok(())
+    Ok(Some((group, index)))
 }
 
 pub(crate) fn parse_request(
@@ -1419,7 +1437,12 @@ pub(crate) fn parse_request(
             if client_seq < 0 {
                 return Err("invalid_request");
             }
-            Ok(ParsedRequest::CanvasOps { id })
+            Ok(ParsedRequest::CanvasOps {
+                id,
+                ops: ops.clone(),
+                client: client.to_owned(),
+                client_seq,
+            })
         }
         "canvasConvert" => {
             check_allowed_keys(obj, &["action", "id"])?;
@@ -1430,16 +1453,25 @@ pub(crate) fn parse_request(
         "runtime" => {
             check_allowed_keys(obj, &["action", "artifactId", "message", "stream"])?;
             let artifact_id = parse_artifact_id_val(obj.get("artifactId"))?;
-            if !validate_runtime_message(obj.get("message")) {
+            let message = obj.get("message").ok_or("invalid_request")?;
+            if !validate_runtime_message(Some(message)) {
                 return Err("invalid_request");
             }
-            if let Some(raw_stream) = obj.get("stream") {
-                let s = raw_stream.as_str().ok_or("invalid_request")?;
-                if s.is_empty() || utf16_len(s) > MAX_ID_CHARS || has_control_chars(s) {
-                    return Err("invalid_request");
+            let stream = match obj.get("stream") {
+                None => None,
+                Some(raw_stream) => {
+                    let s = raw_stream.as_str().ok_or("invalid_request")?;
+                    if s.is_empty() || utf16_len(s) > MAX_ID_CHARS || has_control_chars(s) {
+                        return Err("invalid_request");
+                    }
+                    Some(s.to_owned())
                 }
-            }
-            Ok(ParsedRequest::Runtime { artifact_id })
+            };
+            Ok(ParsedRequest::Runtime {
+                artifact_id,
+                message: message.clone(),
+                stream,
+            })
         }
         "writeContent" => {
             check_allowed_keys(obj, &["action", "id", "baseVersion", "text"])?;
@@ -1467,10 +1499,14 @@ pub(crate) fn parse_request(
             if req_id.is_empty() || utf16_len(req_id) > MAX_ID_CHARS || has_control_chars(req_id) {
                 return Err("invalid_request");
             }
-            if !obj.get("allow").is_some_and(Value::is_boolean) {
-                return Err("invalid_request");
-            }
-            Ok(ParsedRequest::Consent)
+            let allow = obj
+                .get("allow")
+                .and_then(Value::as_bool)
+                .ok_or("invalid_request")?;
+            Ok(ParsedRequest::Consent {
+                request_id: req_id.to_owned(),
+                allow,
+            })
         }
         "consents" => {
             check_allowed_keys(obj, &["action"])?;
@@ -1540,24 +1576,24 @@ pub(crate) fn parse_request(
                     Some(s.to_owned())
                 }
             };
-            if !matches!(
-                obj.get("theme").and_then(Value::as_str),
-                Some("light" | "dark")
-            ) {
-                return Err("invalid_request");
-            }
-            if !matches!(obj.get("locale").and_then(Value::as_str), Some("zh" | "en")) {
-                return Err("invalid_request");
-            }
-            validate_legacy_page(obj.get("legacyPage"))?;
-            let has_legacy_page = obj.get("legacyPage").is_some_and(|v| !v.is_null());
+            let theme = match obj.get("theme").and_then(Value::as_str) {
+                Some(t @ ("light" | "dark")) => t.to_owned(),
+                _ => return Err("invalid_request"),
+            };
+            let locale = match obj.get("locale").and_then(Value::as_str) {
+                Some(l @ ("zh" | "en")) => l.to_owned(),
+                _ => return Err("invalid_request"),
+            };
+            let legacy_page = validate_legacy_page(obj.get("legacyPage"))?;
             Ok(ParsedRequest::OpenFrame {
                 id,
                 inline,
                 prefer_static,
                 version,
                 path,
-                has_legacy_page,
+                theme,
+                locale,
+                legacy_page,
             })
         }
         "readFile" => {
@@ -1635,32 +1671,38 @@ pub(crate) fn parse_request(
                 ],
             )?;
             let id = parse_artifact_id_val(obj.get("id"))?;
-            if let Some(v) = obj.get("thread")
-                && !v.is_boolean()
-            {
-                return Err("invalid_request");
-            }
-            if let Some(v) = obj.get("version") {
-                parse_version_val(Some(v))?;
-            }
-            if let Some(v) = obj.get("path")
-                && !v.is_null()
-            {
-                let s = v.as_str().ok_or("invalid_path")?;
-                if artifact_path_problem(s).is_some() {
-                    return Err("invalid_path");
+            let thread = match obj.get("thread") {
+                None => false,
+                Some(v) => v.as_bool().ok_or("invalid_request")?,
+            };
+            let version = match obj.get("version") {
+                None => None,
+                Some(v) => Some(parse_version_val(Some(v))?),
+            };
+            let path = match obj.get("path") {
+                None | Some(Value::Null) => None,
+                Some(v) => {
+                    let s = v.as_str().ok_or("invalid_path")?;
+                    if artifact_path_problem(s).is_some() {
+                        return Err("invalid_path");
+                    }
+                    Some(s.to_owned())
                 }
-            }
-            if !matches!(
-                obj.get("theme").and_then(Value::as_str),
-                Some("light" | "dark")
-            ) {
-                return Err("invalid_request");
-            }
-            if !matches!(obj.get("locale").and_then(Value::as_str), Some("zh" | "en")) {
-                return Err("invalid_request");
-            }
-            for (key, max_dim) in [("width", CAPTURE_MAX_WIDTH), ("height", CAPTURE_MAX_HEIGHT)] {
+            };
+            let theme = match obj.get("theme").and_then(Value::as_str) {
+                Some(t @ ("light" | "dark")) => t.to_owned(),
+                _ => return Err("invalid_request"),
+            };
+            let locale = match obj.get("locale").and_then(Value::as_str) {
+                Some(l @ ("zh" | "en")) => l.to_owned(),
+                _ => return Err("invalid_request"),
+            };
+            let mut dims = [None, None];
+            for (idx, (key, max_dim)) in
+                [("width", CAPTURE_MAX_WIDTH), ("height", CAPTURE_MAX_HEIGHT)]
+                    .into_iter()
+                    .enumerate()
+            {
                 if let Some(v) = obj.get(key)
                     && !v.is_null()
                 {
@@ -1668,11 +1710,21 @@ pub(crate) fn parse_request(
                     if !n.is_finite() || n < 1.0 {
                         return Err("invalid_request");
                     }
-                    let _ = (n.round() as i64).clamp(CAPTURE_MIN_DIM, max_dim);
+                    dims[idx] = Some((n.round() as i64).clamp(CAPTURE_MIN_DIM, max_dim));
                 }
             }
-            validate_legacy_page(obj.get("legacyPage"))?;
-            Ok(ParsedRequest::PrepareCapture { id })
+            let legacy_page = validate_legacy_page(obj.get("legacyPage"))?;
+            Ok(ParsedRequest::PrepareCapture {
+                id,
+                thread,
+                version,
+                path,
+                theme,
+                locale,
+                width: dims[0],
+                height: dims[1],
+                legacy_page,
+            })
         }
         _ => Err("unsupported_op"),
     }

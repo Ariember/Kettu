@@ -13,13 +13,13 @@ use std::path::Path;
 use serde_json::{Map, Value, json};
 
 use crate::desktop::agents::catalog::{CATALOG, harness_of, is_agent_id};
-use crate::desktop::agents::{has_legacy_unmigrated_state, parse_settings, registered_agents};
+use crate::desktop::agents::{parse_settings, registered_agents};
 
 use super::state::{
     AUTO_MODEL_ID_CHARS, AutoModelCandidate, MAX_AUTO_MODEL_POOL, MAX_WORKFLOWS_JSON_BYTES,
-    NEEDS_HOST, WorkflowsFile, load_workflows_file, normalize_auto_model_pool, probe_safe_dir,
-    read_checked_file_bytes, save_workflows_file, utf16_len, validate_profile_root,
-    validate_raw_settings,
+    REQUEST_FAILED, UNSUPPORTED_VERSION, WorkflowsFile, load_workflows_file,
+    normalize_auto_model_pool, probe_safe_dir, read_checked_file_bytes, save_workflows_file,
+    utf16_len, validate_profile_root, validate_raw_settings,
 };
 
 #[derive(Default)]
@@ -74,23 +74,25 @@ pub(super) fn handle_settings_action(
                 Some(parse_change(&Value::Object(patch_obj))?)
             }
         }
-        _ => return Err(NEEDS_HOST),
+        _ => return Err("unsupported_op"),
     };
 
     let is_mutation = change.is_some();
     validate_raw_settings(raw, is_mutation)?;
 
-    let parsed_settings = parse_settings(raw).map_err(|_| NEEDS_HOST)?;
-    if has_legacy_unmigrated_state(profile, &parsed_settings) {
-        return Err(NEEDS_HOST);
-    }
+    let parsed_settings = parse_settings(raw).map_err(|err| {
+        if err == "invalid_settings" {
+            REQUEST_FAILED
+        } else {
+            UNSUPPORTED_VERSION
+        }
+    })?;
 
     let cached_keys = load_agent_api_keys(profile)?;
     let mut file = load_workflows_file(profile)?;
 
     if let Some(patch) = change {
         apply_change(&mut file, patch);
-        // Never return Err("needs_host") after starting a write.
         save_workflows_file(profile, &file)?;
     }
 
@@ -211,17 +213,17 @@ fn load_agent_api_keys(profile: &Path) -> Result<HashMap<String, CachedAgentApiK
     let Some((bytes, _)) = read_checked_file_bytes(&path, MAX_WORKFLOWS_JSON_BYTES)? else {
         return Ok(HashMap::new());
     };
-    let text = String::from_utf8(bytes).map_err(|_| NEEDS_HOST)?;
+    let text = String::from_utf8(bytes).map_err(|_| REQUEST_FAILED)?;
     let trimmed = text.strip_prefix('\u{feff}').unwrap_or(&text);
-    let root: Value = serde_json::from_str(trimmed).map_err(|_| NEEDS_HOST)?;
-    let obj = root.as_object().ok_or(NEEDS_HOST)?;
+    let root: Value = serde_json::from_str(trimmed).map_err(|_| REQUEST_FAILED)?;
+    let obj = root.as_object().ok_or(REQUEST_FAILED)?;
     if obj.get("version").and_then(Value::as_u64) != Some(1) {
-        return Err(NEEDS_HOST);
+        return Err(UNSUPPORTED_VERSION);
     }
     let agents = obj
         .get("agents")
         .and_then(Value::as_object)
-        .ok_or(NEEDS_HOST)?;
+        .ok_or(REQUEST_FAILED)?;
     let mut out = HashMap::new();
     for (id, raw) in agents {
         if !is_agent_id(id) {

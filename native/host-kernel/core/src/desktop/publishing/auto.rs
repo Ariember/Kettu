@@ -6,8 +6,7 @@
 //! and `src/host-services/sharing/content-files.ts`.
 
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
@@ -15,7 +14,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::desktop::account::store::{
-    check_profile_dir, is_regular_single_link_file, is_symlink_or_reparse,
+    check_profile_dir, check_regular_file_or_missing, is_symlink_or_reparse, read_checked_file,
 };
 
 use super::canvas::{CANVAS_FILE, CanvasOverviewWords, parse_canvas_doc, plan_canvas_export};
@@ -352,13 +351,10 @@ pub fn list_local_artifacts(profile: &Path) -> Option<Vec<ArtifactBrief>> {
         return None;
     }
     let db_path = state_dir.join("threads.db");
-    let db_meta = match fs::symlink_metadata(&db_path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
+    match check_regular_file_or_missing(&db_path) {
+        Ok(false) => return Some(Vec::new()),
+        Ok(true) => {}
         Err(_) => return None,
-    };
-    if is_symlink_or_reparse(&db_meta) || !is_regular_single_link_file(&db_meta) {
-        return None;
     }
     let conn = crate::desktop::read_database(&db_path).ok()?;
     let _ = conn.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS));
@@ -450,15 +446,10 @@ pub fn read_local_artifact_bundle(
         return Err(SharingFailure::Unavailable);
     }
     let db_path = state_dir.join("threads.db");
-    let db_meta = match fs::symlink_metadata(&db_path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(LocalArtifactBundle::NotFound);
-        }
+    match check_regular_file_or_missing(&db_path) {
+        Ok(false) => return Ok(LocalArtifactBundle::NotFound),
+        Ok(true) => {}
         Err(_) => return Err(SharingFailure::Unavailable),
-    };
-    if is_symlink_or_reparse(&db_meta) || !is_regular_single_link_file(&db_meta) {
-        return Err(SharingFailure::Unavailable);
     }
     let conn = crate::desktop::read_database(&db_path).map_err(|_| SharingFailure::Unavailable)?;
     let _ = conn.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS));
@@ -567,25 +558,17 @@ pub fn read_local_artifact_bundle(
             return Err(SharingFailure::Failed);
         }
         let disk_path = content_dir.join(&hash);
-        let meta = fs::symlink_metadata(&disk_path).map_err(|_| SharingFailure::Failed)?;
-        if is_symlink_or_reparse(&meta) || !is_regular_single_link_file(&meta) {
-            return Err(SharingFailure::Failed);
-        }
-        if meta.len() as usize > MAX_PUBLISH_FILE_BYTES {
-            return Err(SharingFailure::PageTooLarge);
-        }
+        let raw = match read_checked_file(&disk_path, MAX_PUBLISH_FILE_BYTES as u64) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return Err(SharingFailure::Failed),
+            Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
+                return Err(SharingFailure::PageTooLarge);
+            }
+            Err(_) => return Err(SharingFailure::Failed),
+        };
         let canonical_file = fs::canonicalize(&disk_path).map_err(|_| SharingFailure::Failed)?;
         if !canonical_file.starts_with(&canonical_content) {
             return Err(SharingFailure::Failed);
-        }
-        let mut raw = Vec::with_capacity(meta.len() as usize);
-        File::open(&disk_path)
-            .map_err(|_| SharingFailure::Failed)?
-            .take((MAX_PUBLISH_FILE_BYTES + 1) as u64)
-            .read_to_end(&mut raw)
-            .map_err(|_| SharingFailure::Failed)?;
-        if raw.len() > MAX_PUBLISH_FILE_BYTES {
-            return Err(SharingFailure::PageTooLarge);
         }
         stored_files.push((rel_path, raw));
     }
@@ -761,11 +744,15 @@ pub fn claim_local_artifact_owner(profile: &Path, artifact_id: &str, account_id:
     if !is_artifact_id(artifact_id) || check_profile_dir(profile).is_err() {
         return;
     }
-    let db_path = profile.join("state").join("threads.db");
-    let Ok(meta) = fs::symlink_metadata(&db_path) else {
+    let state_dir = profile.join("state");
+    let Ok(state_meta) = fs::symlink_metadata(&state_dir) else {
         return;
     };
-    if is_symlink_or_reparse(&meta) || !is_regular_single_link_file(&meta) {
+    if is_symlink_or_reparse(&state_meta) || !state_meta.is_dir() {
+        return;
+    }
+    let db_path = state_dir.join("threads.db");
+    if !matches!(check_regular_file_or_missing(&db_path), Ok(true)) {
         return;
     }
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE

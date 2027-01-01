@@ -1066,7 +1066,7 @@ pub fn decrypt_cloudflare_token(
     stored: &StoredAccount,
     cipher: &dyn CredentialCipher,
 ) -> Result<SecretBytes, SharingFailure> {
-    if !cipher.available() || cipher.plain_text() {
+    if stored.plain_text || !cipher.available() || cipher.plain_text() {
         return Err(SharingFailure::Encryption);
     }
     let ciphertext = STANDARD

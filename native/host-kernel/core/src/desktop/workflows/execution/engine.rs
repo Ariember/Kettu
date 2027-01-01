@@ -13,7 +13,7 @@ use crate::desktop::workflows::format::{
     WorkflowStep, is_local_host_alias,
 };
 use crate::desktop::workflows::project::slice_utf16;
-use crate::desktop::workflows::state::{NEEDS_HOST, REQUEST_FAILED, StepPick};
+use crate::desktop::workflows::state::{OPERATION_RESTRICTED, REQUEST_FAILED, StepPick};
 
 use super::policy::{
     TaskPermissionPolicy, build_structured_step_prompt, effective_step_pin, resolve_step_permission,
@@ -1090,7 +1090,7 @@ fn resolve_pick_for_step(
     (fallback_pick, json!({ "kind": kind }))
 }
 
-fn first_pick_from_task(task: &Map<String, Value>) -> StepPick {
+pub(super) fn first_pick_from_task(task: &Map<String, Value>) -> StepPick {
     let first = task.get("first").and_then(Value::as_object);
     let agent_id = first
         .and_then(|f| f.get("agentId"))
@@ -1434,28 +1434,28 @@ pub(super) fn workflow_from_task_json(task: &Map<String, Value>) -> Result<Workf
     let wf = task
         .get("workflow")
         .and_then(Value::as_object)
-        .ok_or(NEEDS_HOST)?;
+        .ok_or(REQUEST_FAILED)?;
     let raw_steps = wf
         .get("steps")
         .and_then(Value::as_array)
-        .ok_or(NEEDS_HOST)?;
+        .ok_or(REQUEST_FAILED)?;
     let mut steps = Vec::with_capacity(raw_steps.len());
     for raw_step in raw_steps {
-        let s = raw_step.as_object().ok_or(NEEDS_HOST)?;
+        let s = raw_step.as_object().ok_or(REQUEST_FAILED)?;
         let by = s
             .get("by")
             .and_then(Value::as_str)
-            .ok_or(NEEDS_HOST)?
+            .ok_or(REQUEST_FAILED)?
             .to_owned();
         let hand_in = s
             .get("handIn")
             .and_then(Value::as_str)
-            .ok_or(NEEDS_HOST)?
+            .ok_or(REQUEST_FAILED)?
             .to_owned();
         let you_review = s
             .get("youReview")
             .and_then(Value::as_bool)
-            .ok_or(NEEDS_HOST)?;
+            .ok_or(REQUEST_FAILED)?;
         let interactive = s
             .get("interactive")
             .and_then(Value::as_bool)
@@ -1502,14 +1502,14 @@ pub(super) fn workflow_from_task_json(task: &Map<String, Value>) -> Result<Workf
         for ro in s
             .get("outcomes")
             .and_then(Value::as_array)
-            .ok_or(NEEDS_HOST)?
+            .ok_or(REQUEST_FAILED)?
         {
-            let o = ro.as_object().ok_or(NEEDS_HOST)?;
+            let o = ro.as_object().ok_or(REQUEST_FAILED)?;
             outcomes.push(WorkflowOutcome {
                 name: o
                     .get("name")
                     .and_then(Value::as_str)
-                    .ok_or(NEEDS_HOST)?
+                    .ok_or(REQUEST_FAILED)?
                     .to_owned(),
                 to: str_list(o.get("to")),
                 end: o.get("end").and_then(Value::as_str).map(ToOwned::to_owned),
@@ -1521,12 +1521,12 @@ pub(super) fn workflow_from_task_json(task: &Map<String, Value>) -> Result<Workf
             id: s
                 .get("id")
                 .and_then(Value::as_str)
-                .ok_or(NEEDS_HOST)?
+                .ok_or(REQUEST_FAILED)?
                 .to_owned(),
             name: s
                 .get("name")
                 .and_then(Value::as_str)
-                .ok_or(NEEDS_HOST)?
+                .ok_or(REQUEST_FAILED)?
                 .to_owned(),
             prefix: s
                 .get("prefix")
@@ -1537,7 +1537,7 @@ pub(super) fn workflow_from_task_json(task: &Map<String, Value>) -> Result<Workf
             prompt: s
                 .get("prompt")
                 .and_then(Value::as_str)
-                .ok_or(NEEDS_HOST)?
+                .ok_or(REQUEST_FAILED)?
                 .to_owned(),
             input,
             by,
@@ -1565,14 +1565,14 @@ pub(super) fn workflow_from_task_json(task: &Map<String, Value>) -> Result<Workf
         });
     }
     if steps.is_empty() {
-        return Err(NEEDS_HOST);
+        return Err(REQUEST_FAILED);
     }
     Ok(Workflow {
         format: wf.get("format").and_then(Value::as_i64).unwrap_or(2),
         name: wf
             .get("name")
             .and_then(Value::as_str)
-            .ok_or(NEEDS_HOST)?
+            .ok_or(REQUEST_FAILED)?
             .to_owned(),
         short_name: wf
             .get("shortName")
@@ -1599,30 +1599,41 @@ pub(super) fn workflow_from_task_json(task: &Map<String, Value>) -> Result<Workf
 }
 
 pub(super) fn ensure_task_supported_locally(task: &Map<String, Value>) -> Result<(), &'static str> {
+    ensure_task_supported_locally_with(task, false, false)
+}
+
+pub(super) fn ensure_task_supported_locally_with(
+    task: &Map<String, Value>,
+    allow_remote_host: bool,
+    allow_limited: bool,
+) -> Result<(), &'static str> {
     if task
         .get("pendingRemoteStops")
         .and_then(Value::as_array)
         .is_some_and(|a| !a.is_empty())
     {
-        return Err(NEEDS_HOST);
+        return Err(OPERATION_RESTRICTED);
     }
     if task.get("ending").is_some_and(|v| !v.is_null()) {
-        return Err(NEEDS_HOST);
+        return Err(OPERATION_RESTRICTED);
     }
     if task
         .get("rounds")
         .and_then(Value::as_array)
         .is_some_and(|rounds| {
             rounds.iter().any(|r| {
-                r.get("hostId")
-                    .and_then(Value::as_str)
-                    .is_some_and(|h| !h.is_empty())
-                    || r.get("state").and_then(Value::as_str) == Some("picking")
-                    || r.get("limited").is_some_and(|v| !v.is_null())
+                let state = r.get("state").and_then(Value::as_str).unwrap_or("");
+                (!allow_remote_host
+                    && is_live_round_state(state)
+                    && r.get("hostId")
+                        .and_then(Value::as_str)
+                        .is_some_and(|h| !h.is_empty()))
+                    || state == "picking"
+                    || (!allow_limited && r.get("limited").is_some_and(|v| !v.is_null()))
             })
         })
     {
-        return Err(NEEDS_HOST);
+        return Err(OPERATION_RESTRICTED);
     }
     if task
         .get("waiting")
@@ -1633,22 +1644,23 @@ pub(super) fn ensure_task_supported_locally(task: &Map<String, Value>) -> Result
                 .any(|w| w.get("picker").is_some_and(|p| !p.is_null()))
         })
     {
-        return Err(NEEDS_HOST);
+        return Err(OPERATION_RESTRICTED);
     }
     if has_active_worktree(task) {
-        return Err(NEEDS_HOST);
+        return Err(OPERATION_RESTRICTED);
     }
-    if let Some(pins) = task.get("pins").and_then(Value::as_object) {
+    let task_pins_obj = task.get("pins").and_then(Value::as_object);
+    if let Some(pins) = task_pins_obj {
         for pin in pins.values() {
-            if !is_local_host_alias(pin.get("host").and_then(Value::as_str)) {
-                return Err(NEEDS_HOST);
+            if !allow_remote_host && !is_local_host_alias(pin.get("host").and_then(Value::as_str)) {
+                return Err(OPERATION_RESTRICTED);
             }
             if pin
                 .get("project")
                 .and_then(Value::as_str)
                 .is_some_and(|p| !p.trim().is_empty())
             {
-                return Err(NEEDS_HOST);
+                return Err(OPERATION_RESTRICTED);
             }
         }
     }
@@ -1662,16 +1674,23 @@ pub(super) fn ensure_task_supported_locally(task: &Map<String, Value>) -> Result
                 .and_then(Value::as_array)
                 .is_some_and(|a| !a.is_empty())
             {
-                return Err(NEEDS_HOST);
+                return Err(OPERATION_RESTRICTED);
             }
-            if !is_local_host_alias(s.get("host").and_then(Value::as_str)) {
-                return Err(NEEDS_HOST);
+            let step_id = s.get("id").and_then(Value::as_str).unwrap_or("");
+            let pinned_local = task_pins_obj
+                .and_then(|pins| pins.get(step_id))
+                .is_some_and(|pin| is_local_host_alias(pin.get("host").and_then(Value::as_str)));
+            if !allow_remote_host
+                && !pinned_local
+                && !is_local_host_alias(s.get("host").and_then(Value::as_str))
+            {
+                return Err(OPERATION_RESTRICTED);
             }
             if s.get("project")
                 .and_then(Value::as_str)
                 .is_some_and(|p| !p.trim().is_empty())
             {
-                return Err(NEEDS_HOST);
+                return Err(OPERATION_RESTRICTED);
             }
         }
     }
@@ -1681,6 +1700,14 @@ pub(super) fn ensure_task_supported_locally(task: &Map<String, Value>) -> Result
 pub(super) fn ensure_wf_pins_supported_locally(
     task: &Map<String, Value>,
     wf_pins: &BTreeMap<String, StepPick>,
+) -> Result<(), &'static str> {
+    ensure_wf_pins_supported_locally_with(task, wf_pins, false)
+}
+
+pub(super) fn ensure_wf_pins_supported_locally_with(
+    task: &Map<String, Value>,
+    wf_pins: &BTreeMap<String, StepPick>,
+    allow_remote_host: bool,
 ) -> Result<(), &'static str> {
     if wf_pins.is_empty() {
         return Ok(());
@@ -1692,8 +1719,8 @@ pub(super) fn ensure_wf_pins_supported_locally(
             continue;
         }
         let host = pin.host.as_ref().and_then(|h| h.as_deref());
-        if !is_local_host_alias(host) {
-            return Err(NEEDS_HOST);
+        if !allow_remote_host && !is_local_host_alias(host) {
+            return Err(OPERATION_RESTRICTED);
         }
         if pin
             .project
@@ -1701,7 +1728,7 @@ pub(super) fn ensure_wf_pins_supported_locally(
             .and_then(|p| p.as_deref())
             .is_some_and(|p| !p.trim().is_empty())
         {
-            return Err(NEEDS_HOST);
+            return Err(OPERATION_RESTRICTED);
         }
     }
     Ok(())

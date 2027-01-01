@@ -29,7 +29,6 @@ use crate::desktop::account::vault::{
     CredentialCipher, SecretBytes, SystemCredentialCipher, zero_string,
 };
 
-use super::NEEDS_HOST;
 use super::project::{StoredBot, StoredBotGrant, parse_stored_bot};
 use super::storage::{MAX_SMALL_JSON_BYTES, load_bot_dirs, read_safe_json, validate_profile_root};
 
@@ -843,20 +842,28 @@ fn build_admitted(
 impl InboundConfig {
     pub fn parse(profile: &Path, raw: &Value) -> Result<Self, &'static str> {
         let exists = validate_profile_root(profile)?;
-        let bad = (!raw.is_null() && !raw.is_object())
-            || raw["unread"] == true
-            || (!raw["version"].is_null() && raw["version"] != 1)
+        if !raw.is_null() && !raw.is_object() {
+            return Err("invalid_request");
+        }
+        if !raw["version"].is_null() && raw["version"] != 1 {
+            return Err(if raw["version"].is_i64() || raw["version"].is_u64() {
+                "unsupported_version"
+            } else {
+                "invalid_request"
+            });
+        }
+        let bad = raw["unread"] == true
             || ["onboarding", "cloud", "remote", "hosting"]
                 .iter()
                 .any(|k| !raw[k].is_null() && !raw[k].is_object());
         if bad {
-            return Err(NEEDS_HOST);
+            return Err("invalid_request");
         }
         let ob = &raw["onboarding"];
         let step = match &ob["step"] {
             Value::Null => "",
             Value::String(s) => s,
-            _ => return Err(NEEDS_HOST),
+            _ => return Err("invalid_request"),
         };
         let onboard =
             ob.is_null() || jbool(&ob["done"], false)? || matches!(step, "sign-in" | "agents");
@@ -869,15 +876,15 @@ impl InboundConfig {
         let relay_id = match &r["webhookRelayId"] {
             Value::Null => None,
             Value::String(s) if is_relay_id(s) => Some(s.as_str()),
-            _ => return Err(NEEDS_HOST),
+            _ => return Err("invalid_request"),
         };
         let (mut own_ids, mut saw) = (Vec::new(), false);
         if !r["ownRelays"].is_null() {
-            let arr = r["ownRelays"].as_array().ok_or(NEEDS_HOST)?;
+            let arr = r["ownRelays"].as_array().ok_or("invalid_request")?;
             saw = !arr.is_empty();
             for item in arr {
                 if !item.is_object() {
-                    return Err(NEEDS_HOST);
+                    return Err("invalid_request");
                 }
                 let id = item["id"]
                     .as_str()
@@ -1102,37 +1109,41 @@ fn read_secret(
         return Ok(None);
     };
     let (ver, enc) = (
-        raw["version"].as_i64().ok_or(NEEDS_HOST)?,
-        raw["encrypted"].as_bool().ok_or(NEEDS_HOST)?,
+        raw["version"].as_i64().ok_or("request_failed")?,
+        raw["encrypted"].as_bool().ok_or("request_failed")?,
     );
-    if !(1..=3).contains(&ver) || (enc && !cipher.available()) {
-        return Err(NEEDS_HOST);
+    if !(1..=3).contains(&ver) {
+        return Err("unsupported_version");
+    }
+    if enc && !cipher.available() {
+        return Err("operation_restricted");
     }
     if ver == 1 {
         return Ok(None);
     }
     let decoded: Value = if !enc {
         if !raw["contents"].is_object() {
-            return Err(NEEDS_HOST);
+            return Err("request_failed");
         }
         raw["contents"].clone()
     } else {
         let sealed = raw["contents"]
             .as_str()
             .filter(|s| s.len() <= 64 * 1024 * 1024)
-            .ok_or(NEEDS_HOST)?;
-        let ct = STANDARD.decode(sealed).map_err(|_| NEEDS_HOST)?;
-        let plain = SecretBytes::new(cipher.decrypt(&ct).map_err(|_| NEEDS_HOST)?);
-        serde_json::from_slice(plain.as_bytes()).map_err(|_| NEEDS_HOST)?
+            .ok_or("request_failed")?;
+        let ct = STANDARD.decode(sealed).map_err(|_| "request_failed")?;
+        let plain = SecretBytes::new(cipher.decrypt(&ct).map_err(|_| "request_failed")?);
+        serde_json::from_slice(plain.as_bytes()).map_err(|_| "request_failed")?
     };
     if !decoded.is_object() {
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     }
     if decoded["botWebhookSecrets"].is_null() {
         return Ok(None);
     }
     let mut map: HashMap<String, String> =
-        serde_json::from_value(decoded["botWebhookSecrets"].clone()).map_err(|_| NEEDS_HOST)?;
+        serde_json::from_value(decoded["botWebhookSecrets"].clone())
+            .map_err(|_| "request_failed")?;
     let bad = map.len() > 2000
         || map
             .iter()
@@ -1146,7 +1157,11 @@ fn read_secret(
     for (_, mut v) in map.drain() {
         zero_string(&mut v);
     }
-    if bad { Err(NEEDS_HOST) } else { Ok(matched) }
+    if bad {
+        Err("request_failed")
+    } else {
+        Ok(matched)
+    }
 }
 
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
@@ -1346,7 +1361,7 @@ fn jbool(v: &Value, d: bool) -> Result<bool, &'static str> {
     match v {
         Value::Null => Ok(d),
         Value::Bool(b) => Ok(*b),
-        _ => Err(NEEDS_HOST),
+        _ => Err("invalid_request"),
     }
 }
 fn is_id(s: &str, min: usize, max: usize, underscore: bool) -> bool {

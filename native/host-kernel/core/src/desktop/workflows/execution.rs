@@ -7,9 +7,8 @@
 //! to SQLite and returns explicit [`ExecutionAction`] directives for the broker's
 //! unified `runtime::Turn` adapter (`DispatchAgent`, `SendMessage`, `CancelSession`,
 //! `PersistDocument`). Unsupported capabilities (remote hosts, Git worktree
-//! creation/merging, `allowed_paths` enforcement, active hosting, originating
-//! `from` session inheritance, or mismatched DB schemas) fail closed with
-//! `Err("needs_host")` strictly before any mutation.
+//! creation/merging, `allowed_paths` enforcement, or mismatched DB schemas)
+//! fail closed with domain errors strictly before any mutation.
 
 mod engine;
 mod policy;
@@ -44,9 +43,9 @@ use super::project::{
     safe_display, slice_utf16,
 };
 use super::state::{
-    AUTO_MODEL_ID_CHARS, AutoModelCandidate, MAX_AUTO_MODEL_POOL, NEEDS_HOST, REQUEST_FAILED,
-    StepPick, is_workflow_permission_mode, known_tools_from_raw, load_workflows_file,
-    normalize_auto_model_pool, now_ms, utf16_len, validate_raw_settings,
+    AUTO_MODEL_ID_CHARS, AutoModelCandidate, MAX_AUTO_MODEL_POOL, OPERATION_RESTRICTED,
+    REQUEST_FAILED, StepPick, is_workflow_permission_mode, known_tools_from_raw,
+    load_workflows_file, normalize_auto_model_pool, now_ms, utf16_len, validate_raw_settings,
 };
 use super::{
     assert_allowed_keys, check_agent_for_pin, evaluate_entry, parse_optional_bounded_string,
@@ -57,13 +56,14 @@ use super::{
 use self::engine::{
     MAIN_LANE, ReportRejection, activate_step, active_elapsed_ms, advance_and_pump, after_report,
     append_task_note, apply_step_report, arrow_key, check_duration_breaker, count_breaker_rounds,
-    drop_unread_mark, ensure_task_supported_locally, ensure_wf_pins_supported_locally,
-    find_last_round_matching, find_round, find_round_mut, follow_round, inc_arrow_count,
-    inc_extra_count, is_breaker_tripped, is_live_round_state, latest_step_round, make_base_round,
-    new_round_id, new_task_id, next_step_round_n, outcome_of, pump_dispatches, reopen_ended_task,
-    round_state, round_waits_for_user_or_limit, settle_tripped_breaker_pause, step_of, stick_round,
-    stop_from, stop_round, task_changed_event, task_status, task_workflow_id, update_needing_flag,
-    workflow_from_task_json, workflow_to_task_json,
+    drop_unread_mark, ensure_task_supported_locally, ensure_task_supported_locally_with,
+    ensure_wf_pins_supported_locally, ensure_wf_pins_supported_locally_with,
+    find_last_round_matching, find_round, find_round_mut, first_pick_from_task, follow_round,
+    inc_arrow_count, inc_extra_count, is_breaker_tripped, is_live_round_state, latest_step_round,
+    make_base_round, new_round_id, new_task_id, next_step_round_n, outcome_of, pump_dispatches,
+    reopen_ended_task, round_state, round_waits_for_user_or_limit, settle_tripped_breaker_pause,
+    step_of, stick_round, stop_from, stop_round, task_changed_event, task_status, task_workflow_id,
+    update_needing_flag, workflow_from_task_json, workflow_to_task_json,
 };
 use self::policy::{
     ParsedStepReport, build_carry_on_prompt, build_reminder_prompt, build_resume_prompt,
@@ -293,6 +293,17 @@ impl LoadedTask {
         task_id: &str,
         commit: bool,
     ) -> Result<Self, &'static str> {
+        Self::open_mode_with(profile, raw, task_id, commit, false, false)
+    }
+
+    fn open_mode_with(
+        profile: &Path,
+        raw: Option<&Value>,
+        task_id: &str,
+        commit: bool,
+        allow_remote_host: bool,
+        allow_limited: bool,
+    ) -> Result<Self, &'static str> {
         if let Some(r) = raw {
             validate_raw_settings(r, true)?;
         }
@@ -300,20 +311,20 @@ impl LoadedTask {
             return Err("invalid_request");
         }
         if !check_profile_ready(profile)? {
-            return Err(NEEDS_HOST);
+            return Err("not_found");
         }
         if commit {
             let conn = open_threads_rw(profile)?;
             let task = load_task(&conn, task_id)?.ok_or("not_found")?;
-            ensure_task_supported_locally(&task)?;
+            ensure_task_supported_locally_with(&task, allow_remote_host, allow_limited)?;
             Ok(Self {
                 conn: Some(conn),
                 task,
             })
         } else {
-            let conn = open_threads_ro(profile)?.ok_or(NEEDS_HOST)?;
+            let conn = open_threads_ro(profile)?.ok_or("not_found")?;
             let task = load_task(&conn, task_id)?.ok_or("not_found")?;
-            ensure_task_supported_locally(&task)?;
+            ensure_task_supported_locally_with(&task, allow_remote_host, allow_limited)?;
             Ok(Self { conn: None, task })
         }
     }
@@ -334,6 +345,14 @@ impl LoadedTask {
         &self,
         profile: &Path,
     ) -> Result<(Workflow, BTreeMap<String, StepPick>, Vec<LocalRole>), &'static str> {
+        self.load_runtime_with(profile, false)
+    }
+
+    fn load_runtime_with(
+        &self,
+        profile: &Path,
+        allow_remote_host: bool,
+    ) -> Result<(Workflow, BTreeMap<String, StepPick>, Vec<LocalRole>), &'static str> {
         let wf = workflow_from_task_json(&self.task)?;
         let wf_state = load_workflows_file(profile)?;
         let wf_pins = wf_state
@@ -341,7 +360,7 @@ impl LoadedTask {
             .get(task_workflow_id(&self.task))
             .cloned()
             .unwrap_or_default();
-        ensure_wf_pins_supported_locally(&self.task, &wf_pins)?;
+        ensure_wf_pins_supported_locally_with(&self.task, &wf_pins, allow_remote_host)?;
         let local_roles = load_local_roles(profile)?;
         Ok((wf, wf_pins, local_roles))
     }
@@ -415,8 +434,8 @@ pub fn role_summaries(profile: &Path) -> Result<Vec<Value>, &'static str> {
 }
 
 /// Checks whether local roles referenced by a workflow exist in
-/// `<profile>/marketplace/roles/*.md`. Fails closed with `Err("needs_host")`
-/// if a role-bearing step targets a remote host or if `workflowId` is absent locally.
+/// `<profile>/marketplace/roles/*.md`. Remote-host role steps are reported
+/// in `unchecked` rather than failing the check.
 pub fn check_roles(profile: &Path, raw: &Value, data: &Value) -> Result<Value, &'static str> {
     let obj = data.as_object().ok_or("invalid_request")?;
     assert_allowed_keys(obj, CHECK_ROLES_KEYS)?;
@@ -446,7 +465,7 @@ pub fn check_roles(profile: &Path, raw: &Value, data: &Value) -> Result<Value, &
     let mut workflow = if let Some(ref wf_id) = workflow_id {
         let read = read_one_workflow(profile, wf_id, None)?;
         if read.text.is_none() {
-            return Err(NEEDS_HOST);
+            return Err("not_found");
         }
         let entry = evaluate_entry(&read, &state, &known_tools, now_ms());
         if entry.workflow.is_none() || !entry.problems.is_empty() {
@@ -471,12 +490,13 @@ pub fn check_roles(profile: &Path, raw: &Value, data: &Value) -> Result<Value, &
     apply_step_roles(&mut workflow, &step_roles);
     let wf_pins = workflow_id.as_deref().and_then(|id| state.pins.get(id));
 
-    let mut has_any_role = false;
-    for step in &workflow.steps {
+    let mut has_local_role = false;
+    let mut unchecked_by_host: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    let mut local_workflow = workflow.clone();
+    for (step, local_step) in workflow.steps.iter().zip(local_workflow.steps.iter_mut()) {
         if step.by != "agent" || step.role.is_none() {
             continue;
         }
-        has_any_role = true;
         let host = step_overrides
             .get(&step.id)
             .and_then(|p| p.host.as_ref().and_then(|h| h.as_deref()))
@@ -491,21 +511,47 @@ pub fn check_roles(profile: &Path, raw: &Value, data: &Value) -> Result<Value, &
             })
             .or(step.host.as_deref());
         if !is_local_host_alias(host) {
-            return Err(NEEDS_HOST);
+            let host_label = safe_display(host.unwrap_or("").trim(), MAX_DISPLAY_CHARS);
+            unchecked_by_host
+                .entry(host_label.clone())
+                .or_default()
+                .push(json!({
+                    "id": step.id,
+                    "hostId": Value::Null,
+                    "host": host_label,
+                }));
+            local_step.role = None;
+        } else {
+            has_local_role = true;
         }
     }
 
-    if !has_any_role {
+    let unchecked_wire: Vec<Value> = unchecked_by_host
+        .into_iter()
+        .map(|(host, steps)| {
+            json!({
+                "host": host,
+                "why": "unsupported",
+                "steps": steps,
+            })
+        })
+        .collect();
+
+    if !has_local_role {
         return Ok(json!({
             "action": "checkRoles",
             "missing": [],
-            "unchecked": [],
+            "unchecked": unchecked_wire,
         }));
     }
 
     let local_roles = load_local_roles(profile)?;
     let known_agents = listed_agents(profile, raw)?;
-    Ok(check_local_roles(&workflow, &local_roles, &known_agents))
+    let mut out = check_local_roles(&local_workflow, &local_roles, &known_agents);
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("unchecked".into(), Value::Array(unchecked_wire));
+    }
+    Ok(out)
 }
 
 /// Starts a local approved workflow task, persists it atomically to
@@ -579,27 +625,32 @@ pub(self) fn start_plan(
     }
     let step_roles = parse_step_roles_map(obj.get("stepRoles"))?;
 
-    match obj.get("from") {
-        None | Some(Value::Null) => {}
+    let from_session_id = match obj.get("from") {
+        None | Some(Value::Null) => None,
         Some(Value::Object(m)) => {
             assert_allowed_keys(m, &["sessionId"])?;
-            let _ = parse_session_id(m.get("sessionId"))?;
-            return Err(NEEDS_HOST);
+            Some(parse_session_id(m.get("sessionId"))?)
         }
         Some(_) => return Err("invalid_request"),
-    }
+    };
     match obj.get("worktree") {
         None | Some(Value::Bool(false)) => {}
         Some(Value::Object(m)) => {
             assert_allowed_keys(m, &["base", "branch", "repositories"])?;
-            return Err(NEEDS_HOST);
+            return Err(OPERATION_RESTRICTED);
         }
         Some(_) => return Err("invalid_request"),
     }
 
     validate_raw_settings(raw, true)?;
     if !check_profile_ready(profile)? {
-        return Err(NEEDS_HOST);
+        return Err("not_found");
+    }
+    if let Some(ref sid) = from_session_id {
+        let (active_sessions, _) = load_known_session_ids(profile)?;
+        if !active_sessions.contains(sid) {
+            return Err("invalid_session_id");
+        }
     }
 
     let wf_state = load_workflows_file(profile)?;
@@ -621,14 +672,14 @@ pub(self) fn start_plan(
 
     for step in &workflow.steps {
         if !step.allowed_paths.is_empty() {
-            return Err(NEEDS_HOST);
+            return Err(OPERATION_RESTRICTED);
         }
         if step
             .project
             .as_deref()
             .is_some_and(|p| !p.trim().is_empty())
         {
-            return Err(NEEDS_HOST);
+            return Err(OPERATION_RESTRICTED);
         }
         if step.by != "agent" {
             continue;
@@ -643,7 +694,7 @@ pub(self) fn start_plan(
             })
             .or(step.host.as_deref());
         if !is_local_host_alias(host) {
-            return Err(NEEDS_HOST);
+            return Err(OPERATION_RESTRICTED);
         }
         let pin_project = initial_pins
             .get(&step.id)
@@ -654,7 +705,7 @@ pub(self) fn start_plan(
                     .and_then(|p| p.project.as_ref().and_then(|pr| pr.as_deref()))
             });
         if pin_project.is_some_and(|p| !p.trim().is_empty()) {
-            return Err(NEEDS_HOST);
+            return Err(OPERATION_RESTRICTED);
         }
         if let Some(ref role_ref) = step.role {
             match find_local_role(role_ref, &local_roles) {
@@ -676,7 +727,7 @@ pub(self) fn start_plan(
                 .and_then(|p| p.as_deref())
                 .is_some_and(|p| !p.trim().is_empty())
         {
-            return Err(NEEDS_HOST);
+            return Err(OPERATION_RESTRICTED);
         }
         check_agent_for_pin(profile, raw, &pick.agent_id)?;
     }
@@ -877,7 +928,12 @@ pub(self) fn start_plan(
     task.insert("notes".into(), json!([]));
     task.insert("ending".into(), Value::Null);
     task.insert("needing".into(), Value::Bool(false));
-    task.insert("from".into(), Value::Null);
+    task.insert(
+        "from".into(),
+        from_session_id
+            .as_ref()
+            .map_or(Value::Null, |sid| json!({ "sessionId": sid })),
+    );
     task.insert("outside".into(), Value::Bool(false));
     task.insert("pinnedAt".into(), Value::Null);
     task.insert("archivedAt".into(), Value::Null);
@@ -1867,6 +1923,7 @@ pub fn trigger_input(
             text,
             choice,
             outcome_name,
+            None,
             false,
             now_ms,
             true,
@@ -1884,6 +1941,7 @@ pub(self) fn trigger_input_plan(
     text: Option<&str>,
     choice: Option<&str>,
     outcome_name: Option<&str>,
+    attachments: Option<&[Value]>,
     require_latest: bool,
     now_ms: i64,
     commit: bool,
@@ -1949,12 +2007,14 @@ pub(self) fn trigger_input_plan(
     {
         return Err("invalid_request");
     }
+    let has_attachments = attachments.is_some_and(|a| !a.is_empty());
     if step
         .input
         .as_ref()
         .is_some_and(|i| i.required == Some(true))
         && clean_text.is_none()
         && clean_choice.is_none()
+        && !has_attachments
     {
         return Err("empty_text");
     }
@@ -1980,6 +2040,11 @@ pub(self) fn trigger_input_plan(
     ui.insert("at".into(), json!(now_ms));
     if let Some(ref c) = clean_choice {
         ui.insert("choice".into(), Value::String(c.clone()));
+    }
+    if let Some(att) = attachments
+        && !att.is_empty()
+    {
+        ui.insert("attachments".into(), Value::Array(att.to_vec()));
     }
     let mut note_parts = Vec::new();
     if let Some(ref c) = clean_choice
@@ -2177,6 +2242,7 @@ pub fn retrigger_step(
             text,
             choice,
             outcome_name,
+            None,
             now_ms,
             true,
         )
@@ -2193,6 +2259,7 @@ pub(self) fn retrigger_step_plan(
     text: Option<&str>,
     choice: Option<&str>,
     outcome_name: Option<&str>,
+    attachments: Option<&[Value]>,
     now_ms: i64,
     commit: bool,
 ) -> Result<ExecutionOutcome, &'static str> {
@@ -2238,7 +2305,8 @@ pub(self) fn retrigger_step_plan(
         return Err("conflict");
     }
 
-    let has_input = clean_text.is_some() || clean_choice.is_some();
+    let has_attachments = attachments.is_some_and(|a| !a.is_empty());
+    let has_input = clean_text.is_some() || clean_choice.is_some() || has_attachments;
     let mut person_outcome: Option<String> = None;
     if step.by == "you" {
         if let Some(ref choices) = step.input.as_ref().and_then(|i| i.choices.as_ref())
@@ -2266,7 +2334,7 @@ pub(self) fn retrigger_step_plan(
                 person_outcome = Some(step.outcomes[0].name.clone());
             }
         }
-    } else if clean_text.is_none() {
+    } else if clean_text.is_none() && !has_attachments {
         return Err("empty_text");
     }
 
@@ -2281,6 +2349,11 @@ pub(self) fn retrigger_step_plan(
         ui.insert("at".into(), json!(now_ms));
         if let Some(ref c) = clean_choice {
             ui.insert("choice".into(), Value::String(c.clone()));
+        }
+        if let Some(att) = attachments
+            && !att.is_empty()
+        {
+            ui.insert("attachments".into(), Value::Array(att.to_vec()));
         }
         Value::Object(ui)
     });
@@ -3213,6 +3286,420 @@ pub(self) fn allow_shared_review_plan(
     )
 }
 
+/// Overrides a step to run locally and immediately schedules it.
+pub fn run_local(
+    profile: &Path,
+    raw: &Value,
+    task_id: &str,
+    step_id: &str,
+    now_ms: i64,
+) -> Result<ExecutionOutcome, &'static str> {
+    with_profile_write_lock(profile, || {
+        run_local_plan(profile, raw, task_id, step_id, now_ms, true)
+    })
+}
+
+pub(self) fn run_local_plan(
+    profile: &Path,
+    raw: &Value,
+    task_id: &str,
+    step_id: &str,
+    now_ms: i64,
+    commit: bool,
+) -> Result<ExecutionOutcome, &'static str> {
+    if step_id.trim().is_empty() {
+        return Err("invalid_request");
+    }
+    let mut ctx = LoadedTask::open_mode_with(profile, Some(raw), task_id, commit, true, false)?;
+    if task_status(&ctx.task) != "running" || is_breaker_tripped(&ctx.task) {
+        return Err("conflict");
+    }
+    let (wf, wf_pins, local_roles) = ctx.load_runtime_with(profile, true)?;
+    if step_of(&wf, step_id).is_none() {
+        return Err("not_found");
+    }
+
+    let existing = ctx
+        .task
+        .get("pins")
+        .and_then(|p| p.get(step_id))
+        .and_then(StepPick::from_stored_json)
+        .or_else(|| wf_pins.get(step_id).cloned());
+    let fallback = ctx
+        .task
+        .get("origin")
+        .and_then(StepPick::from_stored_json)
+        .unwrap_or_else(|| first_pick_from_task(&ctx.task));
+    let local_pin = StepPick {
+        agent_id: existing
+            .as_ref()
+            .map_or_else(|| fallback.agent_id.clone(), |p| p.agent_id.clone()),
+        model: existing
+            .as_ref()
+            .and_then(|p| p.model.clone())
+            .or(fallback.model),
+        effort: existing
+            .as_ref()
+            .and_then(|p| p.effort.clone())
+            .or(fallback.effort),
+        fast: existing.as_ref().and_then(|p| p.fast),
+        service_tier: existing.as_ref().and_then(|p| p.service_tier.clone()),
+        host: Some(None),
+        project: Some(None),
+        permission_mode: existing.as_ref().and_then(|p| p.permission_mode.clone()),
+    };
+    let pins_obj = ctx
+        .task
+        .entry("pins".to_owned())
+        .or_insert_with(|| Value::Object(Map::new()));
+    if let Some(map) = pins_obj.as_object_mut() {
+        map.insert(step_id.to_owned(), local_pin.to_json());
+    }
+
+    let mut actions = Vec::new();
+    let stuck_info = find_last_round_matching(&ctx.task, step_id, |r| round_state(r) == "stuck")
+        .and_then(|r| {
+            let rid = r.get("id").and_then(Value::as_str)?.to_owned();
+            let lane = r
+                .get("lane")
+                .and_then(Value::as_str)
+                .unwrap_or(MAIN_LANE)
+                .to_owned();
+            let sent_back = r.get("sentBack").cloned().unwrap_or(Value::Null);
+            let retry_note = r.get("retryNote").cloned().unwrap_or(Value::Null);
+            Some((rid, lane, sent_back, retry_note))
+        });
+    if let Some((rid, lane, sent_back, retry_note)) = stuck_info {
+        if let Some(robj) = find_round_mut(&mut ctx.task, &rid) {
+            stop_round(task_id, robj, now_ms, &mut actions);
+        }
+        let waiting = ctx
+            .task
+            .entry("waiting".to_owned())
+            .or_insert_with(|| Value::Array(Vec::new()));
+        if let Some(arr) = waiting.as_array_mut() {
+            arr.push(json!({
+                "stepId": step_id,
+                "since": now_ms,
+                "arrivals": [lane],
+                "sentBack": sent_back,
+                "retryNote": retry_note,
+                "blocked": Value::Null,
+                "picker": Value::Null,
+            }));
+        }
+    }
+    if let Some(waiting) = ctx.task.get_mut("waiting").and_then(Value::as_array_mut) {
+        for entry in waiting.iter_mut() {
+            if let Some(wobj) = entry.as_object_mut()
+                && wobj.get("stepId").and_then(Value::as_str) == Some(step_id)
+            {
+                wobj.insert("blocked".into(), Value::Null);
+            }
+        }
+    }
+
+    advance_and_pump(
+        &mut ctx.task,
+        &wf,
+        &wf_pins,
+        &local_roles,
+        now_ms,
+        &mut actions,
+    )?;
+    let status = task_status(&ctx.task).to_owned();
+    ctx.commit(
+        now_ms,
+        json!({ "action": "runLocal", "taskId": task_id, "stepId": step_id, "status": status }),
+        actions,
+    )
+}
+
+/// Marks a task to ignore local plan limits and wakes any limit-paused rounds
+/// or waiting steps.
+pub fn ignore_plan_limits(
+    profile: &Path,
+    raw: &Value,
+    task_id: &str,
+    step_id: Option<&str>,
+    note: Option<&str>,
+    now_ms: i64,
+) -> Result<ExecutionOutcome, &'static str> {
+    with_profile_write_lock(profile, || {
+        ignore_plan_limits_plan(profile, raw, task_id, step_id, note, now_ms, true)
+    })
+}
+
+pub(self) fn ignore_plan_limits_plan(
+    profile: &Path,
+    raw: &Value,
+    task_id: &str,
+    step_id: Option<&str>,
+    note: Option<&str>,
+    now_ms: i64,
+    commit: bool,
+) -> Result<ExecutionOutcome, &'static str> {
+    let clean_note = sanitize_optional_note(note)?;
+    let mut ctx = LoadedTask::open_mode_with(profile, Some(raw), task_id, commit, false, true)?;
+    if task_status(&ctx.task) != "running" || is_breaker_tripped(&ctx.task) {
+        return Err("conflict");
+    }
+    let (wf, wf_pins, local_roles) = ctx.load_runtime(profile)?;
+    if let Some(sid) = step_id
+        && step_of(&wf, sid).is_none()
+    {
+        return Err("not_found");
+    }
+
+    ctx.task
+        .insert("ignorePlanLimits".into(), Value::Bool(true));
+
+    let mut actions = Vec::new();
+    if let Some(rounds) = ctx.task.get_mut("rounds").and_then(Value::as_array_mut) {
+        for r in rounds.iter_mut() {
+            let Some(robj) = r.as_object_mut() else {
+                continue;
+            };
+            if !matches!(round_state(robj), "starting" | "working" | "picking")
+                || robj.get("limited").is_none_or(Value::is_null)
+            {
+                continue;
+            }
+            let r_step_id = robj
+                .get("stepId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let step_note = if step_id.is_none() || step_id == Some(r_step_id.as_str()) {
+                clean_note.as_deref()
+            } else {
+                None
+            };
+            robj.insert("limited".into(), Value::Null);
+            robj.remove("awaitingUser");
+            if let Some(sn) = step_note {
+                robj.insert("retryNote".into(), Value::String(sn.to_owned()));
+            }
+            if let (Some(rid), Some(sid)) = (
+                robj.get("id")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+                robj.get("sessionId")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+            ) {
+                let interactive = step_of(&wf, &r_step_id).is_some_and(|s| s.interactive);
+                let carry_on = build_carry_on_prompt(interactive);
+                let text = match step_note {
+                    Some(sn) => format!("{sn}\n\n{carry_on}"),
+                    None => carry_on,
+                };
+                actions.push(ExecutionAction::SendMessage {
+                    task_id: task_id.to_owned(),
+                    round_id: rid,
+                    session_id: sid,
+                    text,
+                });
+            }
+        }
+    }
+
+    if let Some(waiting) = ctx.task.get_mut("waiting").and_then(Value::as_array_mut) {
+        for entry in waiting.iter_mut() {
+            let Some(wobj) = entry.as_object_mut() else {
+                continue;
+            };
+            let blocked_by_limit =
+                wobj.get("blocked")
+                    .and_then(Value::as_object)
+                    .is_some_and(|b| {
+                        let kind = b.get("kind").and_then(Value::as_str);
+                        kind == Some("limit")
+                            || (kind == Some("pool_unavailable")
+                                && b.get("issues")
+                                    .and_then(Value::as_array)
+                                    .is_some_and(|arr| {
+                                        arr.iter().any(|issue| {
+                                            issue.get("why").and_then(Value::as_str)
+                                                == Some("limit")
+                                        })
+                                    }))
+                    });
+            if !blocked_by_limit {
+                continue;
+            }
+            wobj.insert("blocked".into(), Value::Null);
+            if let Some(ref sn) = clean_note
+                && (step_id.is_none() || step_id == wobj.get("stepId").and_then(Value::as_str))
+            {
+                wobj.insert("retryNote".into(), Value::String(sn.clone()));
+            }
+        }
+    }
+
+    advance_and_pump(
+        &mut ctx.task,
+        &wf,
+        &wf_pins,
+        &local_roles,
+        now_ms,
+        &mut actions,
+    )?;
+    let status = task_status(&ctx.task).to_owned();
+    ctx.commit(
+        now_ms,
+        json!({ "action": "ignorePlanLimits", "taskId": task_id, "status": status }),
+        actions,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(self) fn overview_step_plan(
+    profile: &Path,
+    raw: &Value,
+    task_id: &str,
+    step_id: &str,
+    mode: &str,
+    round_id: Option<&str>,
+    text: &str,
+    now_ms: i64,
+    commit: bool,
+) -> Result<ExecutionOutcome, &'static str> {
+    if step_id.trim().is_empty() {
+        return Err("invalid_request");
+    }
+    if has_forbidden_multiline(text) {
+        return Err("invalid_request");
+    }
+    let clean_text = text.trim();
+    if clean_text.is_empty() {
+        return Err("empty_text");
+    }
+    if utf16_len(clean_text) > TASK_TEXT_CHARS {
+        return Err("text_too_long");
+    }
+
+    let ctx = LoadedTask::open_mode(profile, Some(raw), task_id, false)?;
+    if ctx.task.get("archivedAt").is_some_and(|v| !v.is_null()) {
+        return Err("not_found");
+    }
+    if task_status(&ctx.task) == "cancelled" || is_breaker_tripped(&ctx.task) {
+        return Err("conflict");
+    }
+    let (wf, _, _) = ctx.load_runtime(profile)?;
+    if step_of(&wf, step_id).is_none() {
+        return Err("not_found");
+    }
+    let latest = latest_step_round(&ctx.task, step_id);
+    let latest_id = latest.and_then(|r| r.get("id").and_then(Value::as_str));
+    if latest_id != round_id {
+        return Err("conflict");
+    }
+    let (_, archived_sessions) = load_known_session_ids(profile)?;
+    let latest_session = latest
+        .and_then(|r| r.get("sessionId").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let can_queue = task_status(&ctx.task) == "running"
+        && latest.is_some_and(|r| {
+            matches!(round_state(r), "starting" | "working" | "picking")
+                && r.get("hostId")
+                    .and_then(Value::as_str)
+                    .is_none_or(str::is_empty)
+                && latest_session.is_some_and(|sid| !archived_sessions.contains(sid))
+        });
+
+    match mode {
+        "queue" => {
+            if !can_queue {
+                return Err("conflict");
+            }
+            let rid = latest_id.ok_or("conflict")?.to_owned();
+            let sid = latest_session.ok_or("conflict")?.to_owned();
+            let mut out = noop_outcome(
+                &ctx.task,
+                json!({
+                    "action": "overviewStep",
+                    "taskId": task_id,
+                    "stepId": step_id,
+                    "mode": "queue",
+                }),
+            );
+            out.actions.push(ExecutionAction::SendMessage {
+                task_id: task_id.to_owned(),
+                round_id: rid,
+                session_id: sid,
+                text: clean_text.to_owned(),
+            });
+            Ok(out)
+        }
+        "retrigger" => {
+            if can_queue {
+                return Err("conflict");
+            }
+            drop(ctx);
+            let mut out = retrigger_step_plan(
+                profile,
+                raw,
+                task_id,
+                step_id,
+                Some(round_id),
+                Some(clean_text),
+                None,
+                None,
+                None,
+                now_ms,
+                commit,
+            )?;
+            out.reply = json!({
+                "action": "overviewStep",
+                "taskId": task_id,
+                "stepId": step_id,
+                "mode": "retrigger",
+            });
+            Ok(out)
+        }
+        _ => Err("invalid_request"),
+    }
+}
+
+/// Returns the strictest non-unrestricted mode for unattended execution when
+/// a step has no explicit mode and no task permission policy.
+pub fn default_safe_step_mode(agent_id: &str) -> Option<&'static str> {
+    match harness_of(agent_id) {
+        "codex" | "deepseek" => Some("read-only"),
+        "claude-code" | "codebuddy" | "antigravity" | "grok" | "pi" | "omp" => Some("default"),
+        "droid" => Some("normal"),
+        _ => None,
+    }
+}
+
+/// Checks whether a step document project path is authorized in the profile.
+pub fn verify_project_authorized(
+    profile: &Path,
+    projects: &[(String, String)],
+    project: &str,
+) -> Result<(), &'static str> {
+    resolve_authorized_project(profile, Some(projects), project).map(|_| ())
+}
+
+/// Resolves a persisted task session reference for resuming an existing step session.
+pub fn session_source(
+    profile: &Path,
+    task_id: &str,
+    step_id: &str,
+    session_id: &str,
+) -> Result<Option<Value>, &'static str> {
+    let sources = store::session_sources(profile)?;
+    let Some(source) = sources.get(session_id) else {
+        return Ok(None);
+    };
+    if source["taskId"] != task_id || source["stepId"] != step_id {
+        return Err(OPERATION_RESTRICTED);
+    }
+    Ok(Some(source.clone()))
+}
+
 /// Appends a user note to a task and emits `SendMessage` actions for live working sessions.
 pub fn add_note(
     profile: &Path,
@@ -3364,35 +3851,35 @@ pub fn restart_tasks(profile: &Path) -> Result<Vec<RestartTask>, &'static str> {
             .cloned()
             .unwrap_or_default();
         ensure_wf_pins_supported_locally(&task, &pins)?;
-        let id = task["id"].as_str().ok_or(NEEDS_HOST)?.to_owned();
+        let id = task["id"].as_str().ok_or(REQUEST_FAILED)?.to_owned();
         let wf = workflow_from_task_json(&task)?;
         let mut sessions = BTreeMap::new();
-        for round in task["rounds"].as_array().ok_or(NEEDS_HOST)? {
+        for round in task["rounds"].as_array().ok_or(REQUEST_FAILED)? {
             let Some(sid) = round["sessionId"].as_str() else {
                 continue;
             };
             if !round["hostId"].is_null() {
-                return Err(NEEDS_HOST);
+                return Err(OPERATION_RESTRICTED);
             }
             let Some(source) = index.get(sid) else {
                 continue;
             };
             if source["taskId"] != id || source["stepId"] != round["stepId"] {
-                return Err(NEEDS_HOST);
+                return Err("conflict");
             }
-            let step =
-                step_of(&wf, round["stepId"].as_str().ok_or(NEEDS_HOST)?).ok_or(NEEDS_HOST)?;
+            let step = step_of(&wf, round["stepId"].as_str().ok_or(REQUEST_FAILED)?)
+                .ok_or(REQUEST_FAILED)?;
             let mut mcp = step.tools.mcp.clone();
             let mut skills = step.tools.skills.clone();
             if let Some(role) = step.role.as_deref() {
-                let role = store::find_local_role(role, &roles).ok_or(NEEDS_HOST)?;
+                let role = store::find_local_role(role, &roles).ok_or("not_found")?;
                 mcp.extend(role.mcp.iter().cloned());
                 skills.extend(role.skills.iter().cloned());
             }
             sessions.insert(
                 sid.to_owned(),
                 RestartStep {
-                    round: round["id"].as_str().ok_or(NEEDS_HOST)?.to_owned(),
+                    round: round["id"].as_str().ok_or(REQUEST_FAILED)?.to_owned(),
                     source: source.clone(),
                     mcp,
                     skills,

@@ -41,7 +41,7 @@ use crate::desktop::account::store::{
     AccountLoadState, CONFLICT, INVALID_REQUEST, OPERATION_RESTRICTED, REQUEST_FAILED,
     json_safe_u64, read_account_state, sha256_hex,
 };
-use crate::desktop::account::vault::{CredentialCipher, SystemCredentialCipher};
+use crate::desktop::account::vault::{CredentialCipher, SecretBytes, SystemCredentialCipher};
 
 use auto::{
     AUTO_LIMITED_RETRY_MS, AUTO_OFFLINE_RETRY_MS, AUTO_SETTLE_MS, ArtifactBrief,
@@ -51,8 +51,8 @@ use auto::{
 };
 use clipboard::{ClipboardCopy, SystemClipboard};
 use cloudflare::{
-    CloudflareTransport, ReqwestCloudflareTransport, account_subdomain, find_accounts,
-    unpublish_worker,
+    CloudflarePublishError, CloudflareTransport, ReqwestCloudflareTransport, account_subdomain,
+    existing_workers, find_accounts, publish_worker, unpublish_worker, update_worker, worker_name,
 };
 use diagrams::{
     DiagramRasterizer, ResolvedEmbeddedDiagrams, StaleDiagramEntry,
@@ -61,14 +61,15 @@ use diagrams::{
 use kettu::{
     KettuPage, KettuTokenProvider, KettuTransport, METADATA_TIMEOUT_MS, ReqwestKettuTransport,
     SETTLE_TIMEOUT_MS, SETTLED_AFTER_MS, UnansweredFinding, find_published, list_pages,
-    publish_page, resolve_kettu_base, unpublish_page, update_page, with_kettu_token_using,
+    publish_page, resolve_kettu_base, unpublish_page, update_page, with_kettu_token_at,
 };
 use store::{
-    AutoBlock, AutoState, PublishedPage, ShareAccess, SharingError, SharingFailure, SharingFile,
-    SharingTarget, StoredAccount, UnansweredPublish, artifact_digest, check_sharing_store,
-    decrypt_cloudflare_token, encrypt_cloudflare_token, is_cloudflare_token, load_sharing_file,
-    page_key, random_uuid_v4, same_published_page, sanitize_cloudflare_account_name,
-    save_sharing_file, store_file, wire_address, wire_subdomain,
+    AutoBlock, AutoState, PendingCleanup, PublishedPage, ShareAccess, SharingError, SharingFailure,
+    SharingFile, SharingTarget, StoredAccount, UnansweredPublish, artifact_digest,
+    check_sharing_store, decrypt_cloudflare_token, encrypt_cloudflare_token, is_access_code,
+    is_artifact_id, is_cloudflare_token, load_sharing_file, page_key, random_uuid_v4,
+    same_published_page, sanitize_cloudflare_account_name, save_sharing_file, store_file,
+    wire_address, wire_subdomain,
 };
 use viewers::{PublishLocale, ViewerAssetsProvider};
 
@@ -167,6 +168,13 @@ pub struct PublishingHooks {
     pub rasterize_diagram: Option<Arc<dyn DiagramRasterizer>>,
     pub kettu_tokens: Option<Arc<dyn KettuTokenProvider>>,
     pub locale_override: Option<PublishLocale>,
+}
+
+/// Internal Cloudflare token synchronization operation matching `LiveArtifactSharing.syncCloudflare`.
+pub enum SyncCloudflareOp<'a> {
+    Read,
+    Remove,
+    Set(&'a str),
 }
 
 /// Outcome returned by a single publishing request or background auto-publish round.
@@ -293,12 +301,22 @@ impl RuntimeDeps for LiveRuntimeDeps {
     ) -> Result<Value, SharingError> {
         let base = self.kettu_base();
         let transport = ReqwestKettuTransport::new(raw_settings.clone());
-        with_kettu_token_using(
+        let now = || {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        };
+        with_kettu_token_at(
             profile,
             raw_settings,
+            &base,
             account_id,
             cloud_enabled,
             self.hooks.kettu_tokens.as_deref(),
+            &SystemCredentialCipher,
+            None,
+            &|key| std::env::var(key).ok(),
+            &now,
             |token| call(&transport, &base, token),
         )
     }
@@ -1018,6 +1036,863 @@ impl Engine {
             response: json!({ "status": status }),
             events,
         })
+    }
+
+    /// Publishes an artifact version to Kettu or Cloudflare (or updates it when already published
+    /// on the same target), baking typed viewer bundles and embedded diagrams.
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_artifact(
+        &mut self,
+        profile: &Path,
+        raw_settings: &Value,
+        artifact_id: &str,
+        version: u64,
+        target: SharingTarget,
+        access: ShareAccess,
+        code: Option<&str>,
+        cancelled: &AtomicBool,
+    ) -> Result<Result<ActionOutcome, SharingFailure>, &'static str> {
+        let deps = LiveRuntimeDeps::with_hooks(self.hooks.clone());
+        self.publish_artifact_with(
+            profile,
+            raw_settings,
+            artifact_id,
+            version,
+            target,
+            access,
+            code,
+            cancelled,
+            &deps,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_artifact_with(
+        &mut self,
+        profile: &Path,
+        raw_settings: &Value,
+        artifact_id: &str,
+        version: u64,
+        target: SharingTarget,
+        access: ShareAccess,
+        code: Option<&str>,
+        cancelled: &AtomicBool,
+        deps: &dyn RuntimeDeps,
+    ) -> Result<Result<ActionOutcome, SharingFailure>, &'static str> {
+        self.check_alive(profile, cancelled)?;
+        if !is_artifact_id(artifact_id) || version < 1 {
+            return Ok(Err(SharingFailure::Failed));
+        }
+        if let Some(c) = code
+            && (target != SharingTarget::Kettu || access != ShareAccess::Code || !is_access_code(c))
+        {
+            return Ok(Err(SharingFailure::InvalidCode));
+        }
+        let cloud = effective_cloud_enabled(raw_settings)?;
+        self.ensure_loaded(profile, cloud, deps)?;
+        check_sharing_store(profile)?;
+        let owner = deps.kettu_account(profile, cloud)?;
+        let now = deps.now_ms();
+        let mut events = Vec::new();
+        if self.sync_kettu_account(owner.as_ref(), now) {
+            let status = self.project_snapshot(owner.as_ref(), cloud, now)?;
+            events.push(json!({ "event": "artifactSharing", "status": status }));
+        }
+
+        if let Some(existing) = self
+            .store
+            .published
+            .iter()
+            .find(|p| p.id == artifact_id && self.is_page_visible(p, owner.as_ref()))
+            .cloned()
+        {
+            if existing.target != target {
+                return Ok(Err(SharingFailure::Failed));
+            }
+            return self.update_page_entry(
+                profile,
+                raw_settings,
+                &existing,
+                version,
+                owner.as_ref(),
+                cloud,
+                events,
+                cancelled,
+                deps,
+            );
+        }
+
+        match target {
+            SharingTarget::Kettu => {
+                if !cloud {
+                    return Ok(Err(SharingFailure::SignedOut));
+                }
+                let Some(kettu_owner) = owner.as_ref() else {
+                    return Ok(Err(SharingFailure::SignedOut));
+                };
+                let (files, resolved_version, diagrams_digest) = match deps.read_artifact_bundle(
+                    profile,
+                    raw_settings,
+                    artifact_id,
+                    version,
+                    Some(&kettu_owner.id),
+                ) {
+                    Ok(LocalArtifactBundle::Ready {
+                        files,
+                        version,
+                        diagrams_digest,
+                        ..
+                    }) => (files, version, diagrams_digest),
+                    Ok(LocalArtifactBundle::NotFound) => return Ok(Err(SharingFailure::NotFound)),
+                    Ok(LocalArtifactBundle::Unsupported) => {
+                        return Ok(Err(SharingFailure::Unavailable));
+                    }
+                    Err(failure) => return Ok(Err(failure)),
+                };
+                let publish_id = match random_uuid_v4() {
+                    Ok(id) => id,
+                    Err(_) => return Ok(Err(SharingFailure::Failed)),
+                };
+                let total_bytes: u64 = files.iter().map(|f| f.bytes.len() as u64).sum();
+                let before = self
+                    .listed
+                    .as_ref()
+                    .filter(|l| l.account_id == kettu_owner.id)
+                    .map(|l| l.pages.iter().map(|p| p.id.clone()).collect());
+                self.set_unanswered(UnansweredPublish {
+                    id: artifact_id.to_owned(),
+                    publish_id: publish_id.clone(),
+                    account_id: kettu_owner.id.clone(),
+                    account_email: Some(kettu_owner.email.clone()),
+                    version: resolved_version,
+                    sent_at: deps.now_ms(),
+                    access,
+                    bytes: total_bytes,
+                    before,
+                    unmatched: None,
+                    diagrams_digest: diagrams_digest.clone(),
+                });
+                self.flush_if_dirty(profile)?;
+
+                let res = deps.with_kettu(
+                    profile,
+                    raw_settings,
+                    &kettu_owner.id,
+                    cloud,
+                    &mut |transport, base, token| {
+                        let published = publish_page(
+                            transport,
+                            base,
+                            cloud,
+                            token,
+                            &files,
+                            access,
+                            code,
+                            Some(&publish_id),
+                            cancelled,
+                        )?;
+                        Ok(json!({
+                            "url": published.url,
+                            "ref": published.ref_id,
+                            "access": published.access.as_str(),
+                            "code": published.code,
+                        }))
+                    },
+                );
+                match res {
+                    Ok(val) => {
+                        let url = val["url"].as_str().unwrap_or_default().to_owned();
+                        let ref_id = val["ref"].as_str().unwrap_or_default().to_owned();
+                        let given_access = val["access"]
+                            .as_str()
+                            .and_then(ShareAccess::parse)
+                            .unwrap_or(access);
+                        let given_code = val["code"].as_str().map(str::to_owned);
+                        self.artifact_owners
+                            .insert(artifact_id.to_owned(), Some(kettu_owner.id.clone()));
+                        deps.claim_owner(profile, artifact_id, &kettu_owner.id);
+                        self.put_page(PublishedPage {
+                            id: artifact_id.to_owned(),
+                            target: SharingTarget::Kettu,
+                            ref_id,
+                            url,
+                            version: resolved_version,
+                            published_at: deps.now_ms(),
+                            account_id: kettu_owner.id.clone(),
+                            account_email: Some(kettu_owner.email.clone()),
+                            owner_account_id: None,
+                            access: given_access,
+                            code: given_code,
+                            unconfirmed: None,
+                            diagrams_digest,
+                        });
+                        self.undecline_artifact(artifact_id);
+                        let _ = self.list_kettu(
+                            profile,
+                            raw_settings,
+                            kettu_owner,
+                            cloud,
+                            Some(artifact_id),
+                            false,
+                            cancelled,
+                            deps,
+                        );
+                        self.flush_if_dirty(profile)?;
+                        let status = self.project_snapshot(owner.as_ref(), cloud, deps.now_ms())?;
+                        events
+                            .push(json!({ "event": "artifactSharing", "status": status.clone() }));
+                        Ok(Ok(ActionOutcome {
+                            response: json!({ "status": status }),
+                            events,
+                        }))
+                    }
+                    Err(err) => {
+                        if !err.uncertain {
+                            self.drop_unanswered(&publish_id);
+                            self.flush_if_dirty(profile)?;
+                            return Ok(Err(err.failure));
+                        }
+                        self.lost_at.insert(publish_id, deps.now_ms());
+                        let _ = self.list_kettu(
+                            profile,
+                            raw_settings,
+                            kettu_owner,
+                            cloud,
+                            Some(artifact_id),
+                            true,
+                            cancelled,
+                            deps,
+                        );
+                        self.flush_if_dirty(profile)?;
+                        if self.store.published.iter().any(|p| p.id == artifact_id) {
+                            let status =
+                                self.project_snapshot(owner.as_ref(), cloud, deps.now_ms())?;
+                            events.push(
+                                json!({ "event": "artifactSharing", "status": status.clone() }),
+                            );
+                            return Ok(Ok(ActionOutcome {
+                                response: json!({ "status": status }),
+                                events,
+                            }));
+                        }
+                        Ok(Err(err.failure))
+                    }
+                }
+            }
+            SharingTarget::Cloudflare => {
+                let Some(account) = self.store.account.clone() else {
+                    return Ok(Err(SharingFailure::NoAccount));
+                };
+                let token = match decrypt_cloudflare_token(&account, deps.cipher()) {
+                    Ok(t) => t,
+                    Err(failure) => return Ok(Err(failure)),
+                };
+                let token_str = match token.as_str() {
+                    Ok(s) => s,
+                    Err(_) => return Ok(Err(SharingFailure::Encryption)),
+                };
+                let transport = match deps.cloudflare_transport(raw_settings) {
+                    Ok(t) => t,
+                    Err(err) => return Ok(Err(err.failure)),
+                };
+                let (files, resolved_version, owner_account_id, diagrams_digest) = match deps
+                    .read_artifact_bundle(
+                        profile,
+                        raw_settings,
+                        artifact_id,
+                        version,
+                        owner.as_ref().map(|o| o.id.as_str()),
+                    ) {
+                    Ok(LocalArtifactBundle::Ready {
+                        files,
+                        version,
+                        owner_account_id,
+                        diagrams_digest,
+                    }) => (files, version, owner_account_id, diagrams_digest),
+                    Ok(LocalArtifactBundle::NotFound) => return Ok(Err(SharingFailure::NotFound)),
+                    Ok(LocalArtifactBundle::Unsupported) => {
+                        return Ok(Err(SharingFailure::Unavailable));
+                    }
+                    Err(failure) => return Ok(Err(failure)),
+                };
+
+                let reuse_worker = self
+                    .store
+                    .pending_cleanups
+                    .iter()
+                    .find(|c| {
+                        c.account_id == account.account_id
+                            && c.artifact_id.as_deref() == Some(artifact_id)
+                    })
+                    .map(|c| c.ref_id.clone());
+                let allocated = match reuse_worker.clone() {
+                    Some(existing_ref) => existing_ref,
+                    None => match worker_name() {
+                        Ok(name) => name,
+                        Err(err) => return Ok(Err(err.failure)),
+                    },
+                };
+
+                let mut recorded = reuse_worker.is_some();
+                let mut before_script = |worker_ref: &str| -> Result<(), SharingError> {
+                    if !recorded {
+                        self.store.pending_cleanups.push(PendingCleanup {
+                            target: "cloudflare".to_owned(),
+                            ref_id: worker_ref.to_owned(),
+                            account_id: account.account_id.clone(),
+                            artifact_id: Some(artifact_id.to_owned()),
+                            created_at: deps.now_ms(),
+                        });
+                        self.dirty = true;
+                        recorded = true;
+                    }
+                    self.flush_if_dirty(profile)
+                        .map_err(|_| SharingError::new(SharingFailure::Failed))
+                };
+                let mut noop_absent = |_: &str| {};
+                let result = publish_worker(
+                    &*transport,
+                    token_str,
+                    &account.account_id,
+                    &account.subdomain,
+                    &files,
+                    Some(&allocated),
+                    reuse_worker.is_some(),
+                    cancelled,
+                    &mut before_script,
+                    &mut noop_absent,
+                );
+                match result {
+                    Ok(published) => {
+                        self.put_page(PublishedPage {
+                            id: artifact_id.to_owned(),
+                            target: SharingTarget::Cloudflare,
+                            ref_id: published.ref_id,
+                            url: published.url,
+                            version: resolved_version,
+                            published_at: deps.now_ms(),
+                            account_id: account.account_id,
+                            account_email: None,
+                            owner_account_id,
+                            access: ShareAccess::Public,
+                            code: None,
+                            unconfirmed: None,
+                            diagrams_digest,
+                        });
+                        self.undecline_artifact(artifact_id);
+                        self.flush_if_dirty(profile)?;
+                        let status = self.project_snapshot(owner.as_ref(), cloud, deps.now_ms())?;
+                        events
+                            .push(json!({ "event": "artifactSharing", "status": status.clone() }));
+                        Ok(Ok(ActionOutcome {
+                            response: json!({ "status": status }),
+                            events,
+                        }))
+                    }
+                    Err(CloudflarePublishError::Sharing(err)) => {
+                        let before_len = self.store.pending_cleanups.len();
+                        self.store.pending_cleanups.retain(|c| {
+                            !(c.account_id == account.account_id && c.ref_id == allocated)
+                        });
+                        if self.store.pending_cleanups.len() != before_len {
+                            self.dirty = true;
+                        }
+                        self.flush_if_dirty(profile)?;
+                        Ok(Err(err.failure))
+                    }
+                    Err(CloudflarePublishError::RollbackFailed { worker, cause }) => {
+                        if !self
+                            .store
+                            .pending_cleanups
+                            .iter()
+                            .any(|c| c.account_id == account.account_id && c.ref_id == worker)
+                        {
+                            self.store.pending_cleanups.push(PendingCleanup {
+                                target: "cloudflare".to_owned(),
+                                ref_id: worker,
+                                account_id: account.account_id,
+                                artifact_id: Some(artifact_id.to_owned()),
+                                created_at: deps.now_ms(),
+                            });
+                            self.dirty = true;
+                        }
+                        self.flush_if_dirty(profile)?;
+                        Ok(Err(cause.failure))
+                    }
+                }
+            }
+        }
+    }
+
+    /// Replaces the files of an already published artifact on its current target.
+    pub fn update_artifact(
+        &mut self,
+        profile: &Path,
+        raw_settings: &Value,
+        artifact_id: &str,
+        version: u64,
+        cancelled: &AtomicBool,
+    ) -> Result<Result<ActionOutcome, SharingFailure>, &'static str> {
+        let deps = LiveRuntimeDeps::with_hooks(self.hooks.clone());
+        self.update_artifact_with(
+            profile,
+            raw_settings,
+            artifact_id,
+            version,
+            cancelled,
+            &deps,
+        )
+    }
+
+    pub fn update_artifact_with(
+        &mut self,
+        profile: &Path,
+        raw_settings: &Value,
+        artifact_id: &str,
+        version: u64,
+        cancelled: &AtomicBool,
+        deps: &dyn RuntimeDeps,
+    ) -> Result<Result<ActionOutcome, SharingFailure>, &'static str> {
+        self.check_alive(profile, cancelled)?;
+        if !is_artifact_id(artifact_id) || version < 1 {
+            return Ok(Err(SharingFailure::Failed));
+        }
+        let cloud = effective_cloud_enabled(raw_settings)?;
+        self.ensure_loaded(profile, cloud, deps)?;
+        check_sharing_store(profile)?;
+        let owner = deps.kettu_account(profile, cloud)?;
+        let now = deps.now_ms();
+        let mut events = Vec::new();
+        if self.sync_kettu_account(owner.as_ref(), now) {
+            let status = self.project_snapshot(owner.as_ref(), cloud, now)?;
+            events.push(json!({ "event": "artifactSharing", "status": status }));
+        }
+        let Some(page) = self
+            .store
+            .published
+            .iter()
+            .find(|p| p.id == artifact_id && self.is_page_visible(p, owner.as_ref()))
+            .cloned()
+        else {
+            return Ok(Err(SharingFailure::NotFound));
+        };
+        self.update_page_entry(
+            profile,
+            raw_settings,
+            &page,
+            version,
+            owner.as_ref(),
+            cloud,
+            events,
+            cancelled,
+            deps,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn update_page_entry(
+        &mut self,
+        profile: &Path,
+        raw_settings: &Value,
+        page: &PublishedPage,
+        version: u64,
+        owner: Option<&KettuAccountInfo>,
+        cloud: bool,
+        mut events: Vec<Value>,
+        cancelled: &AtomicBool,
+        deps: &dyn RuntimeDeps,
+    ) -> Result<Result<ActionOutcome, SharingFailure>, &'static str> {
+        let expected = page.identity();
+        match page.target {
+            SharingTarget::Kettu => {
+                if !cloud {
+                    return Ok(Err(SharingFailure::SignedOut));
+                }
+                let Some(kettu_owner) = owner else {
+                    return Ok(Err(SharingFailure::SignedOut));
+                };
+                if kettu_owner.id != page.account_id {
+                    return Ok(Err(SharingFailure::OtherAccount));
+                }
+                let (files, resolved_version, diagrams_digest) = match deps.read_artifact_bundle(
+                    profile,
+                    raw_settings,
+                    &page.id,
+                    version,
+                    Some(&kettu_owner.id),
+                ) {
+                    Ok(LocalArtifactBundle::Ready {
+                        files,
+                        version,
+                        diagrams_digest,
+                        ..
+                    }) => (files, version, diagrams_digest),
+                    Ok(LocalArtifactBundle::NotFound) => return Ok(Err(SharingFailure::NotFound)),
+                    Ok(LocalArtifactBundle::Unsupported) => {
+                        return Ok(Err(SharingFailure::Unavailable));
+                    }
+                    Err(failure) => return Ok(Err(failure)),
+                };
+                let ref_id = page.ref_id.clone();
+                let res = deps.with_kettu(
+                    profile,
+                    raw_settings,
+                    &kettu_owner.id,
+                    cloud,
+                    &mut |transport, base, token| {
+                        update_page(transport, base, cloud, token, &ref_id, &files, cancelled)
+                            .map(|()| Value::Null)
+                    },
+                );
+                match res {
+                    Ok(_) => {
+                        if let Some(slot) = self
+                            .store
+                            .published
+                            .iter_mut()
+                            .find(|p| same_published_page(p, &expected))
+                        {
+                            slot.version = resolved_version;
+                            slot.published_at = deps.now_ms();
+                            slot.diagrams_digest = diagrams_digest;
+                            self.dirty = true;
+                        }
+                        self.stale_diagrams.remove(&page.id);
+                        let _ = self.list_kettu(
+                            profile,
+                            raw_settings,
+                            kettu_owner,
+                            cloud,
+                            Some(&page.id),
+                            false,
+                            cancelled,
+                            deps,
+                        );
+                        self.flush_if_dirty(profile)?;
+                        let status = self.project_snapshot(owner, cloud, deps.now_ms())?;
+                        events
+                            .push(json!({ "event": "artifactSharing", "status": status.clone() }));
+                        Ok(Ok(ActionOutcome {
+                            response: json!({ "status": status }),
+                            events,
+                        }))
+                    }
+                    Err(err) => {
+                        if err.failure == SharingFailure::NotFound {
+                            self.forget_page(&expected);
+                            self.clear_locked(page);
+                            self.flush_if_dirty(profile)?;
+                        }
+                        Ok(Err(err.failure))
+                    }
+                }
+            }
+            SharingTarget::Cloudflare => {
+                let Some(account) = self.store.account.clone() else {
+                    return Ok(Err(SharingFailure::NoAccount));
+                };
+                if account.account_id != page.account_id {
+                    return Ok(Err(SharingFailure::OtherAccount));
+                }
+                let token = match decrypt_cloudflare_token(&account, deps.cipher()) {
+                    Ok(t) => t,
+                    Err(failure) => return Ok(Err(failure)),
+                };
+                let token_str = match token.as_str() {
+                    Ok(s) => s,
+                    Err(_) => return Ok(Err(SharingFailure::Encryption)),
+                };
+                let transport = match deps.cloudflare_transport(raw_settings) {
+                    Ok(t) => t,
+                    Err(err) => return Ok(Err(err.failure)),
+                };
+                let (files, resolved_version, diagrams_digest) = match deps.read_artifact_bundle(
+                    profile,
+                    raw_settings,
+                    &page.id,
+                    version,
+                    owner.map(|o| o.id.as_str()),
+                ) {
+                    Ok(LocalArtifactBundle::Ready {
+                        files,
+                        version,
+                        diagrams_digest,
+                        ..
+                    }) => (files, version, diagrams_digest),
+                    Ok(LocalArtifactBundle::NotFound) => return Ok(Err(SharingFailure::NotFound)),
+                    Ok(LocalArtifactBundle::Unsupported) => {
+                        return Ok(Err(SharingFailure::Unavailable));
+                    }
+                    Err(failure) => return Ok(Err(failure)),
+                };
+                match update_worker(
+                    &*transport,
+                    token_str,
+                    &account.account_id,
+                    &page.ref_id,
+                    &files,
+                    cancelled,
+                ) {
+                    Ok(()) => {
+                        if let Some(slot) = self
+                            .store
+                            .published
+                            .iter_mut()
+                            .find(|p| same_published_page(p, &expected))
+                        {
+                            slot.version = resolved_version;
+                            slot.published_at = deps.now_ms();
+                            slot.diagrams_digest = diagrams_digest;
+                            self.dirty = true;
+                        }
+                        self.stale_diagrams.remove(&page.id);
+                        self.flush_if_dirty(profile)?;
+                        let status = self.project_snapshot(owner, cloud, deps.now_ms())?;
+                        events
+                            .push(json!({ "event": "artifactSharing", "status": status.clone() }));
+                        Ok(Ok(ActionOutcome {
+                            response: json!({ "status": status }),
+                            events,
+                        }))
+                    }
+                    Err(err) => {
+                        if err.failure == SharingFailure::NotFound {
+                            self.forget_page(&expected);
+                            self.flush_if_dirty(profile)?;
+                        }
+                        Ok(Err(err.failure))
+                    }
+                }
+            }
+        }
+    }
+
+    /// Reconciles local published state against local artifacts, Kettu pages, and Cloudflare
+    /// Workers, matching `Sharing.reconcile()`.
+    pub fn reconcile(
+        &mut self,
+        profile: &Path,
+        raw_settings: &Value,
+        cancelled: &AtomicBool,
+    ) -> Result<Vec<Value>, &'static str> {
+        let deps = LiveRuntimeDeps::with_hooks(self.hooks.clone());
+        self.reconcile_with(profile, raw_settings, cancelled, &deps)
+    }
+
+    pub fn reconcile_with(
+        &mut self,
+        profile: &Path,
+        raw_settings: &Value,
+        cancelled: &AtomicBool,
+        deps: &dyn RuntimeDeps,
+    ) -> Result<Vec<Value>, &'static str> {
+        self.check_alive(profile, cancelled)?;
+        let cloud = effective_cloud_enabled(raw_settings)?;
+        self.ensure_loaded(profile, cloud, deps)?;
+        check_sharing_store(profile)?;
+        let owner = deps.kettu_account(profile, cloud)?;
+        let now = deps.now_ms();
+        let mut changed = self.sync_kettu_account(owner.as_ref(), now);
+
+        if self.drain_cloudflare_cleanups(profile, raw_settings, None, cancelled, deps) {
+            changed = true;
+        }
+        if let Some(artifacts) = deps.list_artifacts(profile) {
+            let ids: HashSet<String> = artifacts.iter().map(|a| a.id.clone()).collect();
+            for brief in &artifacts {
+                self.artifact_owners
+                    .insert(brief.id.clone(), brief.owner_account_id.clone());
+            }
+            if let Some(auto) = &mut self.store.auto {
+                let before_declined = auto.declined.len();
+                auto.declined.retain(|id| ids.contains(id));
+                if auto.declined.len() != before_declined {
+                    self.dirty = true;
+                }
+            }
+            let before_unanswered = self.store.unanswered.len();
+            self.store.unanswered.retain(|u| ids.contains(&u.id));
+            if self.store.unanswered.len() != before_unanswered {
+                self.dirty = true;
+                changed = true;
+            }
+            let orphan_pages: Vec<PublishedPage> = self
+                .store
+                .published
+                .iter()
+                .filter(|p| {
+                    !ids.contains(&p.id)
+                        && self.is_page_visible(p, owner.as_ref())
+                        && !self.is_other_account(p, owner.as_ref())
+                        && !(p.target == SharingTarget::Kettu && !cloud)
+                })
+                .cloned()
+                .collect();
+            for page in orphan_pages {
+                if cancelled.load(Ordering::Acquire) {
+                    break;
+                }
+                if let Ok(Ok(())) = self.unpublish_page_entry(
+                    profile,
+                    raw_settings,
+                    &page,
+                    owner.as_ref(),
+                    cloud,
+                    cancelled,
+                    deps,
+                ) {
+                    self.undecline_artifact(&page.id);
+                    changed = true;
+                }
+            }
+        }
+
+        if cloud
+            && let Some(acc) = owner.as_ref()
+            && self.refresh_kettu(profile, raw_settings, acc, cloud, cancelled, deps)
+        {
+            changed = true;
+        }
+
+        if let Some(account) = self.store.account.clone() {
+            let cf_pages: Vec<PublishedPage> = self
+                .store
+                .published
+                .iter()
+                .filter(|p| {
+                    p.target == SharingTarget::Cloudflare
+                        && p.account_id == account.account_id
+                        && self.is_page_visible(p, owner.as_ref())
+                })
+                .cloned()
+                .collect();
+            if !cf_pages.is_empty()
+                && let Ok(token) = decrypt_cloudflare_token(&account, deps.cipher())
+                && let Ok(token_str) = token.as_str()
+                && let Ok(transport) = deps.cloudflare_transport(raw_settings)
+            {
+                let refs: Vec<&str> = cf_pages.iter().map(|p| p.ref_id.as_str()).collect();
+                if let Ok(existing) = existing_workers(
+                    &*transport,
+                    token_str,
+                    &account.account_id,
+                    &refs,
+                    cancelled,
+                ) {
+                    for page in cf_pages {
+                        if !existing.contains(&page.ref_id) && self.forget_page(&page.identity()) {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if self.refresh_diagrams(profile, owner.as_ref(), deps) {
+            changed = true;
+        }
+        self.flush_if_dirty(profile)?;
+        if changed {
+            let status = self.project_snapshot(owner.as_ref(), cloud, deps.now_ms())?;
+            Ok(vec![
+                json!({ "event": "artifactSharing", "status": status }),
+            ])
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    /// Internal Cloudflare token synchronization helper matching `LiveArtifactSharing.syncCloudflare`.
+    /// Never accepts plaintext storage and never silently picks an account from a multi-account token.
+    pub fn sync_cloudflare_token(
+        &mut self,
+        profile: &Path,
+        raw_settings: &Value,
+        op: SyncCloudflareOp<'_>,
+        cancelled: &AtomicBool,
+    ) -> Result<Option<SecretBytes>, &'static str> {
+        let deps = LiveRuntimeDeps::with_hooks(self.hooks.clone());
+        self.sync_cloudflare_token_with(profile, raw_settings, op, cancelled, &deps)
+    }
+
+    pub fn sync_cloudflare_token_with(
+        &mut self,
+        profile: &Path,
+        raw_settings: &Value,
+        op: SyncCloudflareOp<'_>,
+        cancelled: &AtomicBool,
+        deps: &dyn RuntimeDeps,
+    ) -> Result<Option<SecretBytes>, &'static str> {
+        self.check_alive(profile, cancelled)?;
+        check_sharing_store(profile)?;
+        let cipher = deps.cipher();
+        if !cipher.available() || cipher.plain_text() {
+            return Err(OPERATION_RESTRICTED);
+        }
+        let cloud = effective_cloud_enabled(raw_settings)?;
+        self.ensure_loaded(profile, cloud, deps)?;
+        if self.store.account.as_ref().is_some_and(|a| a.plain_text) {
+            return Err(REQUEST_FAILED);
+        }
+        let current = match &self.store.account {
+            Some(acc) => Some(decrypt_cloudflare_token(acc, cipher).map_err(|_| CONFLICT)?),
+            None => None,
+        };
+        match op {
+            SyncCloudflareOp::Read => Ok(current),
+            SyncCloudflareOp::Remove => {
+                if current.is_some() {
+                    self.choices = None;
+                    self.store.account = None;
+                    self.dirty = true;
+                    self.flush_if_dirty(profile)?;
+                }
+                Ok(None)
+            }
+            SyncCloudflareOp::Set(raw_token) => {
+                let token = raw_token.trim();
+                if !is_cloudflare_token(token) {
+                    return Err(REQUEST_FAILED);
+                }
+                if let Some(cur) = current
+                    && cur.as_str().ok() == Some(token)
+                {
+                    return Ok(Some(cur));
+                }
+                let transport = deps
+                    .cloudflare_transport(raw_settings)
+                    .map_err(|_| REQUEST_FAILED)?;
+                let (account_id, subdomain) = if let Some(existing) = &self.store.account {
+                    let sub =
+                        account_subdomain(&*transport, token, &existing.account_id, cancelled)
+                            .map_err(|_| REQUEST_FAILED)?
+                            .ok_or(REQUEST_FAILED)?;
+                    (existing.account_id.clone(), sub)
+                } else {
+                    let mut accounts =
+                        find_accounts(&*transport, token, cancelled).map_err(|_| REQUEST_FAILED)?;
+                    if accounts.len() > 1 {
+                        return Err(CONFLICT);
+                    }
+                    let only = accounts.pop().ok_or(REQUEST_FAILED)?;
+                    let sub = only.subdomain.ok_or(REQUEST_FAILED)?;
+                    (only.id, sub)
+                };
+                self.check_alive(profile, cancelled)?;
+                let encrypted =
+                    encrypt_cloudflare_token(token, cipher).map_err(|_| REQUEST_FAILED)?;
+                self.choices = None;
+                self.store.account = Some(StoredAccount {
+                    account_id,
+                    subdomain,
+                    token: encrypted,
+                    plain_text: false,
+                });
+                self.dirty = true;
+                self.flush_if_dirty(profile)?;
+                Ok(Some(SecretBytes::new(token.as_bytes().to_vec())))
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2137,6 +3012,16 @@ impl Engine {
             auto.declined.push(id.to_owned());
             self.store.auto = Some(auto);
             self.dirty = true;
+        }
+    }
+
+    fn undecline_artifact(&mut self, id: &str) {
+        if let Some(auto) = &mut self.store.auto {
+            let before = auto.declined.len();
+            auto.declined.retain(|d| d != id);
+            if auto.declined.len() != before {
+                self.dirty = true;
+            }
         }
     }
 
@@ -3884,8 +4769,271 @@ mod tests {
     }
 
     #[test]
-    fn kettu_oauth_hookup_handles_owner_mismatch_needs_host_and_custom_token_retry() {
-        use crate::desktop::account::vault::SecretBytes;
+    fn proxy_resolution_honors_network_proxy_sealed_url_no_proxy_and_fails_closed() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD;
+        use kettu::{ProxyRoute, resolve_proxy_for_url};
+        use reqwest::Url;
+
+        let target = Url::parse("https://www.kettu.sh/api/v1/shares").unwrap();
+        let cf_target = Url::parse("https://api.cloudflare.com/client/v4/accounts").unwrap();
+        let cipher = MockCipher {
+            enabled: AtomicBool::new(true),
+        };
+        let no_env = |_: &str| -> Option<String> { None };
+
+        // 1. Plain networkProxy with noProxy bypass.
+        let plain_cfg = json!({
+            "networkProxy": {
+                "url": "http://127.0.0.1:7890",
+                "noProxy": "api.cloudflare.com, localhost"
+            }
+        });
+        match resolve_proxy_for_url(&plain_cfg, &target, &cipher, &no_env).unwrap() {
+            ProxyRoute::HttpProxy(secret) => {
+                assert_eq!(secret.as_str().unwrap(), "http://127.0.0.1:7890/");
+                assert!(!format!("{:?}", ProxyRoute::HttpProxy(secret)).contains("7890"));
+            }
+            ProxyRoute::Direct => panic!("expected http proxy for kettu"),
+        }
+        assert!(matches!(
+            resolve_proxy_for_url(&plain_cfg, &cf_target, &cipher, &no_env).unwrap(),
+            ProxyRoute::Direct
+        ));
+
+        // 2. Sealed networkProxy unseals via cipher and fails closed when cipher unavailable.
+        let raw_proxy = "http://user:pass@127.0.0.1:8080";
+        let sealed = STANDARD.encode(cipher.encrypt(raw_proxy.as_bytes()).unwrap());
+        let sealed_cfg = json!({
+            "networkProxy": {
+                "sealedUrl": sealed,
+                "noProxy": ""
+            }
+        });
+        match resolve_proxy_for_url(&sealed_cfg, &target, &cipher, &no_env).unwrap() {
+            ProxyRoute::HttpProxy(secret) => {
+                assert_eq!(secret.as_str().unwrap(), "http://user:pass@127.0.0.1:8080/");
+                let dbg = format!("{:?}", ProxyRoute::HttpProxy(secret));
+                assert!(!dbg.contains("pass"));
+                assert!(!dbg.contains("user"));
+            }
+            ProxyRoute::Direct => panic!("expected unsealed proxy"),
+        }
+        cipher.enabled.store(false, Ordering::Release);
+        assert_eq!(
+            resolve_proxy_for_url(&sealed_cfg, &target, &cipher, &no_env)
+                .unwrap_err()
+                .failure,
+            SharingFailure::Unavailable
+        );
+        cipher.enabled.store(true, Ordering::Release);
+
+        // 3. Unsupported proxy scheme fails closed (never falls back to direct).
+        let socks_cfg = json!({
+            "networkProxy": {
+                "url": "socks5://127.0.0.1:1080",
+                "noProxy": ""
+            }
+        });
+        assert_eq!(
+            resolve_proxy_for_url(&socks_cfg, &target, &cipher, &no_env)
+                .unwrap_err()
+                .failure,
+            SharingFailure::Unavailable
+        );
+
+        // 4. Environment proxy honored unless bypassed by NO_PROXY or proxy.mode == "off".
+        let env_proxy = |key: &str| match key {
+            "HTTPS_PROXY" => Some("http://127.0.0.1:9000".to_owned()),
+            "NO_PROXY" => Some(".cloudflare.com".to_owned()),
+            _ => None,
+        };
+        assert!(matches!(
+            resolve_proxy_for_url(&json!({}), &target, &cipher, &env_proxy).unwrap(),
+            ProxyRoute::HttpProxy(_)
+        ));
+        assert!(matches!(
+            resolve_proxy_for_url(&json!({}), &cf_target, &cipher, &env_proxy).unwrap(),
+            ProxyRoute::Direct
+        ));
+        assert!(matches!(
+            resolve_proxy_for_url(
+                &json!({ "proxy": { "mode": "off" } }),
+                &target,
+                &cipher,
+                &env_proxy
+            )
+            .unwrap(),
+            ProxyRoute::Direct
+        ));
+    }
+
+    #[test]
+    fn kettu_oauth_refresh_rotates_tokens_honors_proxy_and_retries_401_offline() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD;
+        use kettu::{OAuthRefreshTransport, ProxyRoute, with_kettu_token_at};
+        use reqwest::Url;
+
+        struct FakeOAuthTransport {
+            calls: Mutex<Vec<(String, bool, String)>>,
+            responses: Mutex<std::collections::VecDeque<KettuHttpResponse>>,
+        }
+
+        impl OAuthRefreshTransport for FakeOAuthTransport {
+            fn post_refresh(
+                &self,
+                endpoint: &Url,
+                proxy: &ProxyRoute,
+                form_body: &SecretBytes,
+            ) -> Result<KettuHttpResponse, SharingError> {
+                self.calls.lock().unwrap().push((
+                    endpoint.as_str().to_owned(),
+                    matches!(proxy, ProxyRoute::HttpProxy(_)),
+                    form_body.as_str().unwrap().to_owned(),
+                ));
+                self.responses
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .ok_or_else(|| SharingError::new(SharingFailure::Network))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let remote = dir.path().join("remote");
+        fs::create_dir_all(&remote).unwrap();
+        let cipher = MockCipher {
+            enabled: AtomicBool::new(true),
+        };
+        let sealed_initial = STANDARD.encode(cipher.encrypt(b"refresh-v1").unwrap());
+        fs::write(
+            remote.join("account.json"),
+            serde_json::to_vec(&json!({
+                "version": 1,
+                "profile": {
+                    "id": KEY_A,
+                    "email": "private@example.invalid",
+                    "name": "Ada",
+                    "avatarUrl": null
+                },
+                "subscription": "free",
+                "token": sealed_initial,
+                "encrypted": true,
+                "plainText": false
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let transport = FakeOAuthTransport {
+            calls: Mutex::new(Vec::new()),
+            responses: Mutex::new(std::collections::VecDeque::from([
+                KettuHttpResponse {
+                    status: 200,
+                    body: serde_json::to_vec(&json!({
+                        "access_token": "access-v1",
+                        "refresh_token": "refresh-v2",
+                        "token_type": "Bearer",
+                        "expires_in": 3600,
+                        "account": { "id": KEY_A }
+                    }))
+                    .unwrap(),
+                },
+                KettuHttpResponse {
+                    status: 200,
+                    body: serde_json::to_vec(&json!({
+                        "access_token": "access-v2",
+                        "refresh_token": "refresh-v3",
+                        "token_type": "Bearer",
+                        "expires_in": 3600,
+                        "account": { "id": KEY_A }
+                    }))
+                    .unwrap(),
+                },
+            ])),
+        };
+        let manual_proxy = json!({
+            "version": 1,
+            "cloud": { "enabled": true },
+            "networkProxy": { "url": "http://127.0.0.1:8080", "noProxy": "" }
+        });
+        let no_env = |_: &str| -> Option<String> { None };
+        let clock = || 10_000_000i64;
+        let base = "https://staging.kettu.sh";
+
+        // First call rotates refresh-v1 -> refresh-v2 and returns access-v1, then retries on 401
+        // to rotate refresh-v2 -> refresh-v3 and succeed with access-v2.
+        let mut seen = Vec::new();
+        let res = with_kettu_token_at(
+            dir.path(),
+            &manual_proxy,
+            base,
+            KEY_A,
+            true,
+            None,
+            &cipher,
+            Some(&transport),
+            &no_env,
+            &clock,
+            |tok| {
+                seen.push(tok.to_owned());
+                if tok == "access-v1" {
+                    Err(SharingError::unauthorized())
+                } else {
+                    Ok("published")
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(res, "published");
+        assert_eq!(seen, vec!["access-v1", "access-v2"]);
+
+        let recorded = transport.calls.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0].0, "https://staging.kettu.sh/api/oauth/token");
+        assert!(recorded[0].1);
+        assert!(recorded[0].2.contains("refresh_token=refresh-v1"));
+        assert!(recorded[1].2.contains("refresh_token=refresh-v2"));
+        drop(recorded);
+
+        // Rotated refresh token persisted encrypted on disk without plaintext leak.
+        let on_disk_raw = fs::read_to_string(remote.join("account.json")).unwrap();
+        assert!(!on_disk_raw.contains("refresh-v3"));
+        assert!(!on_disk_raw.contains("access-v2"));
+        let on_disk: Value = serde_json::from_str(&on_disk_raw).unwrap();
+        assert_eq!(on_disk["encrypted"], json!(true));
+        assert_eq!(on_disk["plainText"], json!(false));
+        let opened = cipher
+            .decrypt(&STANDARD.decode(on_disk["token"].as_str().unwrap()).unwrap())
+            .unwrap();
+        assert_eq!(opened, b"refresh-v3");
+
+        // Subsequent call reuses cached access-v2 without hitting OAuth refresh again.
+        let cached = with_kettu_token_at(
+            dir.path(),
+            &manual_proxy,
+            base,
+            KEY_A,
+            true,
+            None,
+            &cipher,
+            Some(&transport),
+            &no_env,
+            &clock,
+            |tok| Ok(tok.to_owned()),
+        )
+        .unwrap();
+        assert_eq!(cached, "access-v2");
+        assert_eq!(transport.calls.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn kettu_oauth_hookup_handles_owner_mismatch_revoked_grant_and_custom_token_retry() {
+        use kettu::{
+            OAuthRefreshTransport, ProxyRoute, with_kettu_token_at, with_kettu_token_using,
+        };
+        use reqwest::Url;
 
         struct RetryTokenProvider {
             calls: Mutex<Vec<bool>>,
@@ -3909,6 +5057,22 @@ mod tests {
             }
         }
 
+        struct RevokedTransport;
+
+        impl OAuthRefreshTransport for RevokedTransport {
+            fn post_refresh(
+                &self,
+                _endpoint: &Url,
+                _proxy: &ProxyRoute,
+                _form_body: &SecretBytes,
+            ) -> Result<KettuHttpResponse, SharingError> {
+                Ok(KettuHttpResponse {
+                    status: 400,
+                    body: serde_json::to_vec(&json!({ "error": "invalid_grant" })).unwrap(),
+                })
+            }
+        }
+
         let dir = tempfile::tempdir().unwrap();
         let remote = dir.path().join("remote");
         fs::create_dir_all(&remote).unwrap();
@@ -3923,7 +5087,7 @@ mod tests {
                     "avatarUrl": null
                 },
                 "subscription": "free",
-                "token": "sealed-placeholder",
+                "token": "refresh-plaintext-token",
                 "encrypted": false,
                 "plainText": true
             }))
@@ -3939,20 +5103,42 @@ mod tests {
         .unwrap_err();
         assert_eq!(mismatch.failure, SharingFailure::OtherAccount);
 
-        // Manual proxy causes account::oauth::access preflight to return needs_host -> Unavailable.
+        // Unread settings fail closed with Unavailable before touching network.
+        let unread = json!({ "version": 1, "unread": true, "cloud": { "enabled": true } });
+        let unread_err = with_kettu_token_using(dir.path(), &unread, KEY_A, true, None, |_| {
+            Ok::<_, SharingError>(())
+        })
+        .unwrap_err();
+        assert_eq!(unread_err.failure, SharingFailure::Unavailable);
+
+        // Revoked refresh grant -> SignedOut cleanly without altering account.json.
+        let cipher = MockCipher {
+            enabled: AtomicBool::new(true),
+        };
+        let no_env = |_: &str| -> Option<String> { None };
+        let clock = || 10_000_000i64;
+        let revoked = with_kettu_token_at(
+            dir.path(),
+            &cloud_on,
+            "https://staging.kettu.sh",
+            KEY_A,
+            true,
+            None,
+            &cipher,
+            Some(&RevokedTransport),
+            &no_env,
+            &clock,
+            |_| Ok::<_, SharingError>(()),
+        )
+        .unwrap_err();
+        assert_eq!(revoked.failure, SharingFailure::SignedOut);
+
+        // Custom KettuTokenProvider hook handles 401 unauthorized with single forced refresh retry.
         let manual_proxy = json!({
             "version": 1,
             "cloud": { "enabled": true },
             "proxy": { "mode": "manual", "url": "http://127.0.0.1:8080" }
         });
-        let needs_host =
-            with_kettu_token_using(dir.path(), &manual_proxy, KEY_A, true, None, |_| {
-                Ok::<_, SharingError>(())
-            })
-            .unwrap_err();
-        assert_eq!(needs_host.failure, SharingFailure::Unavailable);
-
-        // Custom KettuTokenProvider hook handles 401 unauthorized with single forced refresh retry.
         let provider = RetryTokenProvider {
             calls: Mutex::new(Vec::new()),
         };
@@ -3976,5 +5162,603 @@ mod tests {
         assert_eq!(out, "ok");
         assert_eq!(seen_tokens, vec!["stale-tok", "fresh-tok"]);
         assert_eq!(*provider.calls.lock().unwrap(), vec![false, true]);
+    }
+
+    #[test]
+    fn cloudflare_worker_publish_update_existing_and_rollback_pending_cleanup_offline() {
+        use cloudflare::{
+            CloudflareRequestSpec, artifact_file_type, asset_hash, headers_file, page_headers,
+            worker_name_from_bytes,
+        };
+
+        // Deterministically check worker_name, asset_hash, headers, and MIME lookup.
+        let w = worker_name_from_bytes(&[0u8; 10]);
+        assert_eq!(w, "ob-aaaaaaaaaaaaaaaa");
+        assert!(store::is_cloudflare_worker(&w));
+        assert_eq!(asset_hash("YWJj", "html").len(), 32);
+        assert_eq!(artifact_file_type("index.html"), "text/html; charset=utf-8");
+        assert_eq!(artifact_file_type("images/a.png"), "image/png");
+        let hdrs = headers_file(&page_headers());
+        assert!(hdrs.contains("frame-ancestors 'self'"));
+        assert!(hdrs.contains("X-Robots-Tag: noindex"));
+
+        struct ScriptedCfTransport {
+            calls: Mutex<Vec<(String, String)>>,
+            fail_subdomain: AtomicBool,
+            fail_delete: AtomicBool,
+            existing_ids: Mutex<Vec<String>>,
+        }
+
+        impl CloudflareTransport for ScriptedCfTransport {
+            fn request(
+                &self,
+                method: &str,
+                url: &str,
+                token: &str,
+                cancelled: &AtomicBool,
+            ) -> Result<RawHttpResponse, SharingError> {
+                self.send(
+                    CloudflareRequestSpec {
+                        method,
+                        url,
+                        token,
+                        body: None,
+                        timeout_ms: 30_000,
+                    },
+                    cancelled,
+                )
+            }
+
+            fn send(
+                &self,
+                spec: CloudflareRequestSpec<'_>,
+                _cancelled: &AtomicBool,
+            ) -> Result<RawHttpResponse, SharingError> {
+                cloudflare::validate_cloudflare_url(spec.url)?;
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push((spec.method.to_owned(), spec.url.to_owned()));
+                if spec.method == "POST" && spec.url.ends_with("/assets-upload-session") {
+                    let body: Value =
+                        serde_json::from_slice(&spec.body.as_ref().unwrap().1).unwrap();
+                    let manifest = body["manifest"].as_object().unwrap();
+                    assert!(manifest.contains_key("/index.html"));
+                    assert!(manifest.contains_key("/_headers"));
+                    let hashes: Vec<Value> = manifest.values().map(|v| v["hash"].clone()).collect();
+                    return Ok(RawHttpResponse {
+                        status: 200,
+                        body: serde_json::to_vec(&json!({
+                            "success": true,
+                            "result": { "jwt": "session-jwt", "buckets": [hashes] }
+                        }))
+                        .unwrap(),
+                    });
+                }
+                if spec.method == "POST" && spec.url.contains("/workers/assets/upload?base64=true")
+                {
+                    assert_eq!(spec.token, "session-jwt");
+                    return Ok(RawHttpResponse {
+                        status: 200,
+                        body: serde_json::to_vec(&json!({
+                            "success": true,
+                            "result": { "jwt": "completion-jwt" }
+                        }))
+                        .unwrap(),
+                    });
+                }
+                if spec.method == "PUT" && spec.url.contains("/workers/scripts/") {
+                    assert_eq!(spec.token, TEST_TOKEN);
+                    let raw = std::str::from_utf8(&spec.body.as_ref().unwrap().1).unwrap();
+                    assert!(raw.contains("completion-jwt"));
+                    assert!(raw.contains("env.ASSETS.fetch(request)"));
+                    return Ok(RawHttpResponse {
+                        status: 200,
+                        body: serde_json::to_vec(&json!({ "success": true, "result": {} }))
+                            .unwrap(),
+                    });
+                }
+                if spec.method == "POST" && spec.url.ends_with("/subdomain") {
+                    if self.fail_subdomain.load(Ordering::Acquire) {
+                        return Ok(RawHttpResponse {
+                            status: 500,
+                            body: serde_json::to_vec(&json!({
+                                "success": false,
+                                "errors": [{ "code": 500, "message": "boom" }]
+                            }))
+                            .unwrap(),
+                        });
+                    }
+                    return Ok(RawHttpResponse {
+                        status: 200,
+                        body: serde_json::to_vec(&json!({ "success": true, "result": {} }))
+                            .unwrap(),
+                    });
+                }
+                if spec.method == "DELETE" && spec.url.contains("/workers/scripts/") {
+                    if self.fail_delete.load(Ordering::Acquire) {
+                        return Err(SharingError::new(SharingFailure::Network));
+                    }
+                    return Ok(RawHttpResponse {
+                        status: 200,
+                        body: serde_json::to_vec(&json!({ "success": true, "result": {} }))
+                            .unwrap(),
+                    });
+                }
+                if spec.method == "GET" && spec.url.ends_with("/workers/scripts") {
+                    let scripts: Vec<Value> = self
+                        .existing_ids
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .map(|id| json!({ "id": id }))
+                        .collect();
+                    return Ok(RawHttpResponse {
+                        status: 200,
+                        body: serde_json::to_vec(&json!({
+                            "success": true,
+                            "result": scripts,
+                            "result_info": { "total_pages": 1 }
+                        }))
+                        .unwrap(),
+                    });
+                }
+                Err(SharingError::new(SharingFailure::Failed))
+            }
+        }
+
+        let cancel = AtomicBool::new(false);
+        let files = vec![kettu::PageFile {
+            path: "index.html".to_owned(),
+            bytes: b"<p>hello</p>".to_vec(),
+        }];
+
+        // 1. Rejects artifact containing reserved `_headers` file before any network call.
+        let bad_files = vec![kettu::PageFile {
+            path: "_headers".to_owned(),
+            bytes: b"/*\n".to_vec(),
+        }];
+        let transport = ScriptedCfTransport {
+            calls: Mutex::new(Vec::new()),
+            fail_subdomain: AtomicBool::new(false),
+            fail_delete: AtomicBool::new(false),
+            existing_ids: Mutex::new(vec![w.clone()]),
+        };
+        let mut before_called = false;
+        let err = publish_worker(
+            &transport,
+            TEST_TOKEN,
+            KEY_A,
+            "studio",
+            &bad_files,
+            Some(&w),
+            false,
+            &cancel,
+            &mut |_| {
+                before_called = true;
+                Ok(())
+            },
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(err.failure(), SharingFailure::Failed);
+        assert!(!before_called);
+        assert!(transport.calls.lock().unwrap().is_empty());
+
+        // 2. Full publish + update + existing_workers check.
+        let mut persisted_ref = None;
+        let published = publish_worker(
+            &transport,
+            TEST_TOKEN,
+            KEY_A,
+            "studio",
+            &files,
+            Some(&w),
+            false,
+            &cancel,
+            &mut |ref_id| {
+                persisted_ref = Some(ref_id.to_owned());
+                Ok(())
+            },
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(persisted_ref.as_deref(), Some(w.as_str()));
+        assert_eq!(published.url, format!("https://{w}.studio.workers.dev/"));
+        assert_eq!(published.access, ShareAccess::Public);
+
+        update_worker(&transport, TEST_TOKEN, KEY_A, &w, &files, &cancel).unwrap();
+        let kept = existing_workers(&transport, TEST_TOKEN, KEY_A, &[w.as_str()], &cancel).unwrap();
+        assert!(kept.contains(&w));
+
+        // 3. Subdomain failure + rollback failure surfaces RollbackFailed with Worker ref.
+        transport.fail_subdomain.store(true, Ordering::Release);
+        transport.fail_delete.store(true, Ordering::Release);
+        let rollback_err = publish_worker(
+            &transport,
+            TEST_TOKEN,
+            KEY_A,
+            "studio",
+            &files,
+            Some(&w),
+            false,
+            &cancel,
+            &mut |_| Ok(()),
+            &mut |_| {},
+        )
+        .unwrap_err();
+        match rollback_err {
+            CloudflarePublishError::RollbackFailed { worker, .. } => assert_eq!(worker, w),
+            other => panic!("expected RollbackFailed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn engine_publish_typed_artifact_reconcile_and_sync_cloudflare_offline() {
+        use cloudflare::CloudflareRequestSpec;
+
+        struct FullCfTransport {
+            workers: Mutex<HashSet<String>>,
+            multi_account: AtomicBool,
+            fail_subdomain_once: AtomicBool,
+            fail_delete_once: AtomicBool,
+        }
+
+        impl CloudflareTransport for FullCfTransport {
+            fn request(
+                &self,
+                method: &str,
+                url: &str,
+                token: &str,
+                cancelled: &AtomicBool,
+            ) -> Result<RawHttpResponse, SharingError> {
+                self.send(
+                    CloudflareRequestSpec {
+                        method,
+                        url,
+                        token,
+                        body: None,
+                        timeout_ms: 30_000,
+                    },
+                    cancelled,
+                )
+            }
+
+            fn send(
+                &self,
+                spec: CloudflareRequestSpec<'_>,
+                _cancelled: &AtomicBool,
+            ) -> Result<RawHttpResponse, SharingError> {
+                if spec.method == "GET" && spec.url.contains("/accounts?per_page=") {
+                    let result = if self.multi_account.load(Ordering::Acquire) {
+                        json!([{ "id": KEY_A, "name": "A" }, { "id": KEY_B, "name": "B" }])
+                    } else {
+                        json!([{ "id": KEY_A, "name": "Solo" }])
+                    };
+                    return Ok(RawHttpResponse {
+                        status: 200,
+                        body: serde_json::to_vec(&json!({ "success": true, "result": result }))
+                            .unwrap(),
+                    });
+                }
+                if spec.method == "GET" && spec.url.ends_with("/workers/subdomain") {
+                    return Ok(RawHttpResponse {
+                        status: 200,
+                        body: serde_json::to_vec(&json!({
+                            "success": true,
+                            "result": { "subdomain": "studio" }
+                        }))
+                        .unwrap(),
+                    });
+                }
+                if spec.method == "POST" && spec.url.ends_with("/assets-upload-session") {
+                    return Ok(RawHttpResponse {
+                        status: 200,
+                        body: serde_json::to_vec(&json!({
+                            "success": true,
+                            "result": { "jwt": "done-jwt", "buckets": [] }
+                        }))
+                        .unwrap(),
+                    });
+                }
+                if spec.method == "PUT" && spec.url.contains("/workers/scripts/") {
+                    let worker = spec.url.rsplit('/').next().unwrap().to_owned();
+                    self.workers.lock().unwrap().insert(worker);
+                    return Ok(RawHttpResponse {
+                        status: 200,
+                        body: serde_json::to_vec(&json!({ "success": true, "result": {} }))
+                            .unwrap(),
+                    });
+                }
+                if spec.method == "POST" && spec.url.ends_with("/subdomain") {
+                    if self.fail_subdomain_once.swap(false, Ordering::AcqRel) {
+                        return Ok(RawHttpResponse {
+                            status: 500,
+                            body: serde_json::to_vec(&json!({
+                                "success": false,
+                                "errors": [{ "code": 500, "message": "err" }]
+                            }))
+                            .unwrap(),
+                        });
+                    }
+                    return Ok(RawHttpResponse {
+                        status: 200,
+                        body: serde_json::to_vec(&json!({ "success": true, "result": {} }))
+                            .unwrap(),
+                    });
+                }
+                if spec.method == "DELETE" && spec.url.contains("/workers/scripts/") {
+                    if self.fail_delete_once.swap(false, Ordering::AcqRel) {
+                        return Err(SharingError::new(SharingFailure::Network));
+                    }
+                    let worker = spec.url.rsplit('/').next().unwrap();
+                    self.workers.lock().unwrap().remove(worker);
+                    return Ok(RawHttpResponse {
+                        status: 200,
+                        body: serde_json::to_vec(&json!({ "success": true, "result": {} }))
+                            .unwrap(),
+                    });
+                }
+                if spec.method == "GET" && spec.url.ends_with("/workers/scripts") {
+                    let scripts: Vec<Value> = self
+                        .workers
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .map(|id| json!({ "id": id }))
+                        .collect();
+                    return Ok(RawHttpResponse {
+                        status: 200,
+                        body: serde_json::to_vec(&json!({
+                            "success": true,
+                            "result": scripts,
+                            "result_info": { "total_pages": 1 }
+                        }))
+                        .unwrap(),
+                    });
+                }
+                Err(SharingError::new(SharingFailure::Failed))
+            }
+        }
+
+        struct LocalCfDeps {
+            cf: Arc<FullCfTransport>,
+            cipher: MockCipher,
+            clipboard: MockClipboard,
+            provider: viewers::StaticViewerAssets,
+            rasterizer: FakePngRasterizer,
+            list_empty: AtomicBool,
+        }
+
+        struct SharedCf(Arc<FullCfTransport>);
+        impl CloudflareTransport for SharedCf {
+            fn request(
+                &self,
+                method: &str,
+                url: &str,
+                token: &str,
+                cancelled: &AtomicBool,
+            ) -> Result<RawHttpResponse, SharingError> {
+                self.0.request(method, url, token, cancelled)
+            }
+            fn send(
+                &self,
+                spec: CloudflareRequestSpec<'_>,
+                cancelled: &AtomicBool,
+            ) -> Result<RawHttpResponse, SharingError> {
+                self.0.send(spec, cancelled)
+            }
+        }
+
+        impl RuntimeDeps for LocalCfDeps {
+            fn now_ms(&self) -> u64 {
+                2_000_000
+            }
+            fn kettu_base(&self) -> String {
+                "https://example.invalid".to_owned()
+            }
+            fn kettu_account(
+                &self,
+                _profile: &Path,
+                _cloud_enabled: bool,
+            ) -> Result<Option<KettuAccountInfo>, &'static str> {
+                Ok(None)
+            }
+            fn cipher(&self) -> &dyn CredentialCipher {
+                &self.cipher
+            }
+            fn clipboard(&self) -> &dyn ClipboardCopy {
+                &self.clipboard
+            }
+            fn cloudflare_transport(
+                &self,
+                _raw_settings: &Value,
+            ) -> Result<Box<dyn CloudflareTransport>, SharingError> {
+                Ok(Box::new(SharedCf(Arc::clone(&self.cf))))
+            }
+            fn with_kettu(
+                &self,
+                _profile: &Path,
+                _raw_settings: &Value,
+                _account_id: &str,
+                _cloud_enabled: bool,
+                _call: &mut dyn FnMut(
+                    &dyn KettuTransport,
+                    &str,
+                    &str,
+                ) -> Result<Value, SharingError>,
+            ) -> Result<Value, SharingError> {
+                Err(SharingError::new(SharingFailure::SignedOut))
+            }
+            fn list_artifacts(&self, profile: &Path) -> Option<Vec<ArtifactBrief>> {
+                if self.list_empty.load(Ordering::Acquire) {
+                    Some(Vec::new())
+                } else {
+                    list_local_artifacts(profile)
+                }
+            }
+            fn read_artifact_bundle(
+                &self,
+                profile: &Path,
+                _raw_settings: &Value,
+                id: &str,
+                version: u64,
+                active_account_id: Option<&str>,
+            ) -> Result<LocalArtifactBundle, SharingFailure> {
+                let ctx = ArtifactBundleContext {
+                    active_account_id,
+                    locale: PublishLocale::En,
+                    viewer_assets: Some(&self.provider),
+                    rasterize_diagram: Some(&self.rasterizer),
+                };
+                read_local_artifact_bundle(profile, id, version, &ctx)
+            }
+            fn claim_owner(&self, _profile: &Path, _id: &str, _account_id: &str) {}
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let conn = init_test_artifact_db(dir.path());
+        insert_test_artifact(
+            dir.path(),
+            &conn,
+            DIAG_ART_ID,
+            "/proj",
+            "Arch",
+            1,
+            None,
+            Some(("diagram", 1)),
+            &[(
+                "diagram.json",
+                br#"{"format":1,"pages":[{"id":"p1","name":"Main","nodes":[{"id":"a","shape":"step","text":"API"}],"edges":[]}]}"#,
+            )],
+        );
+        let md = format!("# Doc\n\n![Arch](kettu://artifact/{DIAG_ART_ID})\n");
+        insert_test_artifact(
+            dir.path(),
+            &conn,
+            DOC_ART_ID,
+            "/proj",
+            "Spec",
+            1,
+            None,
+            Some(("document", 1)),
+            &[("document.md", md.as_bytes())],
+        );
+        drop(conn);
+
+        let cf = Arc::new(FullCfTransport {
+            workers: Mutex::new(HashSet::new()),
+            multi_account: AtomicBool::new(true),
+            fail_subdomain_once: AtomicBool::new(true),
+            fail_delete_once: AtomicBool::new(true),
+        });
+        let deps = LocalCfDeps {
+            cf: Arc::clone(&cf),
+            cipher: MockCipher {
+                enabled: AtomicBool::new(true),
+            },
+            clipboard: MockClipboard {
+                copied: Mutex::new(Vec::new()),
+            },
+            provider: static_viewer_provider(),
+            rasterizer: FakePngRasterizer::valid(),
+            list_empty: AtomicBool::new(false),
+        };
+        let settings = json!({ "version": 1, "cloud": { "enabled": false } });
+        let cancel = AtomicBool::new(false);
+        let mut engine = Engine::default();
+
+        // 1. sync_cloudflare_token refuses silently choosing from a multi-account token.
+        assert_eq!(
+            engine
+                .sync_cloudflare_token_with(
+                    dir.path(),
+                    &settings,
+                    SyncCloudflareOp::Set(TEST_TOKEN),
+                    &cancel,
+                    &deps,
+                )
+                .unwrap_err(),
+            CONFLICT
+        );
+        // Single-account token succeeds and round-trips via Read.
+        cf.multi_account.store(false, Ordering::Release);
+        let synced = engine
+            .sync_cloudflare_token_with(
+                dir.path(),
+                &settings,
+                SyncCloudflareOp::Set(TEST_TOKEN),
+                &cancel,
+                &deps,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(synced.as_str().unwrap(), TEST_TOKEN);
+        assert_eq!(
+            engine
+                .sync_cloudflare_token_with(
+                    dir.path(),
+                    &settings,
+                    SyncCloudflareOp::Read,
+                    &cancel,
+                    &deps,
+                )
+                .unwrap()
+                .unwrap()
+                .as_str()
+                .unwrap(),
+            TEST_TOKEN
+        );
+
+        // 2. First Cloudflare publish fails subdomain + rollback -> persists PendingCleanup.
+        let first_err = engine
+            .publish_artifact_with(
+                dir.path(),
+                &settings,
+                DOC_ART_ID,
+                1,
+                SharingTarget::Cloudflare,
+                ShareAccess::Public,
+                None,
+                &cancel,
+                &deps,
+            )
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(first_err, SharingFailure::Failed);
+        assert_eq!(engine.store.pending_cleanups.len(), 1);
+        let pending_worker = engine.store.pending_cleanups[0].ref_id.clone();
+
+        // 3. Retry reuses the same pending Worker ref and succeeds with baked diagram PNG.
+        let outcome = engine
+            .publish_artifact_with(
+                dir.path(),
+                &settings,
+                DOC_ART_ID,
+                1,
+                SharingTarget::Cloudflare,
+                ShareAccess::Public,
+                None,
+                &cancel,
+                &deps,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(engine.store.pending_cleanups.is_empty());
+        assert_eq!(engine.store.published.len(), 1);
+        assert_eq!(engine.store.published[0].ref_id, pending_worker);
+        assert!(engine.store.published[0].diagrams_digest.is_some());
+        assert_eq!(
+            outcome.response["status"]["published"][0]["url"],
+            json!(format!("https://{pending_worker}.studio.workers.dev/"))
+        );
+
+        // 4. Reconcile forgets Worker when deleted remotely on Cloudflare dashboard.
+        cf.workers.lock().unwrap().clear();
+        let events = engine
+            .reconcile_with(dir.path(), &settings, &cancel, &deps)
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        assert!(engine.store.published.is_empty());
     }
 }

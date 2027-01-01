@@ -91,7 +91,7 @@ fn summary(entry: LoadedBotDir, detail: bool) -> Result<Option<(i64, Value)>, &'
         .filter_map(Value::as_str)
         .any(|s| s.len() > 512 || s.chars().any(char::is_control))
     {
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     }
     Ok(Some((bot.created_at, record)))
 }
@@ -132,10 +132,11 @@ pub fn tool_summary(
         }
         return Ok(json!({"scope":"local","summaryOnly":true,"bot":bot}));
     }
-    if rows.len() > MAX_LIST_BOTS {
-        return Err(NEEDS_HOST);
-    }
     rows.sort_by_key(|(created, _)| *created);
-    let bots: Vec<_> = rows.into_iter().map(|(_, row)| row).collect();
+    let bots: Vec<_> = rows
+        .into_iter()
+        .take(MAX_LIST_BOTS)
+        .map(|(_, row)| row)
+        .collect();
     Ok(json!({"scope":"local","summaryOnly":true,"bots":bots}))
 }

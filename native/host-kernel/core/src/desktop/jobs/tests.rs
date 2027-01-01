@@ -318,10 +318,10 @@ fn empty_profile_answers_automatic_tasks_and_inbox_lists_and_layout() {
     assert_eq!(inbox["items"], json!([]));
     assert_eq!(inbox["muted"], json!([]));
 
-    // Unknown service delegates to host.
+    // Unknown service returns unsupported_op.
     assert_eq!(
         service(&missing, "workflows", &json!({ "action": "list" })),
-        Err("needs_host")
+        Err("unsupported_op")
     );
 
     // Overview layout round-trip requires overviewLayout before saveOverviewLayout.
@@ -739,7 +739,7 @@ fn tasks_sqlite_update_pin_delete_and_cross_service_inbox_notifications() {
 }
 
 #[test]
-fn tasks_fail_closed_before_mutation_on_running_tasks_and_live_actions() {
+fn tasks_read_and_manage_running_tasks_and_reject_unsupported_live_actions() {
     let p = TempProfile::new("tasks-fail-closed");
     let conn = create_threads_db(&p);
     let wf_hash = "b".repeat(64);
@@ -754,20 +754,58 @@ fn tasks_fail_closed_before_mutation_on_running_tasks_and_live_actions() {
     );
     insert_task(&conn, &running);
     drop(conn);
+    p.write_json(
+        "state/sessions.json",
+        &json!({
+            "version": 1,
+            "sessions": [{
+                "id": "live-s1",
+                "agentId": "codex",
+                "updatedAt": NOW,
+                "task": { "taskId": "t-000000000099", "stepId": "plan", "roundId": "r-1", "taskTitle": "Old" }
+            }]
+        }),
+    );
 
+    // Running tasks are readable natively without host fallback.
+    let listed = service(p.path(), "tasks", &json!({ "action": "list" })).unwrap();
+    assert_eq!(listed["tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["tasks"][0]["id"], "t-000000000099");
+
+    // Pinning and renaming work natively (propagating taskTitle to sessions.json).
+    let updated = service(
+        p.path(),
+        "tasks",
+        &json!({ "action": "update", "taskId": "t-000000000099", "pinned": true, "title": "Renamed Live" }),
+    )
+    .unwrap();
+    assert_eq!(updated["task"]["pinned"], true);
+    assert_eq!(updated["task"]["title"], "Renamed Live");
+    let sessions_disk = p.read_json("state/sessions.json");
     assert_eq!(
-        service(p.path(), "tasks", &json!({ "action": "list" })),
-        Err("needs_host")
+        sessions_disk["sessions"][0]["task"]["taskTitle"],
+        "Renamed Live"
+    );
+
+    // Archiving or deleting a running task fails with conflict.
+    assert_eq!(
+        service(
+            p.path(),
+            "tasks",
+            &json!({ "action": "update", "taskId": "t-000000000099", "archived": true })
+        ),
+        Err("conflict")
     );
     assert_eq!(
         service(
             p.path(),
             "tasks",
-            &json!({ "action": "update", "taskId": "t-000000000099", "pinned": true })
+            &json!({ "action": "delete", "taskId": "t-000000000099", "confirmed": true })
         ),
-        Err("needs_host")
+        Err("conflict")
     );
-    // Validation errors still fire before needs_host on delegated live actions.
+
+    // Validation errors still fire before unsupported_op on workflow-execution actions.
     assert_eq!(
         service(
             p.path(),
@@ -782,7 +820,7 @@ fn tasks_fail_closed_before_mutation_on_running_tasks_and_live_actions() {
             "tasks",
             &json!({ "action": "note", "taskId": "t-000000000099", "text": "Continue" })
         ),
-        Err("needs_host")
+        Err("unsupported_op")
     );
     assert_eq!(
         service(
@@ -791,6 +829,13 @@ fn tasks_fail_closed_before_mutation_on_running_tasks_and_live_actions() {
             &json!({ "action": "list", "extra": true })
         ),
         Err("unexpected_field")
+    );
+
+    // Pending profile recovery markers fail closed with profile_busy.
+    p.write_json("update-resume.json", &json!({ "version": 1 }));
+    assert_eq!(
+        service(p.path(), "tasks", &json!({ "action": "list" })),
+        Err("profile_busy")
     );
 }
 
@@ -933,7 +978,7 @@ fn inbox_pagination_mutations_silent_answers_and_sender_undo() {
     .unwrap();
     assert!(reopened["item"].get("laterAt").is_none());
 
-    // Session-notifying answer (`hand_off` approve) delegates BEFORE mutating disk!
+    // Session-notifying answer (`hand_off` approve) is refused BEFORE mutating disk!
     assert_eq!(
         service_with_events(
             p.path(),
@@ -943,7 +988,7 @@ fn inbox_pagination_mutations_silent_answers_and_sender_undo() {
             "en",
             NOW + 20,
         ),
-        Err("needs_host")
+        Err("operation_restricted")
     );
     let disk_after_delegate = p.read_json("state/agent-inbox.json");
     let ho_on_disk = disk_after_delegate["items"]
@@ -999,7 +1044,10 @@ fn inbox_pagination_mutations_silent_answers_and_sender_undo() {
     let persisted = serde_json::from_slice::<Value>(&persisted).unwrap();
     let rows = persisted["items"].as_array().unwrap();
     for (id, status) in [("ibx-rp", "done"), ("ibx-fk", "done"), ("ibx-ho", "open")] {
-        assert_eq!(rows.iter().find(|item| item["id"] == id).unwrap()["status"], status);
+        assert_eq!(
+            rows.iter().find(|item| item["id"] == id).unwrap()["status"],
+            status
+        );
     }
 
     // Remove sender and restore within 8s undo window.
@@ -1030,30 +1078,47 @@ fn inbox_pagination_mutations_silent_answers_and_sender_undo() {
 }
 
 #[test]
-fn inbox_fails_closed_on_unmigrated_file_or_unreconciled_open_items() {
+fn inbox_migrates_reconciles_and_syncs_session_read_state_natively() {
     let p = TempProfile::new("inbox-reconcile");
-    // Unmigrated non-empty file (missing legacyAutoReportsArchivedAt).
+    p.write_json(
+        "state/sessions.json",
+        &json!({
+            "version": 1,
+            "sessions": [{ "id": "s-1", "agentId": "codex", "updatedAt": NOW, "unread": true }]
+        }),
+    );
+    // 1. Unmigrated non-empty file migrates natively on load and stamps both upgrade markers.
+    let mut legacy_auto =
+        sample_inbox_item("ibx-1", "s-1", "report", "report", "open", NOW - 10, None);
+    legacy_auto["autoGenerated"] = json!(true);
     p.write_json(
         "state/agent-inbox.json",
         &json!({
             "version": 1,
-            "items": [sample_inbox_item("ibx-1", "s-1", "report", "report", "open", NOW, None)]
+            "items": [legacy_auto]
         }),
     );
-    assert_eq!(
-        service(
-            p.path(),
-            "inbox",
-            &json!({ "action": "list", "status": "all" })
-        ),
-        Err("needs_host")
+    let listed = service(
+        p.path(),
+        "inbox",
+        &json!({ "action": "list", "status": "all" }),
+    )
+    .unwrap();
+    assert_eq!(listed["items"][0]["id"], "ibx-1");
+    assert_eq!(listed["items"][0]["status"], "done");
+    let migrated_disk = p.read_json("state/agent-inbox.json");
+    assert!(
+        migrated_disk["legacyAutoReportsArchivedAt"]
+            .as_i64()
+            .is_some()
     );
+    assert!(migrated_disk["inboxOnlySentCleanedAt"].as_i64().is_some());
 
-    // Migrated file, but open item references missing session -> needs startup reconciliation.
+    // 2. Open item referencing a missing session is reconciled (removed) natively.
     write_migrated_inbox(
         &p,
         vec![sample_inbox_item(
-            "ibx-1",
+            "ibx-missing",
             "missing-sess",
             "report",
             "report",
@@ -1067,21 +1132,28 @@ fn inbox_fails_closed_on_unmigrated_file_or_unreconciled_open_items() {
         "state/sessions.json",
         &json!({ "version": 1, "sessions": [] }),
     );
-    assert_eq!(
-        service(
-            p.path(),
-            "inbox",
-            &json!({ "action": "list", "status": "all" })
-        ),
-        Err("needs_host")
-    );
+    let after_reconcile = service(
+        p.path(),
+        "inbox",
+        &json!({ "action": "list", "status": "all" }),
+    )
+    .unwrap();
+    assert_eq!(after_reconcile["items"], json!([]));
+    assert_eq!(p.read_json("state/agent-inbox.json")["items"], json!([]));
 
-    // Open item on an active session whose unread flag is true -> markAllRead delegates before mutating.
+    // 3. markAllRead clears unread in both agent-inbox.json and state/sessions.json natively.
     p.write_json(
         "state/sessions.json",
         &json!({
             "version": 1,
-            "sessions": [{ "id": "s-live", "agentId": "codex", "updatedAt": NOW, "unread": true }]
+            "sessions": [{
+                "id": "s-live",
+                "agentId": "codex",
+                "updatedAt": NOW,
+                "lastViewedAt": 0,
+                "unread": true,
+                "manualUnread": true
+            }]
         }),
     );
     write_migrated_inbox(
@@ -1091,10 +1163,12 @@ fn inbox_fails_closed_on_unmigrated_file_or_unreconciled_open_items() {
         )],
         vec![],
     );
-    assert_eq!(
-        service(p.path(), "inbox", &json!({ "action": "markAllRead" })),
-        Err("needs_host")
-    );
-    let unchanged = p.read_json("state/agent-inbox.json");
-    assert_eq!(unchanged["items"][0]["unread"], true);
+    let marked = service(p.path(), "inbox", &json!({ "action": "markAllRead" })).unwrap();
+    assert_eq!(marked["count"], 1);
+    let inbox_disk = p.read_json("state/agent-inbox.json");
+    assert_eq!(inbox_disk["items"][0]["unread"], false);
+    let sessions_disk = p.read_json("state/sessions.json");
+    assert_eq!(sessions_disk["sessions"][0]["unread"], false);
+    assert!(sessions_disk["sessions"][0].get("manualUnread").is_none());
+    assert_eq!(sessions_disk["sessions"][0]["lastViewedAt"], NOW);
 }

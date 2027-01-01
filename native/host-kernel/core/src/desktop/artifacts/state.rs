@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 
 use super::parse::{parse_artifact_position, safe_i64};
 use super::types::*;
+use crate::desktop::agents::catalog::{find_harness, harness_of};
 
 const MAX_SMALL_JSON_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SETTINGS_JSON_BYTES: usize = 8 * 1024 * 1024;
@@ -40,17 +41,40 @@ pub(crate) fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
 
 pub(crate) fn validate_profile_root(profile: &Path) -> Result<bool, &'static str> {
     if profile.as_os_str().is_empty() {
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     }
     match fs::symlink_metadata(profile) {
         Ok(meta) => {
             if is_symlink_or_reparse(&meta) || !meta.is_dir() {
-                return Err(NEEDS_HOST);
+                return Err("request_failed");
             }
             Ok(true)
         }
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
-        Err(_) => Err(NEEDS_HOST),
+        Err(_) => Err("request_failed"),
+    }
+}
+
+pub(crate) fn ensure_profile_root_for_create(profile: &Path) -> Result<(), &'static str> {
+    if profile.as_os_str().is_empty() {
+        return Err("request_failed");
+    }
+    match fs::symlink_metadata(profile) {
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) || !meta.is_dir() {
+                return Err("request_failed");
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            fs::create_dir_all(profile).map_err(|_| "request_failed")?;
+            let meta = fs::symlink_metadata(profile).map_err(|_| "request_failed")?;
+            if is_symlink_or_reparse(&meta) || !meta.is_dir() {
+                return Err("request_failed");
+            }
+            Ok(())
+        }
+        Err(_) => Err("request_failed"),
     }
 }
 
@@ -64,18 +88,18 @@ pub(crate) fn probe_rel_entry(
         match fs::symlink_metadata(&cur) {
             Ok(meta) => {
                 if is_symlink_or_reparse(&meta) {
-                    return Err(NEEDS_HOST);
+                    return Err("request_failed");
                 }
                 let is_last = idx + 1 == segments.len();
                 if !is_last && !meta.is_dir() {
-                    return Err(NEEDS_HOST);
+                    return Err("request_failed");
                 }
                 if is_last {
                     return Ok(Some((cur, meta)));
                 }
             }
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(_) => return Err(NEEDS_HOST),
+            Err(_) => return Err("request_failed"),
         }
     }
     Ok(None)
@@ -90,21 +114,23 @@ pub(crate) fn read_safe_bytes(
         return Ok(None);
     };
     if !meta.is_file() {
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     }
     if meta.len() > max_bytes as u64 {
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     }
-    let mut file = File::open(&path).map_err(|_| NEEDS_HOST)?;
-    let opened_meta = file.metadata().map_err(|_| NEEDS_HOST)?;
+    let mut file = File::open(&path).map_err(|_| "request_failed")?;
+    let opened_meta = file.metadata().map_err(|_| "request_failed")?;
     if !opened_meta.is_file() || opened_meta.len() > max_bytes as u64 {
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     }
     let mut buf = Vec::with_capacity((opened_meta.len() as usize).min(max_bytes));
     let mut limited = Read::by_ref(&mut file).take(max_bytes as u64 + 1);
-    limited.read_to_end(&mut buf).map_err(|_| NEEDS_HOST)?;
+    limited
+        .read_to_end(&mut buf)
+        .map_err(|_| "request_failed")?;
     if buf.len() > max_bytes {
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     }
     Ok(Some(buf))
 }
@@ -118,7 +144,7 @@ pub(crate) fn read_safe_json(
         return Ok(None);
     };
     let slice = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes);
-    let val = serde_json::from_slice(slice).map_err(|_| NEEDS_HOST)?;
+    let val = serde_json::from_slice(slice).map_err(|_| "request_failed")?;
     Ok(Some(val))
 }
 
@@ -130,24 +156,7 @@ pub(crate) fn check_profile_ready_for_local(profile: &Path) -> Result<bool, &'st
     if probe_rel_entry(profile, &["state", "project-move"])?.is_some()
         || probe_rel_entry(profile, &["state", "project-move-request.json"])?.is_some()
     {
-        return Err(NEEDS_HOST);
-    }
-    if let Some(running) = read_safe_json(
-        profile,
-        &["state", "running-sessions.json"],
-        MAX_SMALL_JSON_BYTES,
-    )? {
-        let obj = running.as_object().ok_or(NEEDS_HOST)?;
-        if obj.get("version").and_then(safe_i64) != Some(1) {
-            return Err(NEEDS_HOST);
-        }
-        let ids = obj
-            .get("sessions")
-            .and_then(Value::as_array)
-            .ok_or(NEEDS_HOST)?;
-        if !ids.is_empty() {
-            return Err(NEEDS_HOST);
-        }
+        return Err("conflict");
     }
     Ok(true)
 }
@@ -207,7 +216,9 @@ pub(crate) fn read_signed_in_account_id(profile: &Path) -> Result<Option<String>
     Ok(Some(id.to_owned()))
 }
 
-pub(crate) fn read_legacy_kettu_owner_ids(profile: &Path) -> Result<Vec<String>, &'static str> {
+pub(crate) fn read_legacy_kettu_owners(
+    profile: &Path,
+) -> Result<Vec<(String, String)>, &'static str> {
     let Some(bytes) =
         read_safe_bytes(profile, &["published-artifacts.json"], MAX_SMALL_JSON_BYTES)?
     else {
@@ -227,7 +238,7 @@ pub(crate) fn read_legacy_kettu_owner_ids(profile: &Path) -> Result<Vec<String>,
         return Ok(Vec::new());
     };
     let mut seen = HashSet::new();
-    let mut ids = Vec::new();
+    let mut owners = Vec::new();
     for entry in published {
         let Some(rec) = entry.as_object() else {
             continue;
@@ -249,10 +260,10 @@ pub(crate) fn read_legacy_kettu_owner_ids(profile: &Path) -> Result<Vec<String>,
             continue;
         }
         if seen.insert(id.to_owned()) {
-            ids.push(id.to_owned());
+            owners.push((id.to_owned(), acct.to_owned()));
         }
     }
-    Ok(ids)
+    Ok(owners)
 }
 
 #[derive(Debug, Clone)]
@@ -279,9 +290,13 @@ impl FileStamp {
 
 pub(crate) struct ProfileContext {
     pub(crate) account_id: Option<String>,
+    pub(crate) legacy_owners: HashMap<String, String>,
     pub(crate) sessions_meta: HashMap<String, SessionMeta>,
     pub(crate) project_files: ProjectFilesState,
-    has_custom_scratch_root: bool,
+    scratch_root: Option<String>,
+    scratch_session_subdirs: bool,
+    default_agent_name: Option<String>,
+    project_agent_names: HashMap<String, String>,
     scratch: ScratchChecker,
 }
 
@@ -299,12 +314,24 @@ impl ProfileContext {
         } else {
             None
         };
+        let legacy_owners: HashMap<String, String> =
+            read_legacy_kettu_owners(profile)?.into_iter().collect();
         let project_files = load_project_files(profile)?;
         let allowed_set: HashSet<&str> =
             allowed_sessions.iter().map(|(id, _)| id.as_str()).collect();
         let (sessions_meta, scratch_sessions) = load_sessions_meta(profile, &allowed_set)?;
-        let registered_projects = load_registered_project_paths(profile)?;
-        let has_custom_scratch_root = settings.scratch_root.is_some();
+        let (registered_projects, project_agent_ids) = load_registered_projects(profile)?;
+        let default_agent_name = settings
+            .default_agent
+            .as_deref()
+            .and_then(|id| resolve_agent_display_name(id, &settings.custom_agent_names));
+        let mut project_agent_names = HashMap::new();
+        for (proj_path, agent_id) in project_agent_ids {
+            if let Some(name) = resolve_agent_display_name(&agent_id, &settings.custom_agent_names)
+            {
+                project_agent_names.insert(path_key(&proj_path, HOST_IS_WINDOWS), name);
+            }
+        }
         let scratch = ScratchChecker::build(
             profile,
             settings.scratch_root.as_deref(),
@@ -314,9 +341,13 @@ impl ProfileContext {
         );
         Ok(Self {
             account_id,
+            legacy_owners,
             sessions_meta,
             project_files,
-            has_custom_scratch_root,
+            scratch_root: settings.scratch_root,
+            scratch_session_subdirs: settings.scratch_session_subdirs,
+            default_agent_name,
+            project_agent_names,
             scratch,
         })
     }
@@ -325,9 +356,72 @@ impl ProfileContext {
         self.scratch.contains(folder)
     }
 
-    pub(crate) fn has_custom_scratch_root(&self) -> bool {
-        self.has_custom_scratch_root
+    pub(crate) fn sample_agent_name(&self, project: &str) -> Option<String> {
+        if !project.is_empty() && !self.is_scratch(project) {
+            let key = path_key(project, HOST_IS_WINDOWS);
+            if let Some(name) = self.project_agent_names.get(&key) {
+                return Some(name.clone());
+            }
+        }
+        self.default_agent_name.clone()
     }
+
+    pub(crate) fn create_scratch_dir(
+        &self,
+        profile: &Path,
+        at_ms: i64,
+    ) -> Result<(PathBuf, bool), &'static str> {
+        if let Some(ref custom) = self.scratch_root {
+            let root = ensure_safe_custom_scratch_root(Path::new(custom))?;
+            if !self.scratch_session_subdirs {
+                return Ok((root, false));
+            }
+            let dir = create_scratch_subdir_in(&root, at_ms)?;
+            return Ok((dir, true));
+        }
+        let dir = create_isolated_scratch_dir(profile, at_ms)?;
+        Ok((dir, true))
+    }
+}
+
+fn resolve_agent_display_name(
+    agent_id: &str,
+    custom_names: &HashMap<String, String>,
+) -> Option<String> {
+    if let Some(name) = custom_names.get(agent_id) {
+        return Some(name.clone());
+    }
+    let harness = harness_of(agent_id);
+    if harness == "fake-agent" {
+        return None;
+    }
+    find_harness(harness).map(|spec| spec.name.to_owned())
+}
+
+fn ensure_safe_custom_scratch_root(root: &Path) -> Result<PathBuf, &'static str> {
+    if !root.is_absolute()
+        || root
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("invalid_path");
+    }
+    match fs::symlink_metadata(root) {
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) || !meta.is_dir() {
+                return Err("request_failed");
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            fs::create_dir_all(root).map_err(|_| "request_failed")?;
+            let meta = fs::symlink_metadata(root).map_err(|_| "request_failed")?;
+            if is_symlink_or_reparse(&meta) || !meta.is_dir() {
+                return Err("request_failed");
+            }
+        }
+        Err(_) => return Err("request_failed"),
+    }
+    Ok(root.to_path_buf())
 }
 
 fn load_sessions_meta(
@@ -342,14 +436,14 @@ fn load_sessions_meta(
     else {
         return Ok((HashMap::new(), Vec::new()));
     };
-    let obj = val.as_object().ok_or(NEEDS_HOST)?;
+    let obj = val.as_object().ok_or("request_failed")?;
     if obj.get("version").and_then(safe_i64) != Some(1) {
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     }
     let arr = obj
         .get("sessions")
         .and_then(Value::as_array)
-        .ok_or(NEEDS_HOST)?;
+        .ok_or("request_failed")?;
     let mut meta = HashMap::new();
     let mut scratch_folders = Vec::new();
     for entry in arr {
@@ -382,31 +476,41 @@ fn load_sessions_meta(
     Ok((meta, scratch_folders))
 }
 
-fn load_registered_project_paths(profile: &Path) -> Result<Vec<String>, &'static str> {
+fn load_registered_projects(
+    profile: &Path,
+) -> Result<(Vec<String>, HashMap<String, String>), &'static str> {
     let Some(val) = read_safe_json(
         profile,
         &["state", "projects.json"],
         MAX_PROJECTS_JSON_BYTES,
     )?
     else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), HashMap::new()));
     };
-    let obj = val.as_object().ok_or(NEEDS_HOST)?;
+    let obj = val.as_object().ok_or("request_failed")?;
     if obj.get("version").and_then(safe_i64) != Some(1) {
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     }
     let Some(arr) = obj.get("projects").and_then(Value::as_array) else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), HashMap::new()));
     };
     let mut out = Vec::new();
+    let mut agents = HashMap::new();
     for entry in arr {
         let Some(rec) = entry.as_object() else {
             continue;
         };
+        let default_agent = rec
+            .get("defaultAgent")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty());
         if let Some(p) = rec.get("path").and_then(Value::as_str)
             && !p.is_empty()
         {
             out.push(p.to_owned());
+            if let Some(aid) = default_agent {
+                agents.insert(p.to_owned(), aid.to_owned());
+            }
         }
         if let Some(folders) = rec.get("folders").and_then(Value::as_array) {
             for f in folders {
@@ -414,17 +518,22 @@ fn load_registered_project_paths(profile: &Path) -> Result<Vec<String>, &'static
                     && !fp.is_empty()
                 {
                     out.push(fp.to_owned());
+                    if let Some(aid) = default_agent {
+                        agents.insert(fp.to_owned(), aid.to_owned());
+                    }
                 }
             }
         }
     }
-    Ok(out)
+    Ok((out, agents))
 }
 
 struct ProfileSettings {
     cloud_enabled: bool,
     scratch_root: Option<String>,
     scratch_session_subdirs: bool,
+    default_agent: Option<String>,
+    custom_agent_names: HashMap<String, String>,
 }
 
 fn load_profile_settings(profile: &Path) -> Result<ProfileSettings, &'static str> {
@@ -433,14 +542,16 @@ fn load_profile_settings(profile: &Path) -> Result<ProfileSettings, &'static str
             cloud_enabled: true,
             scratch_root: None,
             scratch_session_subdirs: true,
+            default_agent: None,
+            custom_agent_names: HashMap::new(),
         });
     };
-    let obj = val.as_object().ok_or(NEEDS_HOST)?;
+    let obj = val.as_object().ok_or("request_failed")?;
     if matches!(obj.get("unread"), Some(Value::Bool(true))) {
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     }
     if obj.get("version").and_then(safe_i64) != Some(1) {
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     }
 
     // Matches LiveSettings.cloud() in native/desktop/preview/live-settings.ts:
@@ -451,13 +562,13 @@ fn load_profile_settings(profile: &Path) -> Result<ProfileSettings, &'static str
         Some(Value::Object(cloud)) => match cloud.get("enabled") {
             None => true,
             Some(Value::Bool(enabled)) => *enabled,
-            Some(_) => return Err(NEEDS_HOST),
+            Some(_) => return Err("request_failed"),
         },
-        Some(_) => return Err(NEEDS_HOST),
+        Some(_) => return Err("request_failed"),
     };
 
-    let (scratch_root, scratch_session_subdirs) = match obj.get("general") {
-        None => (None, true),
+    let (scratch_root, scratch_session_subdirs, default_agent) = match obj.get("general") {
+        None => (None, true, None),
         Some(Value::Object(general)) => {
             let custom_root = general
                 .get("scratchRoot")
@@ -468,15 +579,41 @@ fn load_profile_settings(profile: &Path) -> Result<ProfileSettings, &'static str
                 .get("scratchSessionSubdirs")
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
-            (custom_root, session_subdirs)
+            let def_agent = general
+                .get("defaultAgent")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(ToOwned::to_owned);
+            (custom_root, session_subdirs, def_agent)
         }
-        Some(_) => return Err(NEEDS_HOST),
+        Some(_) => return Err("request_failed"),
     };
+
+    let mut custom_agent_names = HashMap::new();
+    if let Some(custom_arr) = obj
+        .get("agents")
+        .and_then(Value::as_object)
+        .and_then(|a| a.get("custom"))
+        .and_then(Value::as_array)
+    {
+        for entry in custom_arr {
+            if let Some(rec) = entry.as_object()
+                && let Some(id) = rec.get("id").and_then(Value::as_str)
+                && let Some(name) = rec.get("name").and_then(Value::as_str)
+                && !id.is_empty()
+                && !name.trim().is_empty()
+            {
+                custom_agent_names.insert(id.to_owned(), sanitize_line(name, 80));
+            }
+        }
+    }
 
     Ok(ProfileSettings {
         cloud_enabled,
         scratch_root,
         scratch_session_subdirs,
+        default_agent,
+        custom_agent_names,
     })
 }
 
@@ -770,14 +907,14 @@ pub(crate) fn load_project_files(profile: &Path) -> Result<ProjectFilesState, &'
     else {
         return Ok(ProjectFilesState::default());
     };
-    let obj = val.as_object().ok_or(NEEDS_HOST)?;
+    let obj = val.as_object().ok_or("request_failed")?;
     if obj.get("version").and_then(safe_i64) != Some(1) {
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     }
     let synced_obj = obj
         .get("synced")
         .and_then(Value::as_object)
-        .ok_or(NEEDS_HOST)?;
+        .ok_or("request_failed")?;
     let mut synced = HashMap::new();
     for (id, entry) in synced_obj {
         if !is_artifact_id(id) {
@@ -965,11 +1102,7 @@ fn utc_date_ymd(ms: i64) -> (i64, u32, u32) {
     (y, m, d)
 }
 
-pub(crate) fn create_isolated_scratch_dir(
-    profile: &Path,
-    at_ms: i64,
-) -> Result<PathBuf, &'static str> {
-    let scratch_root = ensure_safe_dir(profile, &["scratch"])?;
+fn create_scratch_subdir_in(root: &Path, at_ms: i64) -> Result<PathBuf, &'static str> {
     let (year, month, day) = utc_date_ymd(at_ms);
     for _ in 0..8 {
         let mut rand = [0u8; 3];
@@ -978,7 +1111,7 @@ pub(crate) fn create_isolated_scratch_dir(
             "scratch-{year:04}-{month:02}-{day:02}-{:02x}{:02x}{:02x}",
             rand[0], rand[1], rand[2]
         );
-        let dir = scratch_root.join(name);
+        let dir = root.join(name);
         match fs::create_dir(&dir) {
             Ok(()) => return Ok(dir),
             Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
@@ -986,6 +1119,14 @@ pub(crate) fn create_isolated_scratch_dir(
         }
     }
     Err("request_failed")
+}
+
+pub(crate) fn create_isolated_scratch_dir(
+    profile: &Path,
+    at_ms: i64,
+) -> Result<PathBuf, &'static str> {
+    let scratch_root = ensure_safe_dir(profile, &["scratch"])?;
+    create_scratch_subdir_in(&scratch_root, at_ms)
 }
 
 pub(crate) fn read_local_position(profile: &Path, id: &str) -> Result<Option<Value>, &'static str> {
@@ -1001,7 +1142,7 @@ pub(crate) fn read_local_position(profile: &Path, id: &str) -> Result<Option<Val
         return Ok(None);
     };
     if obj.get("version").and_then(safe_i64) != Some(1) {
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     }
     let Some(devices) = obj.get("devices").and_then(Value::as_object) else {
         return Ok(None);
@@ -1033,14 +1174,14 @@ pub(crate) fn keep_local_position(
         &["state", "artifact-positions.json"],
         MAX_SMALL_JSON_BYTES,
     )? {
-        let obj = val.as_object().ok_or(NEEDS_HOST)?;
+        let obj = val.as_object().ok_or("request_failed")?;
         if obj.get("version").and_then(safe_i64) != Some(1) {
-            return Err(NEEDS_HOST);
+            return Err("request_failed");
         }
         let devices = obj
             .get("devices")
             .and_then(Value::as_object)
-            .ok_or(NEEDS_HOST)?;
+            .ok_or("request_failed")?;
         for (dev, kept) in devices {
             if dev.is_empty() || utf16_len(dev) > 200 {
                 continue;
@@ -1107,7 +1248,7 @@ fn ensure_safe_dir(root: &Path, segments: &[&str]) -> Result<PathBuf, &'static s
         match fs::symlink_metadata(&cur) {
             Ok(meta) => {
                 if is_symlink_or_reparse(&meta) || !meta.is_dir() {
-                    return Err(NEEDS_HOST);
+                    return Err("request_failed");
                 }
             }
             Err(e) if e.kind() == ErrorKind::NotFound => {
@@ -1136,7 +1277,7 @@ fn write_atomic_file(target: &Path, bytes: &[u8]) -> Result<(), &'static str> {
     if let Ok(meta) = fs::symlink_metadata(target)
         && (is_symlink_or_reparse(&meta) || !meta.is_file())
     {
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     }
     let mut rand = [0u8; 4];
     getrandom::fill(&mut rand).map_err(|_| "request_failed")?;
@@ -1200,7 +1341,7 @@ pub(crate) fn read_content_bytes(
         return Err("request_failed");
     };
     if !meta.is_file() {
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     }
     if meta.len() > max_bytes as u64 {
         return Err("text_too_long");
@@ -1229,7 +1370,7 @@ pub(crate) fn put_content(profile: &Path, data: &[u8]) -> Result<String, &'stati
         probe_rel_entry(profile, &["artifacts", "content", prefix, &file_name])?
     {
         if !meta.is_file() {
-            return Err(NEEDS_HOST);
+            return Err("request_failed");
         }
         return Ok(hash);
     }
@@ -1238,12 +1379,12 @@ pub(crate) fn put_content(profile: &Path, data: &[u8]) -> Result<String, &'stati
     match fs::symlink_metadata(&target) {
         Ok(meta) => {
             if is_symlink_or_reparse(&meta) || !meta.is_file() {
-                return Err(NEEDS_HOST);
+                return Err("request_failed");
             }
             return Ok(hash);
         }
         Err(e) if e.kind() == ErrorKind::NotFound => {}
-        Err(_) => return Err(NEEDS_HOST),
+        Err(_) => return Err("request_failed"),
     }
     write_atomic_file(&target, data)?;
     Ok(hash)

@@ -40,16 +40,16 @@ struct Endpoint {
 fn endpoint(id: &str, row: &Value) -> ResultOf<Endpoint> {
     let raw = row["url"]
         .as_str()
-        .ok_or(NEEDS_HOST)?
+        .ok_or("invalid_request")?
         .trim()
         .trim_end_matches('/');
     if !is_valid_own_relay_origin(raw) || !super::super::is_relay_id(id) {
-        return Err(NEEDS_HOST);
+        return Err("invalid_request");
     }
-    let parsed = reqwest::Url::parse(raw).map_err(|_| NEEDS_HOST)?;
+    let parsed = reqwest::Url::parse(raw).map_err(|_| "invalid_request")?;
     let origin = parsed.origin().ascii_serialization();
     if !is_valid_own_relay_origin(&origin) || parsed.path() != "/" || parsed.port() == Some(0) {
-        return Err(NEEDS_HOST);
+        return Err("invalid_request");
     }
     if parsed.scheme() == "http"
         && !parsed
@@ -57,7 +57,7 @@ fn endpoint(id: &str, row: &Value) -> ResultOf<Endpoint> {
             .and_then(|s| s.trim_matches(['[', ']']).parse::<IpAddr>().ok())
             .is_some_and(|a| a.is_loopback())
     {
-        return Err(NEEDS_HOST);
+        return Err("operation_restricted");
     }
     let pin = match &row["pin"] {
         Value::Null => None,
@@ -68,7 +68,7 @@ fn endpoint(id: &str, row: &Value) -> ResultOf<Endpoint> {
         {
             Some(pin.clone())
         }
-        _ => return Err(NEEDS_HOST),
+        _ => return Err("invalid_request"),
     };
     Ok(Endpoint {
         id: id.into(),
@@ -80,7 +80,7 @@ fn endpoint(id: &str, row: &Value) -> ResultOf<Endpoint> {
 fn ordered(raw: &Value) -> ResultOf<Vec<Endpoint>> {
     let config = parse_target_settings(raw)?;
     if config.has_custom_proxy {
-        return Err(NEEDS_HOST);
+        return Err("operation_restricted");
     }
     let remote = raw
         .get("hosting")
@@ -92,12 +92,12 @@ fn ordered(raw: &Value) -> ResultOf<Vec<Endpoint>> {
         && !rows.is_empty()
     {
         if rows.len() > MAX_RELAYS {
-            return Err(NEEDS_HOST);
+            return Err("invalid_request");
         }
         for row in rows {
-            let id = row["id"].as_str().ok_or(NEEDS_HOST)?;
+            let id = row["id"].as_str().ok_or("invalid_request")?;
             if !seen.insert(id) {
-                return Err(NEEDS_HOST);
+                return Err("invalid_request");
             }
             if row["enabled"] == true {
                 result.push(endpoint(id, row)?);
@@ -132,33 +132,33 @@ fn valid_key(key: &[u8]) -> bool {
 
 fn candidates(profile: &Path, raw: &Value, cipher: &dyn CredentialCipher) -> ResultOf<Candidates> {
     if !validate_profile_root_strict(profile)? || !cipher.available() || cipher.plain_text() {
-        return Err(NEEDS_HOST);
+        return Err("operation_restricted");
     }
     let mut endpoints = ordered(raw)?;
     if endpoints.is_empty() {
-        return Err(NEEDS_HOST);
+        return Err("webhook_relay_unavailable");
     }
     let doc = read_safe_json(profile, &["remote", "relay-access-key.json"], 96 * 1024)?
-        .ok_or(NEEDS_HOST)?;
+        .ok_or("auth_required")?;
     if doc["encrypted"] != true || doc["plainText"] != false {
-        return Err(NEEDS_HOST);
+        return Err("operation_restricted");
     }
     let field = match doc["version"].as_u64() {
         Some(1) => "privateKey",
         Some(2) => "keys",
-        _ => return Err(NEEDS_HOST),
+        _ => return Err("unsupported_version"),
     };
     let sealed = doc[field]
         .as_str()
         .filter(|s| s.len() <= 64 * 1024)
-        .ok_or(NEEDS_HOST)?;
-    let bytes = STANDARD.decode(sealed).map_err(|_| NEEDS_HOST)?;
-    let plain = SecretBytes::new(cipher.decrypt(&bytes).map_err(|_| NEEDS_HOST)?);
+        .ok_or("request_failed")?;
+    let bytes = STANDARD.decode(sealed).map_err(|_| "request_failed")?;
+    let plain = SecretBytes::new(cipher.decrypt(&bytes).map_err(|_| "request_failed")?);
     let keys = if field == "privateKey" {
         HashMap::from([("default".to_owned(), plain)])
     } else {
         let entries: HashMap<String, String> =
-            serde_json::from_slice(plain.as_bytes()).map_err(|_| NEEDS_HOST)?;
+            serde_json::from_slice(plain.as_bytes()).map_err(|_| "request_failed")?;
         entries
             .into_iter()
             .map(|(id, value)| (id, SecretBytes::new(value.into_bytes())))
@@ -168,11 +168,11 @@ fn candidates(profile: &Path, raw: &Value, cipher: &dyn CredentialCipher) -> Res
         .iter()
         .any(|(id, k)| !super::super::is_relay_id(id) || !valid_key(k.as_bytes()))
     {
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     }
     endpoints.retain(|e| keys.contains_key(&e.id));
     if endpoints.is_empty() {
-        return Err(NEEDS_HOST);
+        return Err("auth_required");
     }
     let mut hash = Sha256::new();
     hash.update(sealed.as_bytes());
@@ -214,16 +214,17 @@ fn capability(body: &Value) -> ResultOf<bool> {
 }
 
 fn probe(endpoint: &Endpoint) -> ResultOf<bool> {
-    let url = reqwest::Url::parse(&format!("{}/v1", endpoint.origin)).map_err(|_| NEEDS_HOST)?;
+    let url = reqwest::Url::parse(&format!("{}/v1", endpoint.origin))
+        .map_err(|_| "operation_restricted")?;
     if !probe_allowed(&url) {
-        return Err(NEEDS_HOST);
+        return Err("operation_restricted");
     }
     let mut builder = reqwest::blocking::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .timeout(Duration::from_secs(3));
     if let Some(pin) = &endpoint.pin {
-        builder = builder.use_preconfigured_tls(pin::config(pin).ok_or(NEEDS_HOST)?);
+        builder = builder.use_preconfigured_tls(pin::config(pin).ok_or("operation_restricted")?);
     }
     let http = builder.build().map_err(|_| "webhook_probe_failed")?;
     let response = http.get(url).send().map_err(|_| "webhook_probe_failed")?;
@@ -352,7 +353,7 @@ impl Grant {
             None
         };
         if routes.as_ref().map(|c| c.fingerprint) != self.fingerprint {
-            return Err(NEEDS_HOST);
+            return Err("webhook_registration_changed");
         }
         match &self.credential {
             Credential::Official(access) => {
@@ -361,7 +362,7 @@ impl Grant {
                     WebhookIngress::OfficialConnectors | WebhookIngress::OfficialOrOwnRelay
                 ) || !matches!(read_account_state(profile),AccountLoadState::SignedIn(account) if access.matches_account(&account.profile.id))
                 {
-                    return Err(NEEDS_HOST);
+                    return Err("webhook_registration_changed");
                 }
             }
             Credential::Own(endpoint) => {
@@ -369,7 +370,7 @@ impl Grant {
                     .as_ref()
                     .is_some_and(|r| r.endpoints.contains(endpoint))
                 {
-                    return Err(NEEDS_HOST);
+                    return Err("webhook_registration_changed");
                 }
             }
         }
@@ -405,11 +406,11 @@ impl Grant {
                     profile,
                     validate_profile_root_strict(profile)?,
                     parse_target_settings(raw)?,
-                    Some(access.token.as_str().map_err(|_| NEEDS_HOST)?),
+                    Some(access.token.as_str().map_err(|_| "request_failed")?),
                     cipher,
                     process_env,
                 )?
-                .ok_or(NEEDS_HOST)?;
+                .ok_or("webhook_registration_changed")?;
                 ConnectorTarget::new(
                     target.url,
                     SecretBytes::new(target.token.into_bytes()),
@@ -419,10 +420,10 @@ impl Grant {
             }
             Credential::Own(endpoint) => {
                 let token = routes
-                    .ok_or(NEEDS_HOST)?
+                    .ok_or("webhook_registration_changed")?
                     .keys
                     .remove(&endpoint.id)
-                    .ok_or(NEEDS_HOST)?;
+                    .ok_or("auth_required")?;
                 config.allow_insecure_loopback = endpoint.origin.starts_with("http://");
                 let host_id = load_or_create_host_id(profile)?;
                 ConnectorTarget::new(endpoint.origin.clone(), token, host_id, entries)

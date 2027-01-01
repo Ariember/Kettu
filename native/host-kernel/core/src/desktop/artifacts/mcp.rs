@@ -138,7 +138,7 @@ fn list(
     let query = folded(query.trim());
     let limit = number(args, "limit", 1, 200)?.unwrap_or(50) as usize;
     let mut artifacts = Vec::new();
-    for row in db::list_artifacts(conn, ctx.account_id.as_deref(), false)? {
+    for row in db::list_artifacts(conn, ctx.account_id.as_deref(), &ctx.legacy_owners, false)? {
         if row.project != project || !folded(&row.title).contains(&query) {
             continue;
         }
@@ -173,13 +173,13 @@ fn read(
         .filter(|id| is_artifact_id(id))
         .ok_or(INVALID)?;
     let account = ctx.account_id.as_deref();
-    let artifact = db::get_artifact_record(conn, id, account)?;
+    let artifact = db::get_artifact_record(conn, id, account, &ctx.legacy_owners)?;
     if artifact.project != project || artifact.deleted_at.is_some() {
         return Err("not_found");
     }
     if name == "list_artifact_versions" {
         let mut versions = Vec::new();
-        for item in db::get_versions(conn, id, account)? {
+        for item in db::get_versions(conn, id, account, &ctx.legacy_owners)? {
             versions.push(
                 json!({"version":item.version,"created_at":iso(item.created_at)?,
                 "author":author(ctx,item.author.as_deref()),"note":item.note,"size":item.size}),
@@ -187,7 +187,13 @@ fn read(
         }
         return Ok(json!({"versions":versions}));
     }
-    let found = db::get_found_version(conn, id, number(args, "version", 1, MAX_VERSION)?, account)?;
+    let found = db::get_found_version(
+        conn,
+        id,
+        number(args, "version", 1, MAX_VERSION)?,
+        account,
+        &ctx.legacy_owners,
+    )?;
     let kind = found.type_info.as_ref().map(|ty| ty.name.as_str());
     let default = if kind.is_none() && !found.files.iter().any(|f| f.path == ARTIFACT_ENTRY) {
         CANVAS_FILE
@@ -455,7 +461,7 @@ impl Write<'_> {
             .filter(|id| is_artifact_id(id))
             .ok_or(INVALID)?;
         let account = self.ctx.account_id.as_deref();
-        let head = db::get_found_version(conn, id, None, account)?;
+        let head = db::get_found_version(conn, id, None, account, &self.ctx.legacy_owners)?;
         if head.artifact.project != self.project || head.artifact.deleted_at.is_some() {
             return Err("not_found");
         }
@@ -524,8 +530,7 @@ impl Write<'_> {
                 },
                 self.at,
                 account,
-            )
-            .map_err(post_commit_err)?;
+            )?;
             events.extend([event_changed(), event_version(id, v)]);
             v
         };
@@ -579,13 +584,11 @@ pub fn call(
     if !is_authorized_project(project, projects) && !ctx.is_scratch(project) {
         return Err(DENIED);
     }
-    let legacy = read_legacy_kettu_owner_ids(profile)?;
     if matches!(
         name,
         "list_artifacts" | "read_artifact" | "list_artifact_versions"
     ) {
         let conn = db::open_read(profile)?.ok_or("not_found")?;
-        check_legacy_owners(Some(&conn), &legacy)?;
         let reply = if name == "list_artifacts" {
             list(&conn, &ctx, project, args)?
         } else {
@@ -611,7 +614,7 @@ pub fn call(
         .as_str()
         .or_else(|| caller["worktree"]["path"].as_str())
         .unwrap_or(project);
-    let mut conn = open_write_checked(profile, &legacy)?;
+    let mut conn = open_write_checked(profile, &ctx.legacy_owners)?;
     let at = now_ms();
     let recent: i64 = conn
         .query_row(
@@ -660,8 +663,7 @@ pub fn call(
         info.as_ref(),
         at,
         ctx.account_id.as_deref(),
-    )
-    .map_err(post_commit_err)?;
+    )?;
     let mut result = json!({"id":id,"version":1,"link":format!("kettu://artifact/{id}"),
         "places":[],"places_more":0});
     if let Some(kind) = kind {

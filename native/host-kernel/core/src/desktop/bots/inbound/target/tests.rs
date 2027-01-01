@@ -8,7 +8,6 @@ use serde_json::{Value, json};
 
 use crate::desktop::account::vault::CredentialCipher;
 
-use super::super::super::NEEDS_HOST;
 use super::super::{InboundPreflight, preflight_with_cipher};
 use super::{
     DEFAULT_OFFICIAL_CONNECTORS_URL, EnvVar, Target, is_valid_webhook_host_id, resolve,
@@ -286,19 +285,19 @@ fn cold_signed_in_recovery_requires_host_refresh_before_any_side_effects() {
     write_encrypted_account(&p, &cipher, REFRESH_CANARY);
 
     // Cold resolve has only the persisted refresh token in remote/account.json;
-    // it must preflight needs_host without creating bot-webhooks.json.
+    // it must require OAuth authentication without creating bot-webhooks.json.
     let err = resolve_with_cipher_and_env(p.path(), &default_settings(), None, &cipher, empty_env)
         .expect_err("cold recovery needs OAuth refresh");
-    assert_eq!(err, NEEDS_HOST);
+    assert_eq!(err, "auth_required");
     assert_eq!(cipher.decrypt_count(), 1);
     assert!(!p.path().join("bot-webhooks.json").exists());
 
-    // Public resolve() also fails closed on plaintext accounts when refresh is needed.
+    // Public resolve() also requires auth on plaintext accounts without an access token.
     let p_plain = TempProfile::new("cold-refresh-plain");
     write_plain_account(&p_plain, REFRESH_CANARY);
     assert_eq!(
         resolve(p_plain.path(), &default_settings()),
-        Err(NEEDS_HOST)
+        Err("auth_required")
     );
     assert!(!p_plain.path().join("bot-webhooks.json").exists());
 
@@ -311,7 +310,7 @@ fn cold_signed_in_recovery_requires_host_refresh_before_any_side_effects() {
             &cipher,
             empty_env
         ),
-        Err(NEEDS_HOST)
+        Err("operation_restricted")
     );
     assert!(!p.path().join("bot-webhooks.json").exists());
 }
@@ -458,7 +457,7 @@ fn strict_official_origin_allowlist_rejects_arbitrary_urls_without_downgrade() {
         );
         assert_eq!(
             res,
-            Err(NEEDS_HOST),
+            Err("operation_restricted"),
             "must reject non-allowlisted official origin {bad_origin}"
         );
         assert!(!p.path().join("bot-webhooks.json").exists());
@@ -473,7 +472,7 @@ fn strict_official_origin_allowlist_rejects_arbitrary_urls_without_downgrade() {
             &cipher,
             map_env(&[("KETTU_CONNECTORS_URL", EnvVar::NonUtf8)])
         ),
-        Err(NEEDS_HOST)
+        Err("operation_restricted")
     );
     assert!(!p.path().join("bot-webhooks.json").exists());
 
@@ -560,20 +559,38 @@ fn preflights_own_relay_pinned_proxy_and_malformed_settings_before_side_effects(
     ] {
         assert_eq!(
             resolve_with_cipher_and_env(p.path(), &cfg, Some(ACCESS_CANARY), &cipher, empty_env),
-            Err(NEEDS_HOST)
+            Err("operation_restricted")
         );
         assert!(!p.path().join("bot-webhooks.json").exists());
     }
 
     // Custom / sealed / direct proxies in settings fail closed before any write.
-    for proxy_cfg in [
-        json!({ "networkProxy": { "url": "http://127.0.0.1:8080", "noProxy": "" } }),
-        json!({ "networkProxy": { "sealedUrl": "c2VhbGVk", "noProxy": "" } }),
-        json!({ "networkProxy": { "mode": "direct" } }),
-        json!({ "networkProxy": "bad" }),
-        json!({ "proxy": { "mode": "custom", "url": "http://127.0.0.1:8080", "noProxy": "" } }),
-        json!({ "proxy": { "mode": "direct" } }),
-        json!({ "proxy": { "sealedUrl": "c2VhbGVk" } }),
+    for (proxy_cfg, expected_err) in [
+        (
+            json!({ "networkProxy": { "url": "http://127.0.0.1:8080", "noProxy": "" } }),
+            "operation_restricted",
+        ),
+        (
+            json!({ "networkProxy": { "sealedUrl": "c2VhbGVk", "noProxy": "" } }),
+            "operation_restricted",
+        ),
+        (
+            json!({ "networkProxy": { "mode": "direct" } }),
+            "operation_restricted",
+        ),
+        (json!({ "networkProxy": "bad" }), "invalid_request"),
+        (
+            json!({ "proxy": { "mode": "custom", "url": "http://127.0.0.1:8080", "noProxy": "" } }),
+            "operation_restricted",
+        ),
+        (
+            json!({ "proxy": { "mode": "direct" } }),
+            "operation_restricted",
+        ),
+        (
+            json!({ "proxy": { "sealedUrl": "c2VhbGVk" } }),
+            "operation_restricted",
+        ),
     ] {
         assert_eq!(
             resolve_with_cipher_and_env(
@@ -583,7 +600,7 @@ fn preflights_own_relay_pinned_proxy_and_malformed_settings_before_side_effects(
                 &cipher,
                 empty_env
             ),
-            Err(NEEDS_HOST)
+            Err(expected_err)
         );
         assert!(!p.path().join("bot-webhooks.json").exists());
     }
@@ -605,7 +622,7 @@ fn preflights_own_relay_pinned_proxy_and_malformed_settings_before_side_effects(
                 &cipher,
                 map_env(&[(var, EnvVar::Text("http://127.0.0.1:7890".into()))])
             ),
-            Err(NEEDS_HOST)
+            Err("operation_restricted")
         );
         assert_eq!(
             resolve_with_cipher_and_env(
@@ -615,16 +632,25 @@ fn preflights_own_relay_pinned_proxy_and_malformed_settings_before_side_effects(
                 &cipher,
                 map_env(&[(var, EnvVar::NonUtf8)])
             ),
-            Err(NEEDS_HOST)
+            Err("operation_restricted")
         );
         assert!(!p.path().join("bot-webhooks.json").exists());
     }
 
     // Malformed settings fail closed before any write.
+    assert_eq!(
+        resolve_with_cipher_and_env(
+            p.path(),
+            &json!({ "version": 2 }),
+            Some(ACCESS_CANARY),
+            &cipher,
+            empty_env
+        ),
+        Err("unsupported_version")
+    );
     for bad in [
         json!("bad"),
         json!({ "unread": true }),
-        json!({ "version": 2 }),
         json!({ "cloud": "bad" }),
         json!({ "onboarding": { "done": "yes" } }),
         json!({ "hosting": "bad" }),
@@ -633,7 +659,7 @@ fn preflights_own_relay_pinned_proxy_and_malformed_settings_before_side_effects(
     ] {
         assert_eq!(
             resolve_with_cipher_and_env(p.path(), &bad, Some(ACCESS_CANARY), &cipher, empty_env),
-            Err(NEEDS_HOST)
+            Err("invalid_request")
         );
         assert!(!p.path().join("bot-webhooks.json").exists());
     }
@@ -669,9 +695,9 @@ fn protects_credentials_and_refuses_restricted_paths_without_mutating_disk() {
     // Unavailable or wrong OS cipher fails closed without writing bot-webhooks.json.
     let p_enc = TempProfile::new("cipher-protect");
     write_encrypted_account(&p_enc, &cipher, REFRESH_CANARY);
-    for bad_cipher in [
-        CountingXorCipher::disabled(),
-        CountingXorCipher::wrong_key(),
+    for (bad_cipher, expected_err) in [
+        (CountingXorCipher::disabled(), "operation_restricted"),
+        (CountingXorCipher::wrong_key(), "request_failed"),
     ] {
         assert_eq!(
             resolve_with_cipher_and_env(
@@ -681,7 +707,7 @@ fn protects_credentials_and_refuses_restricted_paths_without_mutating_disk() {
                 &bad_cipher,
                 empty_env
             ),
-            Err(NEEDS_HOST)
+            Err(expected_err)
         );
         assert!(!p_enc.path().join("bot-webhooks.json").exists());
     }
@@ -697,7 +723,7 @@ fn protects_credentials_and_refuses_restricted_paths_without_mutating_disk() {
             &cipher,
             empty_env
         ),
-        Err(NEEDS_HOST)
+        Err("request_failed")
     );
     assert_eq!(
         fs::read_to_string(p_corrupt.path().join("remote/account.json")).expect("unchanged"),
@@ -715,7 +741,7 @@ fn protects_credentials_and_refuses_restricted_paths_without_mutating_disk() {
                 &cipher,
                 empty_env
             ),
-            Err(NEEDS_HOST)
+            Err("invalid_request")
         );
         assert!(!p_enc.path().join("bot-webhooks.json").exists());
     }
@@ -729,7 +755,7 @@ fn protects_credentials_and_refuses_restricted_paths_without_mutating_disk() {
             &cipher,
             empty_env
         ),
-        Err(NEEDS_HOST)
+        Err("invalid_path")
     );
     assert_eq!(
         resolve_with_cipher_and_env(
@@ -739,7 +765,7 @@ fn protects_credentials_and_refuses_restricted_paths_without_mutating_disk() {
             &cipher,
             empty_env
         ),
-        Err(NEEDS_HOST)
+        Err("invalid_path")
     );
     let p_file = TempProfile::new("profile-is-file");
     p_file.write("not-a-dir", "x");
@@ -751,7 +777,7 @@ fn protects_credentials_and_refuses_restricted_paths_without_mutating_disk() {
             &cipher,
             empty_env
         ),
-        Err(NEEDS_HOST)
+        Err("operation_restricted")
     );
 
     // Poisoned remote/account.json.tmp sibling (directory) fails closed without side effects.
@@ -766,7 +792,7 @@ fn protects_credentials_and_refuses_restricted_paths_without_mutating_disk() {
             &cipher,
             empty_env
         ),
-        Err(NEEDS_HOST)
+        Err("operation_restricted")
     );
     assert!(!p_acct_tmp.path().join("bot-webhooks.json").exists());
 
@@ -782,7 +808,7 @@ fn protects_credentials_and_refuses_restricted_paths_without_mutating_disk() {
             &cipher,
             empty_env
         ),
-        Err(NEEDS_HOST)
+        Err("operation_restricted")
     );
     assert!(!p_hook_tmp.path().join("bot-webhooks.json").exists());
 
@@ -799,7 +825,7 @@ fn protects_credentials_and_refuses_restricted_paths_without_mutating_disk() {
             &cipher,
             empty_env
         ),
-        Err(NEEDS_HOST)
+        Err("operation_restricted")
     );
     assert_eq!(
         fs::read_to_string(p_big.path().join("bot-webhooks.json")).expect("preserved"),
@@ -820,7 +846,7 @@ fn protects_credentials_and_refuses_restricted_paths_without_mutating_disk() {
             &cipher,
             empty_env
         ),
-        Err(NEEDS_HOST)
+        Err("operation_restricted")
     );
     assert_eq!(
         fs::read_to_string(&external).expect("sentinel intact"),
@@ -844,7 +870,7 @@ fn protects_credentials_and_refuses_restricted_paths_without_mutating_disk() {
                 &cipher,
                 empty_env
             ),
-            Err(NEEDS_HOST)
+            Err("operation_restricted")
         );
         assert_eq!(
             fs::read_to_string(&outside).expect("outside intact"),

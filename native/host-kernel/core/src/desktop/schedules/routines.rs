@@ -4,10 +4,6 @@
 //! `<profile>/state/threads.db` (`routine_runs` table), `<profile>/state/projects.json`,
 //! `<profile>/state/sessions.json`, `native/desktop/preview/live-routines.ts`,
 //! and `src/agent-host/routines/manager.ts`.
-//!
-//! Agent-executing operations (`runNow`, `cancelRun`, `answerChange`) and complex
-//! session cleanup (`delete` with existing run sessions, `update` trimming existing
-//! run sessions) fail closed with `Err("needs_host")` so Node executes them safely.
 
 use crate::desktop::agents::catalog::{harness_of, is_agent_id as is_valid_agent_id};
 use std::collections::{HashMap, HashSet};
@@ -19,7 +15,7 @@ use serde_json::{Map, Value, json};
 
 use super::plan_limits::{LimitPause, ModelOptionInfo, pause_view, resolve_routine_model};
 use super::storage::{
-    MAX_JSON_BYTES, MAX_SMALL_JSON_BYTES, NEEDS_HOST, SessionsIndex, check_allowed_keys, cut_text,
+    MAX_JSON_BYTES, MAX_SMALL_JSON_BYTES, SessionsIndex, check_allowed_keys, cut_text,
     decode_entry_json, has_control_chars, json_finite_i64, json_safe_nonneg_i64, new_routine_id,
     open_threads_readonly, open_threads_readwrite, read_safe_json, safe_one_line,
     sqlite_column_exists, sqlite_table_exists, trim_js, utf16_len, write_json_atomic,
@@ -61,6 +57,7 @@ const MARK_SEEN_KEYS: &[&str] = &["action", "routineId"];
 const MARK_ALL_SEEN_KEYS: &[&str] = &["action", "routineIds"];
 const READ_RUN_SESSION_KEYS: &[&str] = &["action", "routineId", "sessionId"];
 const ANSWER_CHANGE_KEYS: &[&str] = &["action", "sessionId", "entryId", "decision"];
+const COUNT_REMOVED_KEYS: &[&str] = &["action", "routineId", "keptRunSessions"];
 
 const DRAFT_KEYS: &[&str] = &[
     "name",
@@ -135,11 +132,12 @@ pub(crate) fn handle_with_tz(
         "toggle" => handle_toggle(profile, obj, now, tz),
         "delete" => handle_delete(profile, obj, now, tz),
         "runNow" => handle_run_now(profile, obj),
-        "cancelRun" => handle_cancel_run(profile, obj),
+        "cancelRun" => handle_cancel_run(profile, obj, now, tz),
         "markSeen" => handle_mark_seen(profile, obj, now, tz),
         "markAllSeen" => handle_mark_all_seen(profile, obj, now, tz),
         "readRunSession" => handle_read_run_session(profile, obj),
         "answerChange" => handle_answer_change(obj),
+        "countRemoved" => handle_count_removed(profile, obj),
         _ => Err("unsupported_op"),
     }
 }
@@ -259,7 +257,6 @@ pub(super) struct SnapshotData {
 }
 
 pub(super) struct SnapshotOpts<'a> {
-    pub(super) allow_active_runs: bool,
     pub(super) pauses: Option<&'a HashMap<(String, Option<String>), LimitPause>>,
     pub(super) model_options: Option<&'a HashMap<String, ModelOptionInfo>>,
 }
@@ -267,7 +264,6 @@ pub(super) struct SnapshotOpts<'a> {
 impl<'a> SnapshotOpts<'a> {
     pub(super) fn offline() -> Self {
         Self {
-            allow_active_runs: false,
             pauses: None,
             model_options: None,
         }
@@ -505,8 +501,8 @@ pub(super) fn handle_create_opts(
 
     routines.push(stored);
 
-    // Pre-build the response snapshot before writing routines.json so any `needs_host`
-    // condition (host timezone, active runs, SQLite errors) fails closed with zero writes.
+    // Pre-build the response snapshot before writing routines.json so any
+    // prerequisite error (host timezone, SQLite) fails closed with zero writes.
     let snap =
         build_snapshot_with_loaded_opts(profile, &routines, &agents, &projects, now, tz, opts)?;
     let projected = snap
@@ -720,8 +716,8 @@ pub(super) fn apply_routine_changes_opts(
         validate_schedule(effective_schedule, now, tz)?;
     }
 
-    // If lowering keptRunSessions would require deleting existing run sessions, delegate to Node
-    // in offline mode, or report the new kept target to the connected-host caller for trimming.
+    // If lowering keptRunSessions would require deleting existing run sessions, report the
+    // new kept target to the broker caller for trimming, or refuse in direct offline mode.
     let mut trim_kept_target: Option<usize> = None;
     if let Some(new_kept) = new_kept_sessions {
         let keeps_fewer = prev.keep_all_run_sessions || new_kept < prev.kept_run_sessions;
@@ -729,7 +725,7 @@ pub(super) fn apply_routine_changes_opts(
             if allow_trim_return {
                 trim_kept_target = Some(new_kept.max(0) as usize);
             } else if count_existing_run_sessions(profile, routine_id)? > new_kept as usize {
-                return Err(NEEDS_HOST);
+                return Err("conflict");
             }
         }
     }
@@ -880,8 +876,8 @@ pub(super) fn apply_routine_changes_opts(
 
     routines[idx] = next;
 
-    // Pre-build the response snapshot before writing routines.json so any `needs_host`
-    // condition fails closed without mutating disk.
+    // Pre-build the response snapshot before writing routines.json so any
+    // error fails closed without mutating disk.
     let snap =
         build_snapshot_with_loaded_opts(profile, &routines, &agents, &projects, now, tz, opts)?;
     let projected = snap
@@ -929,16 +925,16 @@ fn handle_delete(
         return Err("not_found");
     };
 
-    // Delegate to Node if there is any active run or any existing run session to clean up.
-    if has_active_runs_in_db(profile, Some(&routine_id))?
-        || count_existing_run_sessions(profile, &routine_id)? > 0
-    {
-        return Err(NEEDS_HOST);
+    // Refuse direct offline deletion when this routine has an active run or live sessions to clean up.
+    if has_active_runs_in_db(profile, Some(&routine_id))? {
+        return Err("session_busy");
+    }
+    if count_existing_run_sessions(profile, &routine_id)? > 0 {
+        return Err("conflict");
     }
 
     // Pre-build the post-delete snapshot before committing any SQLite or file writes so
-    // any `needs_host` condition (host timezone, active runs on other routines, corrupt
-    // state) fails closed with zero side effects.
+    // any error (host timezone, corrupt state) fails closed with zero side effects.
     routines.remove(idx);
     let snap = build_snapshot(profile, &routines, now, tz)?;
 
@@ -976,22 +972,59 @@ fn handle_run_now(
     if !routines.iter().any(|r| r.id == routine_id) {
         return Err("not_found");
     }
-    // Starting an agent run requires the live Node host.
-    Err(NEEDS_HOST)
+    // Starting an agent run requires the broker's execution path (`service_with_host`).
+    Err("unsupported_op")
 }
 
 fn handle_cancel_run(
     profile: &Path,
     obj: &Map<String, Value>,
+    now: i64,
+    tz: &TzResolver,
 ) -> Result<(Value, Vec<Value>), &'static str> {
     check_allowed_keys(obj, CANCEL_RUN_KEYS)?;
     let routine_id = parse_routine_id(obj.get("routineId").ok_or("invalid_request")?)?;
-    let _run_id = parse_entry_id(obj.get("runId").ok_or("invalid_request")?)?;
+    let run_id = parse_entry_id(obj.get("runId").ok_or("invalid_request")?)?;
     let routines = load_routines_file(profile)?;
     if !routines.iter().any(|r| r.id == routine_id) {
         return Err("not_found");
     }
-    Err(NEEDS_HOST)
+    let Some(conn) = open_threads_readonly(profile)? else {
+        return Err("not_found");
+    };
+    if !sqlite_table_exists(&conn, "routine_runs")? {
+        return Err("not_found");
+    }
+    let Some(run) = super::runs_db::get_run_by_id(&conn, &run_id)? else {
+        return Err("not_found");
+    };
+    if run.routine_id != routine_id || !run.is_active() {
+        return Err("not_found");
+    }
+    if run.status == "queued" || (run.status == "starting" && run.session_id.is_none()) {
+        drop(conn);
+        let res = super::dispatch::cancel_run_with_tz(profile, &routine_id, &run_id, now, tz)?;
+        return Ok((res.response, res.notifications));
+    }
+    Err("session_busy")
+}
+
+fn handle_count_removed(
+    profile: &Path,
+    obj: &Map<String, Value>,
+) -> Result<(Value, Vec<Value>), &'static str> {
+    check_allowed_keys(obj, COUNT_REMOVED_KEYS)?;
+    let routine_id = parse_routine_id(obj.get("routineId").ok_or("invalid_request")?)?;
+    let kept = parse_kept_run_sessions_field(obj.get("keptRunSessions").ok_or("invalid_request")?)?;
+    let count = super::dispatch::count_removed_run_sessions(profile, &routine_id, kept)?;
+    Ok((
+        json!({
+            "action": "countRemoved",
+            "routineId": routine_id,
+            "count": count,
+        }),
+        Vec::new(),
+    ))
 }
 
 fn handle_mark_seen(
@@ -1143,7 +1176,7 @@ pub(super) fn handle_read_run_session(
             |row| row.get(0),
         )
         .optional()
-        .map_err(|_| NEEDS_HOST)?;
+        .map_err(|_| "request_failed")?;
     if owns_session.is_none() {
         return Err("not_found");
     }
@@ -1184,22 +1217,12 @@ fn handle_answer_change(obj: &Map<String, Value>) -> Result<(Value, Vec<Value>),
     if decision != "confirm" && decision != "decline" {
         return Err("invalid_request");
     }
-    Err(NEEDS_HOST)
+    Err("operation_restricted")
 }
 
 // ---------------------------------------------------------------------------
 // Snapshot & projection builders
 // ---------------------------------------------------------------------------
-
-pub(super) fn post_commit_err(err: &'static str) -> &'static str {
-    // Once a write has committed locally, never return `needs_host` or the broker
-    // would start the sidecar and replay the mutation a second time.
-    if err == NEEDS_HOST {
-        "request_failed"
-    } else {
-        err
-    }
-}
 
 fn build_snapshot(
     profile: &Path,
@@ -1250,14 +1273,6 @@ pub(super) fn build_snapshot_from_conn_opts(
         Some(conn) => sqlite_table_exists(conn, "routine_runs")?,
         None => false,
     };
-    // In offline mode, active routine runs require Node reconciliation; fail closed.
-    if !opts.allow_active_runs
-        && let Some(conn) = threads
-        && has_runs_table
-        && has_active_runs_in_conn(conn, None)?
-    {
-        return Err(NEEDS_HOST);
-    }
 
     let project_names: HashMap<&str, &str> = projects
         .iter()
@@ -1519,23 +1534,23 @@ pub(super) fn load_routines_file(profile: &Path) -> Result<Vec<StoredRoutine>, &
         return Ok(Vec::new());
     };
     let Some(obj) = val.as_object() else {
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     };
     let version = obj
         .get("version")
         .and_then(Value::as_i64)
-        .ok_or(NEEDS_HOST)?;
+        .ok_or("request_failed")?;
     if !(1..=ROUTINES_VERSION).contains(&version) {
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     }
     let arr = obj
         .get("routines")
         .and_then(Value::as_array)
-        .ok_or(NEEDS_HOST)?;
+        .ok_or("request_failed")?;
 
     let mut out = Vec::with_capacity(arr.len());
     for raw_item in arr {
-        out.push(parse_stored_routine(raw_item).ok_or(NEEDS_HOST)?);
+        out.push(parse_stored_routine(raw_item).ok_or("request_failed")?);
     }
     Ok(out)
 }
@@ -1708,32 +1723,32 @@ pub(super) fn load_projects(profile: &Path) -> Result<Vec<WireProject>, &'static
         return Ok(Vec::new());
     };
     let Some(obj) = val.as_object() else {
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     };
     let version = obj
         .get("version")
         .and_then(Value::as_i64)
-        .ok_or(NEEDS_HOST)?;
+        .ok_or("request_failed")?;
     if !(1..=PROJECTS_VERSION).contains(&version) {
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     }
     let arr = obj
         .get("projects")
         .and_then(Value::as_array)
-        .ok_or(NEEDS_HOST)?;
+        .ok_or("request_failed")?;
     let mut out = Vec::with_capacity(arr.len());
     for item in arr {
         let Some(rec) = item.as_object() else {
-            return Err(NEEDS_HOST);
+            return Err("request_failed");
         };
         if rec.get("archivedAt").is_some_and(|v| !v.is_null()) {
             continue;
         }
         let Some(p) = rec.get("path").and_then(Value::as_str) else {
-            return Err(NEEDS_HOST);
+            return Err("request_failed");
         };
         if p.is_empty() || has_control_chars(p) {
-            return Err(NEEDS_HOST);
+            return Err("request_failed");
         }
         let name = rec
             .get("name")
@@ -1788,7 +1803,7 @@ pub(super) fn load_routine_agents(profile: &Path) -> Result<Vec<WireAgent>, &'st
 
     let frame = crate::desktop::agents::agents(profile, &input)?;
     let Some(arr) = frame.get("agents").and_then(Value::as_array) else {
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     };
     let mut out = Vec::with_capacity(arr.len());
     for item in arr {
@@ -1841,8 +1856,8 @@ pub(super) fn has_active_runs_in_conn(
                     "SELECT 1 FROM routine_runs \
                      WHERE routine_id = ?1 AND status IN ('queued', 'starting', 'running', 'waiting') LIMIT 1",
                 )
-                .map_err(|_| NEEDS_HOST)?;
-            stmt.exists([rid]).map_err(|_| NEEDS_HOST)?
+                .map_err(|_| "request_failed")?;
+            stmt.exists([rid]).map_err(|_| "request_failed")?
         }
         None => {
             let mut stmt = conn
@@ -1850,8 +1865,8 @@ pub(super) fn has_active_runs_in_conn(
                     "SELECT 1 FROM routine_runs \
                      WHERE status IN ('queued', 'starting', 'running', 'waiting') LIMIT 1",
                 )
-                .map_err(|_| NEEDS_HOST)?;
-            stmt.exists([]).map_err(|_| NEEDS_HOST)?
+                .map_err(|_| "request_failed")?;
+            stmt.exists([]).map_err(|_| "request_failed")?
         }
     };
     Ok(found)
@@ -1876,13 +1891,13 @@ fn count_existing_run_sessions(profile: &Path, routine_id: &str) -> Result<usize
         .prepare(
             "SELECT session_id FROM routine_runs WHERE routine_id = ?1 AND session_id IS NOT NULL",
         )
-        .map_err(|_| NEEDS_HOST)?;
+        .map_err(|_| "request_failed")?;
     let rows = stmt
         .query_map([routine_id], |row| row.get::<_, String>(0))
-        .map_err(|_| NEEDS_HOST)?;
+        .map_err(|_| "request_failed")?;
     let mut count = 0usize;
     for row in rows {
-        let sid = row.map_err(|_| NEEDS_HOST)?;
+        let sid = row.map_err(|_| "request_failed")?;
         if !sessions.file_exists || sessions.by_id.contains_key(&sid) {
             count += 1;
         }
@@ -1900,14 +1915,14 @@ pub(super) fn query_run_stats(
             [routine_id],
             |row| row.get(0),
         )
-        .map_err(|_| NEEDS_HOST)?;
+        .map_err(|_| "request_failed")?;
     let sessions: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM routine_runs WHERE routine_id = ?1 AND session_id IS NOT NULL",
             [routine_id],
             |row| row.get(0),
         )
-        .map_err(|_| NEEDS_HOST)?;
+        .map_err(|_| "request_failed")?;
     let unseen_failed: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM routine_runs \
@@ -1915,7 +1930,7 @@ pub(super) fn query_run_stats(
             [routine_id],
             |row| row.get(0),
         )
-        .map_err(|_| NEEDS_HOST)?;
+        .map_err(|_| "request_failed")?;
     let unseen_ended: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM routine_runs \
@@ -1924,7 +1939,7 @@ pub(super) fn query_run_stats(
             [routine_id],
             |row| row.get(0),
         )
-        .map_err(|_| NEEDS_HOST)?;
+        .map_err(|_| "request_failed")?;
     let last: Option<String> = conn
         .query_row(
             "SELECT json FROM routine_runs WHERE routine_id = ?1 ORDER BY seq DESC LIMIT 1",
@@ -1932,7 +1947,7 @@ pub(super) fn query_run_stats(
             |row| row.get(0),
         )
         .optional()
-        .map_err(|_| NEEDS_HOST)?;
+        .map_err(|_| "request_failed")?;
     let active: Option<String> = conn
         .query_row(
             "SELECT json FROM routine_runs \
@@ -1942,7 +1957,7 @@ pub(super) fn query_run_stats(
             |row| row.get(0),
         )
         .optional()
-        .map_err(|_| NEEDS_HOST)?;
+        .map_err(|_| "request_failed")?;
 
     Ok(RunStats {
         runs,
@@ -1972,16 +1987,16 @@ fn read_runs_page(
             "SELECT seq, json FROM routine_runs \
              WHERE routine_id = ?1 AND seq < ?2 ORDER BY seq DESC LIMIT ?3",
         )
-        .map_err(|_| NEEDS_HOST)?;
+        .map_err(|_| "request_failed")?;
     let rows = stmt
         .query_map(params![routine_id, upper, RUNS_PAGE_LIMIT + 1], |row| {
             Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
         })
-        .map_err(|_| NEEDS_HOST)?;
+        .map_err(|_| "request_failed")?;
 
     let mut collected = Vec::new();
     for row in rows {
-        collected.push(row.map_err(|_| NEEDS_HOST)?);
+        collected.push(row.map_err(|_| "request_failed")?);
     }
 
     let has_more = collected.len() > RUNS_PAGE_LIMIT as usize;
@@ -2040,10 +2055,7 @@ pub(super) fn mark_runs_seen_and_snapshot_opts(
 
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-        .map_err(|_| NEEDS_HOST)?;
-    if !opts.allow_active_runs && has_active_runs_in_conn(&tx, None)? {
-        return Err(NEEDS_HOST);
-    }
+        .map_err(|_| "request_failed")?;
 
     let mut to_update: Vec<(String, String)> = Vec::new();
     {
@@ -2053,15 +2065,15 @@ pub(super) fn mark_runs_seen_and_snapshot_opts(
                  WHERE routine_id = ?1 AND json_extract(json, '$.seen') = 0 \
                  AND status IN ('succeeded', 'failed', 'timed_out', 'cancelled', 'interrupted')",
             )
-            .map_err(|_| NEEDS_HOST)?;
+            .map_err(|_| "request_failed")?;
         for &rid in routine_ids {
             let rows = select_stmt
                 .query_map([rid], |row| {
                     Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
                 })
-                .map_err(|_| NEEDS_HOST)?;
+                .map_err(|_| "request_failed")?;
             for row in rows {
-                let (run_id, raw_json) = row.map_err(|_| NEEDS_HOST)?;
+                let (run_id, raw_json) = row.map_err(|_| "request_failed")?;
                 let Ok(mut val) = serde_json::from_str::<Value>(&raw_json) else {
                     continue;
                 };
@@ -2080,7 +2092,7 @@ pub(super) fn mark_runs_seen_and_snapshot_opts(
     if updated_any {
         let mut update_stmt = tx
             .prepare("UPDATE routine_runs SET json = ?1 WHERE run_id = ?2")
-            .map_err(|_| NEEDS_HOST)?;
+            .map_err(|_| "request_failed")?;
         for (run_id, updated) in to_update {
             update_stmt
                 .execute(params![updated, run_id])
@@ -2089,11 +2101,11 @@ pub(super) fn mark_runs_seen_and_snapshot_opts(
     }
 
     // Build the post-update snapshot inside the transaction before committing so any
-    // `needs_host` error rolls back SQLite writes cleanly with zero side effects.
+    // error rolls back SQLite writes cleanly with zero side effects.
     let snap =
         build_snapshot_from_conn_opts(Some(&tx), routines, &agents, &projects, now, tz, opts)?;
     if updated_any {
-        tx.commit().map_err(|_| post_commit_err(NEEDS_HOST))?;
+        tx.commit().map_err(|_| "request_failed")?;
     }
     Ok(snap)
 }
@@ -2111,29 +2123,26 @@ pub(super) fn delete_routine_and_save(
     }
     let has_rows: bool = conn
         .prepare("SELECT 1 FROM routine_runs WHERE routine_id = ?1 LIMIT 1")
-        .map_err(|_| NEEDS_HOST)?
+        .map_err(|_| "request_failed")?
         .exists([routine_id])
-        .map_err(|_| NEEDS_HOST)?;
+        .map_err(|_| "request_failed")?;
     if !has_rows {
         return save_routines_file(profile, routines);
     }
 
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-        .map_err(|_| NEEDS_HOST)?;
-    if has_active_runs_in_conn(&tx, None)? {
-        return Err(NEEDS_HOST);
+        .map_err(|_| "request_failed")?;
+    if has_active_runs_in_conn(&tx, Some(routine_id))? {
+        return Err("session_busy");
     }
     tx.execute(
         "DELETE FROM routine_runs WHERE routine_id = ?1",
         [routine_id],
     )
     .map_err(|_| "request_failed")?;
-    // Persist routines.json before committing the SQLite transaction so any pre-write
-    // error (including `needs_host`) rolls back SQLite cleanly.
     save_routines_file(profile, routines)?;
-    // Once routines.json is persisted on disk, never return `needs_host`.
-    tx.commit().map_err(|_| post_commit_err(NEEDS_HOST))?;
+    tx.commit().map_err(|_| "request_failed")?;
     Ok(())
 }
 
@@ -2152,7 +2161,7 @@ fn read_run_session_entries(
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
         )
         .optional()
-        .map_err(|_| NEEDS_HOST)?;
+        .map_err(|_| "request_failed")?;
     let Some((agent_id, acp_session_id)) = head else {
         return Ok((0, Vec::new()));
     };
@@ -2160,7 +2169,7 @@ fn read_run_session_entries(
         && (info.agent_id.as_deref() != Some(agent_id.as_str())
             || info.acp_session_id.as_deref() != Some(acp_session_id.as_str()))
     {
-        return Err(NEEDS_HOST);
+        return Ok((0, Vec::new()));
     }
 
     let total: i64 = conn
@@ -2169,7 +2178,7 @@ fn read_run_session_entries(
             [session_id],
             |row| row.get(0),
         )
-        .map_err(|_| NEEDS_HOST)?;
+        .map_err(|_| "request_failed")?;
 
     let has_zstd = sqlite_column_exists(conn, "entries", "json_zstd")?;
     let sql = if has_zstd {
@@ -2177,11 +2186,12 @@ fn read_run_session_entries(
     } else {
         "SELECT json FROM entries WHERE session_id = ?1 ORDER BY pos DESC LIMIT 60"
     };
-    let mut stmt = conn.prepare(sql).map_err(|_| NEEDS_HOST)?;
-    let mut rows = stmt.query([session_id]).map_err(|_| NEEDS_HOST)?;
+    let mut stmt = conn.prepare(sql).map_err(|_| "request_failed")?;
+    let mut rows = stmt.query([session_id]).map_err(|_| "request_failed")?;
     let mut raw_entries = Vec::new();
-    while let Some(row) = rows.next().map_err(|_| NEEDS_HOST)? {
-        let raw = super::super::entries::read_column(row, 0, has_zstd)?;
+    while let Some(row) = rows.next().map_err(|_| "request_failed")? {
+        let raw =
+            super::super::entries::read_column(row, 0, has_zstd).map_err(|_| "request_failed")?;
         if let Some(parsed) = decode_entry_json(&raw)? {
             raw_entries.push(parsed);
         }
@@ -2836,13 +2846,6 @@ mod tests {
     }
 
     #[test]
-    fn post_commit_err_never_returns_needs_host() {
-        assert_eq!(post_commit_err(NEEDS_HOST), "request_failed");
-        assert_eq!(post_commit_err("request_failed"), "request_failed");
-        assert_eq!(post_commit_err("not_found"), "not_found");
-    }
-
-    #[test]
     fn unnamed_host_timezone_fails_before_any_write_or_delete() {
         // 1. create (both `every` and explicit-timeZone `once`) must not create routines.json.
         let p_create = TempProfile::new("unnamed-tz-create");
@@ -2868,7 +2871,7 @@ mod tests {
                 NOW,
                 &fixed_tz
             ),
-            Err(NEEDS_HOST)
+            Err("request_failed")
         );
         assert!(!p_create.path().join("state/routines.json").exists());
 
@@ -2892,7 +2895,7 @@ mod tests {
                 NOW,
                 &fixed_tz
             ),
-            Err(NEEDS_HOST)
+            Err("request_failed")
         );
         assert!(!p_create.path().join("state/routines.json").exists());
 
@@ -2920,7 +2923,7 @@ mod tests {
                 NOW,
                 &fixed_tz
             ),
-            Err(NEEDS_HOST)
+            Err("request_failed")
         );
         assert_eq!(p.read_json("state/routines.json"), initial_routines);
 
@@ -2935,7 +2938,7 @@ mod tests {
                 NOW,
                 &fixed_tz
             ),
-            Err(NEEDS_HOST)
+            Err("request_failed")
         );
         assert_eq!(p.read_json("state/routines.json"), initial_routines);
 
@@ -2946,7 +2949,7 @@ mod tests {
                 NOW,
                 &fixed_tz
             ),
-            Err(NEEDS_HOST)
+            Err("request_failed")
         );
         assert_eq!(run_count_and_seen(&p, "run-1"), (1, Some(false)));
 
@@ -2957,7 +2960,7 @@ mod tests {
                 NOW,
                 &fixed_tz
             ),
-            Err(NEEDS_HOST)
+            Err("request_failed")
         );
         assert_eq!(run_count_and_seen(&p, "run-1"), (1, Some(false)));
 
@@ -2972,14 +2975,14 @@ mod tests {
                 NOW,
                 &fixed_tz
             ),
-            Err(NEEDS_HOST)
+            Err("request_failed")
         );
         assert_eq!(p.read_json("state/routines.json"), initial_routines);
         assert_eq!(run_count_and_seen(&p, "run-1"), (1, Some(false)));
     }
 
     #[test]
-    fn active_run_on_another_routine_blocks_writes_before_commit() {
+    fn active_run_only_blocks_deleting_its_own_routine() {
         let p = TempProfile::new("other-active-run");
         let rid_a = "r-aaaaaaaaaaaa";
         let rid_b = "r-bbbbbbbbbbbb";
@@ -2999,97 +3002,60 @@ mod tests {
 
         let utc = TzResolver::utc();
 
-        assert_eq!(
-            handle_with_tz(
-                p.path(),
-                &json!({
-                    "action": "create",
-                    "draft": {
-                        "name": "Routine C",
-                        "prompt": "Ping",
-                        "agentId": "codex",
-                        "projectPath": null,
-                        "schedule": { "kind": "every", "minutes": 15, "from": NOW },
-                        "scope": { "level": "read", "web": false },
-                        "timeLimitMinutes": 15,
-                        "keptRunSessions": 10,
-                        "options": []
-                    }
-                }),
-                NOW,
-                &utc
-            ),
-            Err(NEEDS_HOST)
-        );
-        assert_eq!(p.read_json("state/routines.json"), initial_routines);
-
-        assert_eq!(
-            handle_with_tz(
-                p.path(),
-                &json!({
-                    "action": "update",
-                    "routineId": rid_a,
-                    "changes": { "name": "Mutated A" }
-                }),
-                NOW,
-                &utc
-            ),
-            Err(NEEDS_HOST)
-        );
-        assert_eq!(p.read_json("state/routines.json"), initial_routines);
-
-        assert_eq!(
-            handle_with_tz(
-                p.path(),
-                &json!({
-                    "action": "toggle",
-                    "routineId": rid_a,
-                    "enabled": false
-                }),
-                NOW,
-                &utc
-            ),
-            Err(NEEDS_HOST)
-        );
-        assert_eq!(p.read_json("state/routines.json"), initial_routines);
-
-        assert_eq!(
-            handle_with_tz(
-                p.path(),
-                &json!({ "action": "markSeen", "routineId": rid_a }),
-                NOW,
-                &utc
-            ),
-            Err(NEEDS_HOST)
-        );
-        assert_eq!(run_count_and_seen(&p, "run-a1"), (2, Some(false)));
-
-        assert_eq!(
-            handle_with_tz(
-                p.path(),
-                &json!({ "action": "markAllSeen", "routineIds": [rid_a] }),
-                NOW,
-                &utc
-            ),
-            Err(NEEDS_HOST)
-        );
-        assert_eq!(run_count_and_seen(&p, "run-a1"), (2, Some(false)));
-
+        // Deleting Routine B while it has an active run fails closed with session_busy.
         assert_eq!(
             handle_with_tz(
                 p.path(),
                 &json!({
                     "action": "delete",
-                    "routineId": rid_a,
+                    "routineId": rid_b,
                     "confirmed": true
                 }),
                 NOW,
                 &utc
             ),
-            Err(NEEDS_HOST)
+            Err("session_busy")
         );
         assert_eq!(p.read_json("state/routines.json"), initial_routines);
-        assert_eq!(run_count_and_seen(&p, "run-a1"), (2, Some(false)));
+
+        // Mutations on unrelated Routine A succeed cleanly alongside Routine B's active run.
+        let (updated, _) = handle_with_tz(
+            p.path(),
+            &json!({
+                "action": "update",
+                "routineId": rid_a,
+                "changes": { "name": "Updated A" }
+            }),
+            NOW,
+            &utc,
+        )
+        .unwrap();
+        assert_eq!(updated["routine"]["name"], "Updated A");
+
+        let (seen, _) = handle_with_tz(
+            p.path(),
+            &json!({ "action": "markSeen", "routineId": rid_a }),
+            NOW,
+            &utc,
+        )
+        .unwrap();
+        assert_eq!(seen["routines"][0]["unseen"]["failed"], 0);
+        assert_eq!(run_count_and_seen(&p, "run-a1"), (2, Some(true)));
+
+        let (deleted, _) = handle_with_tz(
+            p.path(),
+            &json!({
+                "action": "delete",
+                "routineId": rid_a,
+                "confirmed": true
+            }),
+            NOW,
+            &utc,
+        )
+        .unwrap();
+        assert_eq!(deleted["routines"].as_array().unwrap().len(), 1);
+        assert_eq!(deleted["routines"][0]["id"], rid_b);
+        assert_eq!(deleted["routines"][0]["activeRun"]["id"], "run-b1");
     }
 
     #[test]
@@ -3116,7 +3082,7 @@ mod tests {
                 NOW,
                 &utc
             ),
-            Err(NEEDS_HOST)
+            Err("request_failed")
         );
         assert_eq!(run_count_and_seen(&p, "run-s19"), (1, Some(false)));
 
@@ -3127,7 +3093,7 @@ mod tests {
                 NOW,
                 &utc
             ),
-            Err(NEEDS_HOST)
+            Err("request_failed")
         );
         assert_eq!(run_count_and_seen(&p, "run-s19"), (1, Some(false)));
 
@@ -3142,7 +3108,7 @@ mod tests {
                 NOW,
                 &utc
             ),
-            Err(NEEDS_HOST)
+            Err("request_failed")
         );
         assert_eq!(p.read_json("state/routines.json"), initial_routines);
         assert_eq!(run_count_and_seen(&p, "run-s19"), (1, Some(false)));

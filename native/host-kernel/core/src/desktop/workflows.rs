@@ -1,24 +1,25 @@
 //! Local desktop workflows service (`workflows` and `settings` workflow actions).
 //!
-//! Runs synchronously on the broker host thread without starting Node.js for
-//! local workflow settings (`workflowSettings` / `updateWorkflowSettings`),
-//! library reads (`list`, `read`, `validate`), local workflow management
-//! (`add` file, `save`, `approve`, `keepMine`, `undoApprove`, `remove`,
-//! `setEnabled`, `pin`), local role validation (`checkRoles`), and stored
-//! suggestion reads (`suggestions`, `suggestionFile`).
+//! Runs synchronously on the broker host thread for local workflow settings
+//! (`workflowSettings` / `updateWorkflowSettings`), library reads (`list`,
+//! `read`, `validate`, `options`), AST editing (`editAst`), local and remote
+//! workflow management (`add`, `save`, `duplicate`, `update`, `approve`,
+//! `keepMine`, `undoApprove`, `remove`, `setEnabled`, `pin`), local role
+//! validation (`checkRoles`), community workflow preview/install
+//! (`communityWorkflow`, `addCommunityWorkflow`), and suggestion handling
+//! (`suggestions`, `suggestionFile`, `answerSuggestion`).
 //!
 //! Preserves exact on-disk schemas (`state/workflows.json`,
 //! `state/workflow-suggestions.json`, `workflows/`, `workflow-approved/`,
 //! `workflows/.pending/`, `workflow-replaced/`, `workflow-cards/`), SHA-256
 //! approval binding, backup/undo receipts, and credential-free wire projection.
-//! Network downloads, AI planning, live agent probes/task runs, remote role
-//! checks, lossless AST editing, and marketplace cloud calls fail closed with
-//! `Err("needs_host")` before any mutation.
 
+mod ast;
 mod diff;
 pub mod execution;
 mod format;
 mod project;
+mod remote;
 mod settings;
 mod state;
 mod suggestions;
@@ -36,6 +37,7 @@ use serde_json::{Map, Value, json};
 
 use crate::desktop::agents::catalog::{harness_of, is_agent_id};
 
+use self::ast::{build_copy_name, handle_edit_ast, patch_workflow_name};
 use self::diff::build_review_summary;
 use self::format::{
     DEFAULT_WORKFLOW_YAML, MAX_WORKFLOW_DURATION_MINUTES, MAX_WORKFLOW_ROUNDS, Workflow,
@@ -43,18 +45,21 @@ use self::format::{
 };
 use self::project::{
     EFFORT_MAX, EvaluatedEntry, FILE_NAME_MAX, LISTING_ID_MAX, MAX_DISPLAY_CHARS,
-    MAX_PROBLEM_MSG_CHARS, PendingSummaryData, STEP_ID_MAX, URL_MAX, edited_of,
+    MAX_PROBLEM_MSG_CHARS, PendingSummaryData, STEP_ID_MAX, TASK_TEXT_CHARS, URL_MAX, edited_of,
     evaluate_review_read, has_forbidden_control, has_forbidden_multiline, project_ast_view,
     project_pending_read, project_problems, project_steps, safe_display,
+};
+use self::remote::{
+    handle_add_community_workflow, handle_add_url, handle_community_workflow, handle_update,
 };
 use self::settings::handle_settings_action;
 use self::state::{
     AUTO_MODEL_ID_CHARS, KnownTools, LibraryRecord, MAX_LIBRARY, MAX_WORKFLOWS_JSON_BYTES,
-    NEEDS_HOST, REQUEST_FAILED, ReplacedState, STEP_HOST_CHARS, StepPick, WORKFLOW_FILE_BYTES,
-    WORKFLOW_ID_CHARS, WorkflowOrigin, WorkflowsFile, approved_file_of, drop_all_replaced_copies,
-    drop_replaced_copy, ensure_safe_dir, file_stem_id, is_regular_single_link_file,
-    is_symlink_or_reparse, is_valid_copy_id, is_valid_sha256, is_valid_workflow_id,
-    is_workflow_permission_mode, keep_replaced_copy, known_tools_from_raw,
+    OPERATION_RESTRICTED, REQUEST_FAILED, ReplacedState, STEP_HOST_CHARS, StepPick,
+    UNSUPPORTED_VERSION, WORKFLOW_FILE_BYTES, WORKFLOW_ID_CHARS, WorkflowOrigin, WorkflowsFile,
+    approved_file_of, drop_all_replaced_copies, drop_replaced_copy, ensure_safe_dir, file_stem_id,
+    is_regular_single_link_file, is_symlink_or_reparse, is_valid_copy_id, is_valid_sha256,
+    is_valid_workflow_id, is_workflow_permission_mode, keep_replaced_copy, known_tools_from_raw,
     list_workflow_file_names, load_workflows_file, matching_files_of, now_ms, pending_file_of,
     probe_safe_dir, prune_replaced_copies, put_back_replaced_copy, read_checked_file_bytes,
     read_replaced_state, read_verified_snapshot_text, remove_file_if_exists, replaced_copy_matches,
@@ -62,7 +67,9 @@ use self::state::{
     validate_profile_root, validate_raw_settings, workflow_slug, workflows_dir, write_atomic_bytes,
     write_new_exclusive,
 };
-use self::suggestions::{handle_suggestion_file, handle_suggestions, is_valid_suggestion_id};
+use self::suggestions::{
+    handle_answer_suggestion, handle_suggestion_file, handle_suggestions, is_valid_suggestion_id,
+};
 
 const COPY_ID_MAX: usize = 64;
 const PLAN_ID_MAX: usize = 128;
@@ -103,13 +110,13 @@ pub fn service_with_events(
     match service {
         "settings" => {
             if !is_settings_action(action) {
-                return Err(NEEDS_HOST);
+                return Err("unsupported_op");
             }
             let reply = handle_settings_action(profile, raw, action, obj)?;
             Ok((reply, Vec::new()))
         }
         "workflows" => handle_workflows_service(profile, raw, action, obj, data),
-        _ => Err(NEEDS_HOST),
+        _ => Err("unsupported_op"),
     }
 }
 
@@ -158,9 +165,10 @@ fn handle_workflows_service(
                     if obj.contains_key("name") || obj.contains_key("text") {
                         return Err("unexpected_field");
                     }
-                    let _ = parse_http_url(obj.get("url"))?;
-                    // URL downloads require outbound HTTPS via the host.
-                    Err(NEEDS_HOST)
+                    let url = parse_http_url(obj.get("url"))?;
+                    validate_raw_settings(raw, true)?;
+                    let reply = handle_add_url(profile, raw, &url)?;
+                    Ok((reply, changed_events()))
                 }
                 "file" => {
                     if obj.contains_key("url") {
@@ -279,24 +287,29 @@ fn handle_workflows_service(
             let reply = handle_suggestion_file(profile, &id)?;
             Ok((reply, Vec::new()))
         }
-        // Genuinely host-dependent actions: validate basic envelope/keys where
-        // unambiguous and fail closed with `Err("needs_host")` before any side effect.
         "options" => {
             assert_allowed_keys(obj, &["action", "prepare"])?;
-            if let Some(prepare) = obj.get("prepare") {
-                let arr = prepare.as_array().ok_or("invalid_request")?;
+            let prepare = if let Some(prepare_val) = obj.get("prepare") {
+                let arr = prepare_val.as_array().ok_or("invalid_request")?;
                 if arr.is_empty() || arr.len() > 16 {
                     return Err("invalid_request");
                 }
                 let mut seen = HashSet::new();
+                let mut list = Vec::with_capacity(arr.len());
                 for item in arr {
                     let aid = parse_workflow_agent_id(Some(item))?;
-                    if !seen.insert(aid) {
+                    if !seen.insert(aid.clone()) {
                         return Err("invalid_request");
                     }
+                    list.push(aid);
                 }
-            }
-            Err(NEEDS_HOST)
+                Some(list)
+            } else {
+                None
+            };
+            validate_raw_settings(raw, false)?;
+            let reply = handle_options(profile, raw, prepare.as_deref())?;
+            Ok((reply, Vec::new()))
         }
         "editAst" => {
             assert_allowed_keys(
@@ -314,8 +327,8 @@ fn handle_workflows_service(
                     "metaPatch",
                 ],
             )?;
-            let _ = parse_yaml_text(obj.get("text"))?;
-            Err(NEEDS_HOST)
+            let reply = handle_edit_ast(obj)?;
+            Ok((reply, Vec::new()))
         }
         "plan" => {
             assert_allowed_keys(
@@ -332,30 +345,46 @@ fn handle_workflows_service(
                     "agentId",
                 ],
             )?;
-            if let Some(pid) = obj.get("planId") {
-                let _ = parse_plan_id(Some(pid))?;
-            }
-            Err(NEEDS_HOST)
+            validate_plan_request(profile, raw, obj)?;
+            // AI workflow planning requires a broker-managed LLM turn runner.
+            Err("unsupported_op")
         }
         "cancelPlan" => {
             assert_allowed_keys(obj, &["action", "planId"])?;
-            let _ = parse_plan_id(obj.get("planId"))?;
-            Err(NEEDS_HOST)
+            let plan_id = parse_plan_id(obj.get("planId"))?;
+            Ok((
+                json!({
+                    "action": "cancelPlan",
+                    "planId": plan_id,
+                    "cancelled": false,
+                }),
+                Vec::new(),
+            ))
         }
         "update" => {
             assert_allowed_keys(obj, &["action", "workflowId"])?;
-            let _ = parse_workflow_id(obj.get("workflowId"))?;
-            Err(NEEDS_HOST)
+            let workflow_id = parse_workflow_id(obj.get("workflowId"))?;
+            validate_raw_settings(raw, true)?;
+            let (reply, changed) = handle_update(profile, raw, &workflow_id)?;
+            Ok((
+                reply,
+                if changed {
+                    changed_events()
+                } else {
+                    Vec::new()
+                },
+            ))
         }
         "duplicate" => {
             assert_allowed_keys(obj, &["action", "workflowId", "approve"])?;
-            let _ = parse_workflow_id(obj.get("workflowId"))?;
-            if let Some(a) = obj.get("approve")
-                && !a.is_boolean()
-            {
-                return Err("invalid_request");
-            }
-            Err(NEEDS_HOST)
+            let workflow_id = parse_workflow_id(obj.get("workflowId"))?;
+            let approve = match obj.get("approve") {
+                None => true,
+                Some(v) => v.as_bool().ok_or("invalid_request")?,
+            };
+            validate_raw_settings(raw, true)?;
+            let reply = handle_duplicate(profile, raw, &workflow_id, approve)?;
+            Ok((reply, changed_events()))
         }
         "checkRoles" => {
             let reply = execution::check_roles(profile, raw, data)?;
@@ -401,7 +430,8 @@ fn handle_workflows_service(
             if let Some(m) = obj.get("maxDurationMinutes") {
                 validate_optional_cap(m, MAX_WORKFLOW_DURATION_MINUTES)?;
             }
-            Err(NEEDS_HOST)
+            // Task execution must go through `workflows::execution` and the broker turn runner.
+            Err(OPERATION_RESTRICTED)
         }
         "answerSuggestion" => {
             assert_allowed_keys(
@@ -423,28 +453,42 @@ fn handle_workflows_service(
                     "language",
                 ],
             )?;
-            let _ = parse_suggestion_id(obj.get("id"))?;
-            Err(NEEDS_HOST)
+            let id = parse_suggestion_id(obj.get("id"))?;
+            validate_raw_settings(raw, true)?;
+            let (reply, mutated) =
+                handle_answer_suggestion(profile, raw, obj, &id, |wf_id, hash| {
+                    is_library_workflow_usable(profile, raw, wf_id, hash)
+                })?;
+            Ok((
+                reply,
+                if mutated {
+                    changed_events()
+                } else {
+                    Vec::new()
+                },
+            ))
         }
         "communityWorkflow" => {
             assert_allowed_keys(obj, &["action", "id"])?;
-            let _ = parse_required_bounded_string(obj.get("id"), LISTING_ID_MAX)?;
-            Err(NEEDS_HOST)
+            let id = parse_required_bounded_string(obj.get("id"), LISTING_ID_MAX)?;
+            validate_raw_settings(raw, false)?;
+            let reply = handle_community_workflow(profile, raw, &id)?;
+            Ok((reply, Vec::new()))
         }
         "addCommunityWorkflow" => {
             assert_allowed_keys(obj, &["action", "id", "approve", "update"])?;
-            let _ = parse_required_bounded_string(obj.get("id"), LISTING_ID_MAX)?;
-            if let Some(a) = obj.get("approve")
-                && !a.is_boolean()
-            {
-                return Err("invalid_request");
-            }
-            if let Some(u) = obj.get("update")
-                && !u.is_boolean()
-            {
-                return Err("invalid_request");
-            }
-            Err(NEEDS_HOST)
+            let id = parse_required_bounded_string(obj.get("id"), LISTING_ID_MAX)?;
+            let approve = match obj.get("approve") {
+                None => false,
+                Some(v) => v.as_bool().ok_or("invalid_request")?,
+            };
+            let update = match obj.get("update") {
+                None => false,
+                Some(v) => v.as_bool().ok_or("invalid_request")?,
+            };
+            validate_raw_settings(raw, true)?;
+            let reply = handle_add_community_workflow(profile, raw, &id, approve, update)?;
+            Ok((reply, changed_events()))
         }
         _ => Err("unsupported_op"),
     }
@@ -720,7 +764,7 @@ fn read_one_workflow(
             }
         };
         if is_symlink_or_reparse(&meta) || !is_regular_single_link_file(&meta) {
-            return Err(NEEDS_HOST);
+            return Err(OPERATION_RESTRICTED);
         }
         let mtime_ms = meta
             .modified()
@@ -954,8 +998,7 @@ fn is_library_workflow_usable(
     Ok(entry.usable())
 }
 
-/// Refreshes the library snapshot after a committed write. Never propagates
-/// `Err("needs_host")` so a completed mutation is never replayed by the host.
+/// Refreshes the library snapshot after a committed write.
 fn refresh_after_mutation(profile: &Path, raw: &Value, target: &mut Map<String, Value>) {
     match fetch_library_snapshot(profile, raw) {
         Ok(snap) => {
@@ -1760,7 +1803,7 @@ fn check_agent_for_pin(profile: &Path, raw: &Value, agent_id: &str) -> Result<()
     let listed = agents_frame
         .get("agents")
         .and_then(Value::as_array)
-        .ok_or(NEEDS_HOST)?;
+        .ok_or(REQUEST_FAILED)?;
     let target = listed
         .iter()
         .find(|item| item.get("id").and_then(Value::as_str) == Some(agent_id))
@@ -1782,11 +1825,11 @@ fn check_agent_for_pin(profile: &Path, raw: &Value, agent_id: &str) -> Result<()
         if probe_safe_dir(&state_dir)? {
             let path = state_dir.join("agents.json");
             if let Some((bytes, _)) = read_checked_file_bytes(&path, MAX_WORKFLOWS_JSON_BYTES)? {
-                let text = String::from_utf8(bytes).map_err(|_| NEEDS_HOST)?;
+                let text = String::from_utf8(bytes).map_err(|_| REQUEST_FAILED)?;
                 let trimmed = text.strip_prefix('\u{feff}').unwrap_or(&text);
-                let root: Value = serde_json::from_str(trimmed).map_err(|_| NEEDS_HOST)?;
+                let root: Value = serde_json::from_str(trimmed).map_err(|_| REQUEST_FAILED)?;
                 if root.get("version").and_then(Value::as_u64) != Some(1) {
-                    return Err(NEEDS_HOST);
+                    return Err(UNSUPPORTED_VERSION);
                 }
                 if root
                     .get("agents")
@@ -1803,6 +1846,419 @@ fn check_agent_for_pin(profile: &Path, raw: &Value, agent_id: &str) -> Result<()
         }
     }
     Ok(())
+}
+
+fn validate_plan_request(
+    profile: &Path,
+    raw: &Value,
+    obj: &Map<String, Value>,
+) -> Result<(), &'static str> {
+    if let Some(pid) = obj.get("planId") {
+        let _ = parse_plan_id(Some(pid))?;
+    }
+    let prompt_raw = obj
+        .get("prompt")
+        .and_then(Value::as_str)
+        .ok_or("missing_text")?;
+    if has_forbidden_multiline(prompt_raw) {
+        return Err("invalid_request");
+    }
+    let prompt = prompt_raw.trim();
+    if prompt.is_empty() {
+        return Err("empty_text");
+    }
+    if utf16_len(prompt) > TASK_TEXT_CHARS {
+        return Err("text_too_long");
+    }
+    if let Some(yaml) = obj.get("currentYaml") {
+        let _ = parse_yaml_text(Some(yaml))?;
+    }
+    if let Some(history) = obj.get("history") {
+        let arr = history.as_array().ok_or("invalid_request")?;
+        if arr.len() > 16 {
+            return Err("invalid_request");
+        }
+        for item in arr {
+            let iobj = item.as_object().ok_or("invalid_request")?;
+            assert_allowed_keys(iobj, &["role", "text"])?;
+            if !matches!(
+                iobj.get("role").and_then(Value::as_str),
+                Some("user" | "assistant")
+            ) {
+                return Err("invalid_request");
+            }
+            let text = iobj
+                .get("text")
+                .and_then(Value::as_str)
+                .ok_or("invalid_request")?;
+            if has_forbidden_multiline(text) || utf16_len(text) > 8_000 {
+                return Err("invalid_request");
+            }
+        }
+    }
+    if let Some(prefs) = obj.get("prefs") {
+        let pobj = prefs.as_object().ok_or("invalid_request")?;
+        assert_allowed_keys(pobj, &["addReview", "allowParallel"])?;
+        if pobj.get("addReview").is_some_and(|v| !v.is_boolean())
+            || pobj.get("allowParallel").is_some_and(|v| !v.is_boolean())
+        {
+            return Err("invalid_request");
+        }
+    }
+    let _ = parse_optional_bounded_string(obj.get("language"), 32, false)?;
+    let _ = parse_optional_bounded_string(obj.get("projectPath"), 1024, true)?;
+    if let Some(aid_val) = obj.get("agentId").filter(|v| !v.is_null()) {
+        let aid = parse_workflow_agent_id(Some(aid_val))?;
+        check_agent_for_pin(profile, raw, &aid)?;
+    }
+    Ok(())
+}
+
+fn load_cached_options_state(
+    profile: &Path,
+) -> Result<HashMap<String, (bool, Vec<String>, HashMap<String, Vec<String>>)>, &'static str> {
+    let mut out = HashMap::new();
+    if !validate_profile_root(profile)? {
+        return Ok(out);
+    }
+    let state_dir = profile.join("state");
+    if !probe_safe_dir(&state_dir)? {
+        return Ok(out);
+    }
+    let path = state_dir.join("agent-options.json");
+    let Some((bytes, _)) = read_checked_file_bytes(&path, MAX_WORKFLOWS_JSON_BYTES)? else {
+        return Ok(out);
+    };
+    let Ok(text) = String::from_utf8(bytes) else {
+        return Ok(out);
+    };
+    let trimmed = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let Ok(root) = serde_json::from_str::<Value>(trimmed) else {
+        return Ok(out);
+    };
+    let Some(agents_map) = root.get("agents").and_then(Value::as_object) else {
+        return Ok(out);
+    };
+    for (aid, entry) in agents_map {
+        let Some(eobj) = entry.as_object() else {
+            continue;
+        };
+        let provisional = eobj
+            .get("provisional")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let mut agent_efforts = Vec::new();
+        if let Some(cfg) = eobj.get("config").and_then(Value::as_array) {
+            for opt in cfg {
+                let is_effort = matches!(
+                    opt.get("category").and_then(Value::as_str),
+                    Some("thought_level")
+                ) || matches!(
+                    opt.get("id").and_then(Value::as_str),
+                    Some("effort" | "thought_level" | "reasoning_effort")
+                );
+                if !is_effort {
+                    continue;
+                }
+                if let Some(choices) = opt.get("options").and_then(Value::as_array) {
+                    for c in choices {
+                        if let Some(v) = c
+                            .get("value")
+                            .and_then(Value::as_str)
+                            .map(|s| safe_display(s, EFFORT_MAX))
+                            .filter(|s| !s.is_empty())
+                            && !agent_efforts.contains(&v)
+                        {
+                            agent_efforts.push(v);
+                        }
+                    }
+                }
+            }
+        }
+        let mut model_efforts: HashMap<String, Vec<String>> = HashMap::new();
+        if let Some(levels) = eobj.get("levels").and_then(Value::as_object) {
+            for (model_id, opt) in levels {
+                let mut list = Vec::new();
+                if let Some(choices) = opt.get("options").and_then(Value::as_array) {
+                    for c in choices {
+                        if let Some(v) = c
+                            .get("value")
+                            .and_then(Value::as_str)
+                            .map(|s| safe_display(s, EFFORT_MAX))
+                            .filter(|s| !s.is_empty())
+                            && !list.contains(&v)
+                        {
+                            list.push(v);
+                        }
+                    }
+                }
+                if !list.is_empty() {
+                    model_efforts.insert(model_id.clone(), list);
+                }
+            }
+        }
+        out.insert(aid.clone(), (provisional, agent_efforts, model_efforts));
+    }
+    Ok(out)
+}
+
+fn load_wire_projects(profile: &Path) -> Result<Vec<Value>, &'static str> {
+    if !validate_profile_root(profile)? {
+        return Ok(Vec::new());
+    }
+    let state_dir = profile.join("state");
+    if !probe_safe_dir(&state_dir)? {
+        return Ok(Vec::new());
+    }
+    let path = state_dir.join("projects.json");
+    let Some((bytes, _)) = read_checked_file_bytes(&path, MAX_WORKFLOWS_JSON_BYTES)? else {
+        return Ok(Vec::new());
+    };
+    let text = String::from_utf8(bytes).map_err(|_| REQUEST_FAILED)?;
+    let trimmed = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let root: Value = serde_json::from_str(trimmed).map_err(|_| REQUEST_FAILED)?;
+    let obj = root.as_object().ok_or(REQUEST_FAILED)?;
+    if obj.get("version").and_then(Value::as_u64) != Some(1) {
+        return Err(UNSUPPORTED_VERSION);
+    }
+    let arr = obj
+        .get("projects")
+        .and_then(Value::as_array)
+        .ok_or(REQUEST_FAILED)?;
+    let mut projects = Vec::new();
+    for entry in arr {
+        let Some(rec) = entry.as_object() else {
+            continue;
+        };
+        if rec.get("archivedAt").is_some_and(|v| !v.is_null()) {
+            continue;
+        }
+        let Some(p) = rec
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let fallback_name = Path::new(p)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(p);
+        let name = rec
+            .get("name")
+            .and_then(Value::as_str)
+            .map(|s| safe_display(s, MAX_DISPLAY_CHARS))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| safe_display(fallback_name, MAX_DISPLAY_CHARS));
+        let missing = !Path::new(p).is_dir();
+        projects.push(json!({
+            "path": p,
+            "name": name,
+            "missing": missing,
+        }));
+    }
+    Ok(projects)
+}
+
+fn handle_options(
+    profile: &Path,
+    raw: &Value,
+    prepare: Option<&[String]>,
+) -> Result<Value, &'static str> {
+    let mut cached_opts = load_cached_options_state(profile)?;
+    let mut read_failed: HashSet<String> = HashSet::new();
+
+    if let Some(wanted) = prepare {
+        let mut refreshed_any = false;
+        for aid in wanted {
+            let needs_read = match cached_opts.get(aid) {
+                None => true,
+                Some((provisional, _, _)) => *provisional,
+            };
+            if needs_read {
+                match crate::desktop::agents::refresh(profile, raw, aid, None) {
+                    Ok(_) => refreshed_any = true,
+                    Err(_) => {
+                        read_failed.insert(aid.clone());
+                    }
+                }
+            }
+        }
+        if refreshed_any {
+            cached_opts = load_cached_options_state(profile)?;
+        }
+    }
+
+    let agents_frame = crate::desktop::agents::agents(profile, raw)?;
+    let raw_agents = agents_frame
+        .get("agents")
+        .and_then(Value::as_array)
+        .ok_or(REQUEST_FAILED)?;
+    let projects = load_wire_projects(profile)?;
+
+    let mut req = Map::new();
+    req.insert(
+        "action".into(),
+        Value::String("workflowSettings".to_owned()),
+    );
+    let wf_settings = handle_settings_action(profile, raw, "workflowSettings", &req).ok();
+    let mut allowed_map: HashMap<String, (bool, bool)> = HashMap::new();
+    if let Some(arr) = wf_settings
+        .as_ref()
+        .and_then(|s| s.get("agents"))
+        .and_then(Value::as_array)
+    {
+        for item in arr {
+            if let Some(aid) = item.get("agentId").and_then(Value::as_str) {
+                let allowed = item.get("allowed").and_then(Value::as_bool).unwrap_or(true);
+                let by_default = item
+                    .get("byDefault")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                allowed_map.insert(aid.to_owned(), (allowed, by_default));
+            }
+        }
+    }
+    let auto_model_pool = wf_settings
+        .as_ref()
+        .and_then(|s| s.get("autoModelPool"))
+        .cloned()
+        .unwrap_or(Value::Null);
+
+    let mut agents = Vec::new();
+    for item in raw_agents {
+        let Some(id) = item.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        if !is_agent_id(id) || id == "fake-agent" || harness_of(id) == "external" {
+            continue;
+        }
+        let harness_id = harness_of(id);
+        let name = item
+            .get("name")
+            .and_then(Value::as_str)
+            .map(|s| safe_display(s, MAX_DISPLAY_CHARS))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| id.to_owned());
+        let state = match item.get("state").and_then(Value::as_str) {
+            Some(s @ ("available" | "unchecked" | "missing" | "auth_required" | "unavailable")) => {
+                s
+            }
+            _ => "unavailable",
+        };
+        let (allowed_for_auto, by_default_for_auto) =
+            allowed_map.get(id).copied().unwrap_or((true, true));
+        let (needs_read, agent_efforts, model_efforts) = match cached_opts.get(id) {
+            None => (state != "auth_required", Vec::new(), HashMap::new()),
+            Some((provisional, effs, meffs)) => (
+                *provisional && state != "auth_required",
+                effs.clone(),
+                meffs.clone(),
+            ),
+        };
+        let default_model = item.get("model").and_then(Value::as_str);
+        let mut models = Vec::new();
+        if let Some(raw_models) = item.get("models").and_then(Value::as_array) {
+            for m in raw_models {
+                let Some(mid_raw) = m
+                    .get("value")
+                    .or_else(|| m.get("id"))
+                    .and_then(Value::as_str)
+                else {
+                    continue;
+                };
+                let mid = safe_display(mid_raw, AUTO_MODEL_ID_CHARS);
+                if mid.is_empty() {
+                    continue;
+                }
+                let mname = m
+                    .get("name")
+                    .or_else(|| m.get("label"))
+                    .and_then(Value::as_str)
+                    .map(|s| safe_display(s, MAX_DISPLAY_CHARS))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| mid.clone());
+                let efforts = model_efforts
+                    .get(mid_raw)
+                    .cloned()
+                    .or_else(|| (default_model == Some(mid_raw)).then(|| agent_efforts.clone()))
+                    .unwrap_or_default();
+                models.push(json!({
+                    "id": mid,
+                    "name": mname,
+                    "efforts": efforts,
+                }));
+            }
+        }
+        let mut agent_obj = Map::new();
+        agent_obj.insert("id".into(), Value::String(id.to_owned()));
+        agent_obj.insert("name".into(), Value::String(name));
+        agent_obj.insert("harnessId".into(), Value::String(harness_id.to_owned()));
+        agent_obj.insert("state".into(), Value::String(state.to_owned()));
+        agent_obj.insert("allowedForAuto".into(), Value::Bool(allowed_for_auto));
+        agent_obj.insert("byDefaultForAuto".into(), Value::Bool(by_default_for_auto));
+        agent_obj.insert("models".into(), Value::Array(models));
+        agent_obj.insert("efforts".into(), json!(agent_efforts));
+        agent_obj.insert("needsRead".into(), Value::Bool(needs_read));
+        if read_failed.contains(id) && needs_read {
+            agent_obj.insert("readFailed".into(), Value::Bool(true));
+        }
+        agents.push(Value::Object(agent_obj));
+    }
+
+    Ok(json!({
+        "action": "options",
+        "agents": agents,
+        "projects": projects,
+        "autoModelPool": auto_model_pool,
+    }))
+}
+
+fn handle_duplicate(
+    profile: &Path,
+    raw: &Value,
+    workflow_id: &str,
+    approve: bool,
+) -> Result<Value, &'static str> {
+    let read = read_one_workflow(profile, workflow_id, None)?;
+    let Some(source_text) = read.text else {
+        return Err("not_found");
+    };
+    if source_text.trim().is_empty()
+        || has_forbidden_multiline(&source_text)
+        || source_text.len() > WORKFLOW_FILE_BYTES
+    {
+        return Err("invalid_request");
+    }
+    let source_name = read
+        .workflow
+        .as_ref()
+        .map(|w| w.name.as_str())
+        .unwrap_or(workflow_id);
+    let copy_name = build_copy_name(source_name);
+    let copied_text = patch_workflow_name(&source_text, &copy_name)?;
+    let (saved, mutated) = handle_save(profile, raw, None, &copied_text, approve)?;
+    if !mutated || saved.get("saved") != Some(&Value::Bool(true)) {
+        return Err("invalid_request");
+    }
+    let mut out = Map::new();
+    out.insert("action".into(), Value::String("duplicate".to_owned()));
+    out.insert("workflow".into(), saved["workflow"].clone());
+    out.insert("text".into(), saved["text"].clone());
+    if let Some(refreshed) = saved.get("refreshed") {
+        out.insert("refreshed".into(), refreshed.clone());
+    }
+    if let Some(wfs) = saved.get("workflows") {
+        out.insert("workflows".into(), wfs.clone());
+    }
+    if let Some(dy) = saved.get("defaultYaml") {
+        out.insert("defaultYaml".into(), dy.clone());
+    }
+    if let Some(re) = saved.get("refreshError") {
+        out.insert("refreshError".into(), re.clone());
+    }
+    Ok(Value::Object(out))
 }
 
 fn handle_pin(

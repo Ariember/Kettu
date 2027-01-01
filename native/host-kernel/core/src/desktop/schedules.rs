@@ -1,17 +1,16 @@
 //! Pure-Rust local desktop services for `reminders` and `routines`.
 //!
-//! Runs synchronously on the broker host thread without starting Node.js,
-//! preserving exact on-disk compatibility with `<profile>/state/reminders.json`,
+//! Runs synchronously on the broker host thread, preserving exact on-disk
+//! compatibility with `<profile>/state/reminders.json`,
 //! `<profile>/state/routines.json`, and `<profile>/state/threads.db`.
 //!
-//! - Offline `service()` fails closed with `Err("needs_host")` whenever Node.js is
-//!   needed for agent execution, session cleanup, or live approval cards.
-//! - Connected-host entrypoints (`service_with_host`, `dispatch_due_routines`,
+//! - Direct `service()` handles local reminder and routine CRUD, snapshots,
+//!   unseen tracking, and queued-run cancellation.
+//! - Broker entrypoints (`service_with_host`, `dispatch_due_routines`,
 //!   `run_now`, `cancel_run`, `answer_routine_change`, `update_agent_limits`,
 //!   `finish_run`, etc.) own scheduling, persistence, pause/resume, missed-task
 //!   catch-up, one-time waits, and old-run cleanup natively, returning direct
-//!   `HostCommand` / `RoutineExecutionDispatch` values so actual agent execution
-//!   is dispatched once to the connected host.
+//!   `HostCommand` / `RoutineExecutionDispatch` values for live execution.
 
 mod delivery;
 pub mod dispatch;
@@ -55,8 +54,6 @@ pub use time_calc::{DstShift, Occurrences, ScheduledOccurrence};
 ///
 /// Returns `(response_data, notifications)` where `notifications` is the list of
 /// `token = 0` event `data` payloads to emit for the same `service`.
-/// Returns `Err("needs_host")` whenever Node.js is required for agent execution,
-/// unsupported timezone identifiers, schema migrations, or corrupt-file recovery.
 pub fn service(
     profile: &Path,
     service: &str,
@@ -67,7 +64,7 @@ pub fn service(
     match service {
         "reminders" => reminders::handle(profile, data, sessions, now),
         "routines" => routines::handle(profile, data, sessions, now),
-        _ => Err(storage::NEEDS_HOST),
+        _ => Err("unsupported_op"),
     }
 }
 
@@ -710,11 +707,11 @@ mod tests {
                 NOW,
                 &utc_tz()
             ),
-            Err("needs_host")
+            Err("request_failed")
         );
         assert_eq!(
             reminders::due_with_tz(p.path(), NOW, &utc_tz()),
-            Err("needs_host")
+            Err("request_failed")
         );
         // Corrupt file must remain untouched!
         assert_eq!(
@@ -832,7 +829,7 @@ mod tests {
             Ok(None)
         );
 
-        // runNow delegates to Node (agent execution).
+        // Direct offline service() does not launch agent turns; broker uses service_with_host.
         assert_eq!(
             routines::handle_with_tz(
                 p.path(),
@@ -840,7 +837,7 @@ mod tests {
                 NOW + 7000,
                 &utc_tz()
             ),
-            Err("needs_host")
+            Err("unsupported_op")
         );
 
         // Delete requires confirmed: true.
@@ -1001,7 +998,7 @@ mod tests {
         assert_eq!(seen_res["routines"][0]["unseen"]["ended"], 0);
         assert_eq!(seen_evs.len(), 1);
 
-        // Deleting a routine that still owns an existing session delegates to Node!
+        // Deleting a routine that still owns an existing session requires broker session cleanup.
         assert_eq!(
             routines::handle_with_tz(
                 p.path(),
@@ -1009,7 +1006,7 @@ mod tests {
                 NOW,
                 &utc_tz()
             ),
-            Err("needs_host")
+            Err("conflict")
         );
 
         // markAllSeen deduplicates and rejects unknown routineIds atomically.
@@ -1193,29 +1190,30 @@ mod tests {
             Ok(Some(NOW + 60 * MINUTE_MS))
         );
 
-        // Unsupported ECMA-402 numeric offset timeZone (`+08:00`) fails closed -> needs_host!
-        assert_eq!(
-            routines::handle_with_tz(
-                p.path(),
-                &json!({
-                    "action": "create",
-                    "draft": {
-                        "name": "Offset",
-                        "prompt": "Ping",
-                        "agentId": "codex",
-                        "projectPath": null,
-                        "schedule": { "kind": "weekly", "days": [1], "time": "09:00", "timeZone": "+08:00" },
-                        "scope": { "level": "read", "web": false },
-                        "timeLimitMinutes": 15,
-                        "keptRunSessions": 10,
-                        "options": []
-                    }
-                }),
-                NOW,
-                &utc_tz()
-            ),
-            Err("needs_host")
-        );
+        // ECMA-402 numeric offset timeZone (`+08:00`) is evaluated natively in Rust.
+        let (offset_created, _) = routines::handle_with_tz(
+            p.path(),
+            &json!({
+                "action": "create",
+                "draft": {
+                    "name": "Offset",
+                    "prompt": "Ping",
+                    "agentId": "codex",
+                    "projectPath": null,
+                    "schedule": { "kind": "weekly", "days": [1], "time": "21:00", "timeZone": "+08:00" },
+                    "scope": { "level": "read", "web": false },
+                    "timeLimitMinutes": 15,
+                    "keptRunSessions": 10,
+                    "options": []
+                }
+            }),
+            NOW,
+            &utc_tz(),
+        )
+        .unwrap();
+        // NOW is Monday 12:00 UTC = 20:00 +08:00, so Monday 21:00 +08:00 is NOW + 60m.
+        assert_eq!(offset_created["routine"]["nextRunAt"], NOW + 60 * MINUTE_MS);
+        assert_eq!(offset_created["routine"]["schedule"]["timeZone"], "+08:00");
 
         // Invalid timeZone strings (`local`, `Mars/Olympus`, `Etc/Unknown`, `Factory`, whitespace)
         // are rejected with invalid_request matching JS `isTimeZone`.
@@ -1371,17 +1369,17 @@ mod tests {
             "host timeZone must be a valid IANA zone, got {host_tz}"
         );
 
-        // Unnamed / fixed-offset / POSIX-only local timezone MUST fail closed with needs_host
+        // Unnamed / fixed-offset / POSIX-only local timezone MUST fail closed with request_failed
         // instead of faking `Etc/GMT-8` or `UTC`!
         let fixed_plus8 = TzResolver::from_zone(TimeZone::fixed(jiff::tz::offset(8)));
         assert_eq!(
             routines::handle_with_tz(p.path(), &json!({ "action": "list" }), NOW, &fixed_plus8),
-            Err("needs_host")
+            Err("request_failed")
         );
         let posix_only = TzResolver::from_zone(TimeZone::posix("EST5EDT,M3.2.0,M11.1.0").unwrap());
         assert_eq!(
             routines::handle_with_tz(p.path(), &json!({ "action": "list" }), NOW, &posix_only),
-            Err("needs_host")
+            Err("request_failed")
         );
 
         // 2. Asia/Shanghai once/weekly/cron schedule creation & exact UTC+8 computation.
@@ -1712,7 +1710,7 @@ mod tests {
                 &sessions,
                 NOW
             ),
-            Err("needs_host")
+            Err("unsupported_op")
         );
     }
 
@@ -2977,12 +2975,44 @@ mod tests {
         });
         p.write_json("state/routines.json", &initial);
 
-        // Missing threads.db when a run is due -> fails closed with needs_host BEFORE mutating checkedThrough.
+        // Corrupt / wrong-version threads.db when a run is due fails closed BEFORE mutating checkedThrough.
+        p.write("state/threads.db", "not-a-sqlite-database");
         assert_eq!(
             dispatch::dispatch_due_routines_with_tz(p.path(), NOW, &utc_tz()),
-            Err("needs_host")
+            Err("request_failed")
         );
         assert_eq!(p.read_json("state/routines.json"), initial);
+
+        // Missing threads.db (cold state) bootstraps threads.db cleanly and dispatches the due run.
+        fs::remove_file(p.path().join("state/threads.db")).unwrap();
+        let cold_tick = dispatch::dispatch_due_routines_with_tz(p.path(), NOW, &utc_tz()).unwrap();
+        assert_eq!(cold_tick.dispatches.len(), 1);
+        assert_eq!(cold_tick.dispatches[0].routine_id, rid);
+        assert!(p.path().join("state/threads.db").is_file());
+
+        // Missing threads.db on run lifecycle callbacks returns not_found (cold/missing state).
+        let cold_profile = TempProfile::new("native-cold-missing");
+        assert_eq!(
+            dispatch::finish_run_with_tz(
+                cold_profile.path(),
+                "run-000000000001",
+                RunCompletion {
+                    status: "failed".into(),
+                    ..RunCompletion::default()
+                },
+                NOW,
+                &utc_tz()
+            ),
+            Err("not_found")
+        );
+        assert_eq!(
+            dispatch::record_run_delivery(
+                cold_profile.path(),
+                "run-000000000001",
+                json!({ "state": "sent" })
+            ),
+            Ok(None)
+        );
 
         // Unnamed host timezone on answer_routine_change -> fails closed BEFORE mutating approval outcome.
         let _ = register_routine_approval(
@@ -3004,7 +3034,7 @@ mod tests {
                 NOW + MINUTE_MS,
                 &plus_two_tz(),
             ),
-            Err("needs_host")
+            Err("request_failed")
         );
         // Because the previous call had zero side effects, confirming with a valid IANA zone still succeeds!
         let ok = dispatch::answer_routine_change_with_tz(

@@ -10,10 +10,10 @@ use std::sync::{Mutex, OnceLock};
 use serde_json::{Map, Value, json};
 
 use super::storage::{
-    MAX_SMALL_JSON_BYTES, NEEDS_HOST, SessionsIndex, canonical_profile_key, check_allowed_keys,
-    cut_text, decode_entry_json, has_control_chars, has_forbidden_reminder_multiline,
-    is_js_whitespace, json_finite_i64, new_uuid_v4, open_threads_readonly, read_safe_json,
-    sqlite_column_exists, sqlite_table_exists, trim_js, utf16_len, write_json_atomic,
+    MAX_SMALL_JSON_BYTES, SessionsIndex, canonical_profile_key, check_allowed_keys, cut_text,
+    decode_entry_json, has_control_chars, has_forbidden_reminder_multiline, is_js_whitespace,
+    json_finite_i64, new_uuid_v4, open_threads_readonly, read_safe_json, sqlite_column_exists,
+    sqlite_table_exists, trim_js, utf16_len, write_json_atomic,
 };
 use super::time_calc::{TzResolver, parse_once_civil, resolve_local_wall_time, wall_of};
 
@@ -1274,19 +1274,19 @@ fn load_reminders_file(profile: &Path) -> Result<Option<Vec<SessionReminder>>, &
         return Ok(None);
     };
     let Some(obj) = val.as_object() else {
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     };
     let version = obj
         .get("version")
         .and_then(Value::as_i64)
-        .ok_or(NEEDS_HOST)?;
+        .ok_or("request_failed")?;
     if !(1..=REMINDERS_VERSION).contains(&version) {
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     }
     let arr = obj
         .get("reminders")
         .and_then(Value::as_array)
-        .ok_or(NEEDS_HOST)?;
+        .ok_or("request_failed")?;
     let mut out = Vec::with_capacity(arr.len());
     for raw in arr {
         if let Some(parsed) = parse_stored_reminder(raw) {
@@ -1527,12 +1527,12 @@ fn read_latest_turn_reply(
     let head: Option<(String, String)> = {
         let mut stmt = conn
             .prepare("SELECT agent_id, acp_session_id FROM threads WHERE session_id = ?1")
-            .map_err(|_| NEEDS_HOST)?;
-        let mut rows = stmt.query([session_id]).map_err(|_| NEEDS_HOST)?;
-        if let Some(row) = rows.next().map_err(|_| NEEDS_HOST)? {
+            .map_err(|_| "request_failed")?;
+        let mut rows = stmt.query([session_id]).map_err(|_| "request_failed")?;
+        if let Some(row) = rows.next().map_err(|_| "request_failed")? {
             Some((
-                row.get::<_, String>(0).map_err(|_| NEEDS_HOST)?,
-                row.get::<_, String>(1).map_err(|_| NEEDS_HOST)?,
+                row.get::<_, String>(0).map_err(|_| "request_failed")?,
+                row.get::<_, String>(1).map_err(|_| "request_failed")?,
             ))
         } else {
             None
@@ -1554,18 +1554,19 @@ fn read_latest_turn_reply(
     } else {
         "SELECT kind, json FROM entries WHERE session_id = ?1 ORDER BY pos DESC"
     };
-    let mut stmt = conn.prepare(sql).map_err(|_| NEEDS_HOST)?;
-    let mut rows = stmt.query([session_id]).map_err(|_| NEEDS_HOST)?;
+    let mut stmt = conn.prepare(sql).map_err(|_| "request_failed")?;
+    let mut rows = stmt.query([session_id]).map_err(|_| "request_failed")?;
 
     let mut parts: Vec<String> = Vec::new();
-    while let Some(row) = rows.next().map_err(|_| NEEDS_HOST)? {
+    while let Some(row) = rows.next().map_err(|_| "request_failed")? {
         let kind = row
             .get_ref(0)
-            .map_err(|_| NEEDS_HOST)?
+            .map_err(|_| "request_failed")?
             .as_str()
-            .map_err(|_| NEEDS_HOST)?;
+            .map_err(|_| "request_failed")?;
         if kind == "agent" {
-            let raw = super::super::entries::read_column(row, 1, has_zstd)?;
+            let raw = super::super::entries::read_column(row, 1, has_zstd)
+                .map_err(|_| "request_failed")?;
             let Some(Value::Object(obj)) = decode_entry_json(&raw)? else {
                 continue;
             };
@@ -1583,7 +1584,8 @@ fn read_latest_turn_reply(
             break;
         }
         if kind == "user" {
-            let raw = super::super::entries::read_column(row, 1, has_zstd)?;
+            let raw = super::super::entries::read_column(row, 1, has_zstd)
+                .map_err(|_| "request_failed")?;
             let Some(Value::Object(obj)) = decode_entry_json(&raw)? else {
                 continue;
             };

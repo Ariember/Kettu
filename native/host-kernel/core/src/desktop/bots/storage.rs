@@ -1,8 +1,8 @@
-//! Symlink-safe read-only filesystem and SQLite storage readers for Bots.
+//! Symlink-safe filesystem and SQLite storage helpers for Bots.
 //!
-//! Never writes to disk, never follows symlinks or Windows reparse points
-//! (including NTFS directory junctions and mount points), bounds all file reads,
-//! and fails closed with `Err("needs_host")` on any ambiguity or tampering.
+//! Never follows symlinks or Windows reparse points (including NTFS directory
+//! junctions and mount points), bounds all file reads, and returns explicit
+//! domain errors on containment, version, or storage corruption failures.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
@@ -10,15 +10,18 @@ use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use jiff::tz::TimeZone;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use crate::desktop::account::store::{check_store_file, write_file_atomic};
+
 use super::project::{
     PageCursor, StoredBotChat, StoredBotRequest, StoredHandoffView, is_bot_id, is_valid_memory_id,
-    parse_bot_chat, parse_handoff_view, parse_stored_request,
+    page_of, parse_bot_chat, parse_handoff_view, parse_handoff_view_with_running,
+    parse_stored_request, request_cursor, same_local_day,
 };
-use super::{ColdBotRecord, NEEDS_HOST};
 
 pub(crate) const MAX_SMALL_JSON_BYTES: usize = 4 * 1024 * 1024;
 const MAX_JSON_BYTES: usize = 32 * 1024 * 1024;
@@ -81,18 +84,65 @@ fn is_safe_segment(segment: &str) -> bool {
 
 pub(crate) fn validate_profile_root(profile: &Path) -> Result<bool, &'static str> {
     if profile.as_os_str().is_empty() {
-        return Err(NEEDS_HOST);
+        return Err("operation_restricted");
     }
     match fs::symlink_metadata(profile) {
         Ok(meta) => {
             if is_symlink_or_reparse(&meta) || !meta.is_dir() {
-                return Err(NEEDS_HOST);
+                return Err("operation_restricted");
             }
             Ok(true)
         }
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
-        Err(_) => Err(NEEDS_HOST),
+        Err(_) => Err("request_failed"),
     }
+}
+
+pub(crate) fn ensure_safe_state_dir(profile: &Path) -> Result<PathBuf, &'static str> {
+    if !validate_profile_root(profile)? {
+        fs::create_dir_all(profile).map_err(|_| "request_failed")?;
+        if !validate_profile_root(profile)? {
+            return Err("operation_restricted");
+        }
+    }
+    let state_dir = profile.join("state");
+    match fs::symlink_metadata(&state_dir) {
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) || !meta.is_dir() {
+                return Err("operation_restricted");
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            fs::create_dir(&state_dir).map_err(|_| "request_failed")?;
+            let meta = fs::symlink_metadata(&state_dir).map_err(|_| "request_failed")?;
+            if is_symlink_or_reparse(&meta) || !meta.is_dir() {
+                return Err("operation_restricted");
+            }
+        }
+        Err(_) => return Err("request_failed"),
+    }
+    Ok(state_dir)
+}
+
+pub(crate) fn write_bot_json_atomic(
+    profile: &Path,
+    bot_id: &str,
+    doc: &Value,
+) -> Result<(), &'static str> {
+    if !is_bot_id(bot_id) {
+        return Err("invalid_request");
+    }
+    if !validate_profile_root(profile)? {
+        return Err("not_found");
+    }
+    let Some(bot_dir) = resolve_safe_path(profile, &["bots", bot_id], true)? else {
+        return Err("not_found");
+    };
+    let file = bot_dir.join("bot.json");
+    check_store_file(&file)?;
+    let mut text = serde_json::to_string_pretty(doc).map_err(|_| "request_failed")?;
+    text.push('\n');
+    write_file_atomic(&file, text.as_bytes())
 }
 
 fn resolve_safe_path(
@@ -101,42 +151,42 @@ fn resolve_safe_path(
     expect_dir: bool,
 ) -> Result<Option<PathBuf>, &'static str> {
     if parts.is_empty() {
-        return Err(NEEDS_HOST);
+        return Err("operation_restricted");
     }
     let mut cur = profile.to_path_buf();
     for (idx, part) in parts.iter().enumerate() {
         if !is_safe_segment(part) {
-            return Err(NEEDS_HOST);
+            return Err("operation_restricted");
         }
         cur.push(part);
         let is_last = idx + 1 == parts.len();
         match fs::symlink_metadata(&cur) {
             Ok(meta) => {
                 if is_symlink_or_reparse(&meta) {
-                    return Err(NEEDS_HOST);
+                    return Err("operation_restricted");
                 }
                 if is_last {
                     if expect_dir && !meta.is_dir() {
-                        return Err(NEEDS_HOST);
+                        return Err("operation_restricted");
                     }
                     if !expect_dir && !meta.is_file() {
-                        return Err(NEEDS_HOST);
+                        return Err("operation_restricted");
                     }
                 } else if !meta.is_dir() {
-                    return Err(NEEDS_HOST);
+                    return Err("operation_restricted");
                 }
             }
             Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(_) => return Err(NEEDS_HOST),
+            Err(_) => return Err("request_failed"),
         }
     }
     Ok(Some(cur))
 }
 
 fn open_regular_file_nofollow(path: &Path, max_bytes: usize) -> Result<File, &'static str> {
-    let meta = fs::symlink_metadata(path).map_err(|_| NEEDS_HOST)?;
+    let meta = fs::symlink_metadata(path).map_err(|_| "request_failed")?;
     if is_symlink_or_reparse(&meta) || !meta.is_file() || meta.len() > max_bytes as u64 {
-        return Err(NEEDS_HOST);
+        return Err("operation_restricted");
     }
 
     let mut opts = OpenOptions::new();
@@ -155,10 +205,10 @@ fn open_regular_file_nofollow(path: &Path, max_bytes: usize) -> Result<File, &'s
         opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
 
-    let file = opts.open(path).map_err(|_| NEEDS_HOST)?;
-    let opened = file.metadata().map_err(|_| NEEDS_HOST)?;
+    let file = opts.open(path).map_err(|_| "request_failed")?;
+    let opened = file.metadata().map_err(|_| "request_failed")?;
     if is_symlink_or_reparse(&opened) || !opened.is_file() || opened.len() > max_bytes as u64 {
-        return Err(NEEDS_HOST);
+        return Err("operation_restricted");
     }
     Ok(file)
 }
@@ -174,9 +224,11 @@ fn read_safe_bytes(
     let file = open_regular_file_nofollow(&path, max_bytes)?;
     let mut buf = Vec::new();
     let mut limited = file.take((max_bytes as u64).saturating_add(1));
-    limited.read_to_end(&mut buf).map_err(|_| NEEDS_HOST)?;
+    limited
+        .read_to_end(&mut buf)
+        .map_err(|_| "request_failed")?;
     if buf.len() > max_bytes {
-        return Err(NEEDS_HOST);
+        return Err("operation_restricted");
     }
     Ok(Some(buf))
 }
@@ -189,7 +241,9 @@ fn read_safe_text(
     let Some(bytes) = read_safe_bytes(profile, parts, max_bytes)? else {
         return Ok(None);
     };
-    String::from_utf8(bytes).map(Some).map_err(|_| NEEDS_HOST)
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|_| "request_failed")
 }
 
 pub(crate) fn read_safe_json(
@@ -202,7 +256,7 @@ pub(crate) fn read_safe_json(
     };
     serde_json::from_slice(&bytes)
         .map(Some)
-        .map_err(|_| NEEDS_HOST)
+        .map_err(|_| "request_failed")
 }
 
 fn open_readonly_sqlite(
@@ -221,17 +275,17 @@ fn open_readonly_sqlite(
         match fs::symlink_metadata(&name) {
             Ok(meta) => {
                 if is_symlink_or_reparse(&meta) || !meta.is_file() {
-                    return Err(NEEDS_HOST);
+                    return Err("operation_restricted");
                 }
                 if suffix == "-journal" && meta.len() > 0 {
-                    return Err(NEEDS_HOST);
+                    return Err("request_failed");
                 }
                 if suffix == "-wal" && meta.len() > 0 {
                     wal = true;
                 }
             }
             Err(err) if err.kind() == ErrorKind::NotFound => {}
-            Err(_) => return Err(NEEDS_HOST),
+            Err(_) => return Err("request_failed"),
         }
     }
 
@@ -243,7 +297,7 @@ fn open_readonly_sqlite(
     } else {
         let escaped = path
             .to_str()
-            .ok_or(NEEDS_HOST)?
+            .ok_or("operation_restricted")?
             .replace('%', "%25")
             .replace('?', "%3f")
             .replace('#', "%23");
@@ -252,18 +306,18 @@ fn open_readonly_sqlite(
         let uri = format!("file:{escaped}?immutable=1");
         Connection::open_with_flags(uri, flags | OpenFlags::SQLITE_OPEN_URI)
     }
-    .map_err(|_| NEEDS_HOST)?;
+    .map_err(|_| "request_failed")?;
 
     conn.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS))
-        .map_err(|_| NEEDS_HOST)?;
+        .map_err(|_| "request_failed")?;
     conn.execute_batch("PRAGMA query_only = ON; PRAGMA trusted_schema = OFF;")
-        .map_err(|_| NEEDS_HOST)?;
+        .map_err(|_| "request_failed")?;
 
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
-        .map_err(|_| NEEDS_HOST)?;
+        .map_err(|_| "request_failed")?;
     if version < 0 || version > max_user_version {
-        return Err(NEEDS_HOST);
+        return Err("unsupported_version");
     }
 
     Ok(Some(conn))
@@ -277,7 +331,7 @@ fn sqlite_table_exists(conn: &Connection, table: &str) -> Result<bool, &'static 
             |row| row.get(0),
         )
         .optional()
-        .map_err(|_| NEEDS_HOST)?;
+        .map_err(|_| "request_failed")?;
     Ok(found.is_some())
 }
 
@@ -290,31 +344,49 @@ pub(crate) fn probe_bots_root(profile: &Path) -> Result<bool, &'static str> {
     Ok(resolve_safe_path(profile, &["bots"], true)?.is_some())
 }
 
+/// Loads raw `bot.json` for a single bot directory under `<profile>/bots`.
+pub(crate) fn load_bot_dir(
+    profile: &Path,
+    bot_id: &str,
+) -> Result<Option<LoadedBotDir>, &'static str> {
+    if !is_bot_id(bot_id) {
+        return Err("invalid_request");
+    }
+    let Some(raw_json) =
+        read_safe_json(profile, &["bots", bot_id, "bot.json"], MAX_SMALL_JSON_BYTES)?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(LoadedBotDir {
+        id: bot_id.to_owned(),
+        raw_json,
+    }))
+}
+
 /// Loads raw `bot.json` files for every `bot-*` directory under `<profile>/bots`.
 pub(crate) fn load_bot_dirs(profile: &Path) -> Result<Vec<LoadedBotDir>, &'static str> {
     let Some(dir) = resolve_safe_path(profile, &["bots"], true)? else {
         return Ok(Vec::new());
     };
-    let entries = fs::read_dir(&dir).map_err(|_| NEEDS_HOST)?;
+    let entries = fs::read_dir(&dir).map_err(|_| "request_failed")?;
     let mut names = Vec::new();
     for entry in entries {
-        let entry = entry.map_err(|_| NEEDS_HOST)?;
+        let entry = entry.map_err(|_| "request_failed")?;
         let file_name = entry.file_name();
         let Some(name) = file_name.to_str() else {
-            return Err(NEEDS_HOST);
+            return Err("operation_restricted");
         };
         if !is_safe_segment(name) {
-            return Err(NEEDS_HOST);
+            return Err("operation_restricted");
         }
         let child_path = dir.join(name);
-        let meta = fs::symlink_metadata(&child_path).map_err(|_| NEEDS_HOST)?;
+        let meta = fs::symlink_metadata(&child_path).map_err(|_| "request_failed")?;
         if is_symlink_or_reparse(&meta) {
-            // Refuse any symlink or reparse point inside `bots/`.
-            return Err(NEEDS_HOST);
+            return Err("operation_restricted");
         }
         if is_bot_id(name) {
             if !meta.is_dir() {
-                return Err(NEEDS_HOST);
+                return Err("operation_restricted");
             }
             names.push(name.to_owned());
         }
@@ -338,7 +410,7 @@ pub(crate) fn read_role_snapshot(
     bot_id: &str,
 ) -> Result<RoleSnapshot, &'static str> {
     if !is_bot_id(bot_id) {
-        return Err(NEEDS_HOST);
+        return Err("invalid_request");
     }
     let raw = read_safe_text(profile, &["bots", bot_id, "ROLE.md"], MAX_ROLE_BYTES)?;
     let text = raw.unwrap_or_default();
@@ -351,22 +423,22 @@ pub(crate) fn read_role_snapshot(
 
 pub(crate) fn read_memory_count(profile: &Path, bot_id: &str) -> Result<usize, &'static str> {
     if !is_bot_id(bot_id) {
-        return Err(NEEDS_HOST);
+        return Err("invalid_request");
     }
     let Some(dir) = resolve_safe_path(profile, &["memory", "bots", bot_id], true)? else {
         return Ok(0);
     };
-    let entries = fs::read_dir(&dir).map_err(|_| NEEDS_HOST)?;
+    let entries = fs::read_dir(&dir).map_err(|_| "request_failed")?;
     let mut count = 0usize;
     for entry in entries {
-        let entry = entry.map_err(|_| NEEDS_HOST)?;
+        let entry = entry.map_err(|_| "request_failed")?;
         let file_name = entry.file_name();
         let Some(name) = file_name.to_str() else {
-            return Err(NEEDS_HOST);
+            return Err("operation_restricted");
         };
-        let meta = fs::symlink_metadata(dir.join(name)).map_err(|_| NEEDS_HOST)?;
+        let meta = fs::symlink_metadata(dir.join(name)).map_err(|_| "request_failed")?;
         if is_symlink_or_reparse(&meta) {
-            return Err(NEEDS_HOST);
+            return Err("operation_restricted");
         }
         if !meta.is_file() {
             continue;
@@ -403,183 +475,161 @@ fn hex_nibble(n: u8) -> char {
 }
 
 // ---------------------------------------------------------------------------
-// Fail-closed runtime, channels, external, quarantine, and handoff checks
+// Storage integrity, runtime webhook counts, and handoff history
 // ---------------------------------------------------------------------------
 
-pub(crate) fn check_fail_closed_runtime_state(profile: &Path) -> Result<(), &'static str> {
-    // Unreadable quarantine files require Node `UnreadableEntries` recovery.
+pub(crate) fn check_storage_integrity(profile: &Path) -> Result<(), &'static str> {
+    // Unreadable quarantine files indicate storage corruption requiring repair.
     if resolve_safe_path(profile, &["state", "bots-requests-unreadable.json"], false)?.is_some()
         || resolve_safe_path(profile, &["state", "bots-handoffs-unreadable.json"], false)?.is_some()
     {
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     }
 
-    // Active running sessions cannot be reflected in cold mode.
     if let Some(val) = read_safe_json(
         profile,
         &["state", "running-sessions.json"],
         MAX_SMALL_JSON_BYTES,
     )? {
-        let obj = val.as_object().ok_or(NEEDS_HOST)?;
+        let obj = val.as_object().ok_or("request_failed")?;
         let version = obj
             .get("version")
             .and_then(Value::as_i64)
-            .ok_or(NEEDS_HOST)?;
+            .ok_or("request_failed")?;
         if !(1..=MAX_RUNNING_SESSIONS_VERSION).contains(&version) {
-            return Err(NEEDS_HOST);
+            return Err("unsupported_version");
         }
-        let sessions = obj
-            .get("sessions")
+        obj.get("sessions")
             .and_then(Value::as_array)
-            .ok_or(NEEDS_HOST)?;
-        if !sessions.is_empty() {
-            return Err(NEEDS_HOST);
-        }
+            .ok_or("request_failed")?;
     }
 
-    // External Bot accounts require live connection status (`externalState`).
     if let Some(val) = read_safe_json(
         profile,
         &["external", "accounts.json"],
         MAX_SMALL_JSON_BYTES,
     )? {
-        let obj = val.as_object().ok_or(NEEDS_HOST)?;
+        let obj = val.as_object().ok_or("request_failed")?;
         if let Some(version) = obj.get("version").and_then(Value::as_i64)
             && version > MAX_EXTERNAL_ACCOUNTS_VERSION
         {
-            return Err(NEEDS_HOST);
+            return Err("unsupported_version");
         }
-        let accounts = obj
-            .get("accounts")
+        obj.get("accounts")
             .and_then(Value::as_array)
-            .ok_or(NEEDS_HOST)?;
-        if !accounts.is_empty() {
-            return Err(NEEDS_HOST);
-        }
+            .ok_or("request_failed")?;
     }
 
-    // Pending Bot runtime coordinator state requires live BotManager recovery.
     if let Some(val) = read_safe_json(
         profile,
         &["state", "bots-runtime.json"],
         MAX_SMALL_JSON_BYTES,
     )? {
-        check_bots_runtime_idle(&val)?;
+        let obj = val.as_object().ok_or("request_failed")?;
+        if let Some(version) = obj.get("version").and_then(Value::as_i64)
+            && version > 1
+        {
+            return Err("unsupported_version");
+        }
     }
 
-    // Outbound remote handoffs require live RemoteHub tracking.
     if let Some(val) = read_safe_json(
         profile,
         &["state", "bots-remote-handoffs.json"],
         MAX_SMALL_JSON_BYTES,
     )? {
-        let obj = val.as_object().ok_or(NEEDS_HOST)?;
+        let obj = val.as_object().ok_or("request_failed")?;
         if let Some(version) = obj.get("version").and_then(Value::as_i64)
             && version > 1
         {
-            return Err(NEEDS_HOST);
-        }
-        if obj
-            .get("outbound")
-            .and_then(Value::as_array)
-            .is_some_and(|arr| !arr.is_empty())
-        {
-            return Err(NEEDS_HOST);
+            return Err("unsupported_version");
         }
     }
 
-    // Channel configs / per-Bot channel connections require live channel manager.
     if let Some(val) = read_safe_json(
         profile,
         &["state", "bots-channels.json"],
         MAX_SMALL_JSON_BYTES,
     )? {
-        check_bots_channels_idle(&val)?;
+        let obj = val.as_object().ok_or("request_failed")?;
+        let version = obj
+            .get("version")
+            .and_then(Value::as_i64)
+            .ok_or("request_failed")?;
+        if version != 2 && version != 3 {
+            return Err("unsupported_version");
+        }
     }
 
     Ok(())
 }
 
-fn check_bots_runtime_idle(val: &Value) -> Result<(), &'static str> {
-    let obj = val.as_object().ok_or(NEEDS_HOST)?;
+/// Counts today's webhook follow-ups and queued calls per Bot from `bots-runtime.json`.
+pub(crate) fn load_webhook_today_counts(
+    profile: &Path,
+    now_ms: i64,
+    tz: &TimeZone,
+) -> Result<(HashMap<String, usize>, HashMap<String, usize>), &'static str> {
+    let Some(val) = read_safe_json(
+        profile,
+        &["state", "bots-runtime.json"],
+        MAX_SMALL_JSON_BYTES,
+    )?
+    else {
+        return Ok((HashMap::new(), HashMap::new()));
+    };
+    let obj = val.as_object().ok_or("request_failed")?;
     if let Some(version) = obj.get("version").and_then(Value::as_i64)
         && version > 1
     {
-        return Err(NEEDS_HOST);
+        return Err("unsupported_version");
     }
-
-    let map_has_non_empty_array = |key: &str| -> bool {
-        obj.get(key).and_then(Value::as_object).is_some_and(|map| {
-            map.values()
-                .any(|v| v.as_array().is_some_and(|arr| !arr.is_empty()))
-        })
+    let mut today_by_bot: HashMap<String, usize> = HashMap::new();
+    let mut queued_by_bot: HashMap<String, usize> = HashMap::new();
+    let Some(ws) = obj.get("webhookSessions").and_then(Value::as_object) else {
+        return Ok((today_by_bot, queued_by_bot));
     };
-    let array_non_empty = |key: &str| -> bool {
-        obj.get(key)
-            .and_then(Value::as_array)
-            .is_some_and(|arr| !arr.is_empty())
-    };
-
-    if map_has_non_empty_array("pendingReports")
-        || map_has_non_empty_array("channelReplies")
-        || map_has_non_empty_array("channelWaiting")
-        || map_has_non_empty_array("mainTurnQueues")
-        || map_has_non_empty_array("memoryProposals")
-        || map_has_non_empty_array("pausedCalls")
-        || array_non_empty("mainTurnArmed")
-        || array_non_empty("chatTurnArmed")
-        || array_non_empty("siblingOpeningTurns")
-        || array_non_empty("heldCleanups")
-    {
-        return Err(NEEDS_HOST);
-    }
-
-    if let Some(ws) = obj.get("webhookSessions").and_then(Value::as_object) {
-        if !ws.is_empty() {
-            return Err(NEEDS_HOST);
+    for (bot_id, state) in ws {
+        if !is_bot_id(bot_id) {
+            continue;
         }
-    }
-
-    Ok(())
-}
-
-fn check_bots_channels_idle(val: &Value) -> Result<(), &'static str> {
-    let obj = val.as_object().ok_or(NEEDS_HOST)?;
-    let version = obj
-        .get("version")
-        .and_then(Value::as_i64)
-        .ok_or(NEEDS_HOST)?;
-    if version != 2 && version != 3 {
-        return Err(NEEDS_HOST);
-    }
-
-    if let Some(configs) = obj.get("configs").and_then(Value::as_object) {
-        for cfg in configs.values() {
-            let Some(rec) = cfg.as_object() else {
-                continue;
-            };
-            if rec.get("enabled").and_then(Value::as_bool) == Some(true)
-                || rec
-                    .get("defaultBotId")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| !s.is_empty())
-            {
-                return Err(NEEDS_HOST);
+        let Some(rec) = state.as_object() else {
+            continue;
+        };
+        let mut today = 0usize;
+        let mut queued = 0usize;
+        if let Some(follow) = rec.get("followUps").and_then(Value::as_object)
+            && let Some(at) = follow.get("at").and_then(Value::as_i64)
+            && let Some(count) = follow.get("count").and_then(Value::as_u64)
+            && same_local_day(at, now_ms, tz)
+        {
+            today = today.saturating_add(count.min(usize::MAX as u64) as usize);
+        }
+        if let Some(sessions) = rec.get("sessions").and_then(Value::as_array) {
+            for slot in sessions {
+                if let Some(waiting) = slot.get("waiting").and_then(Value::as_array) {
+                    queued = queued.saturating_add(waiting.len());
+                    for call in waiting {
+                        if let Some(at) = call.get("at").and_then(Value::as_i64)
+                            && same_local_day(at, now_ms, tz)
+                        {
+                            today = today.saturating_add(1);
+                        }
+                    }
+                }
             }
         }
-    }
-
-    if let Some(connections) = obj.get("connections").and_then(Value::as_object) {
-        if !connections.is_empty() {
-            return Err(NEEDS_HOST);
+        if today > 0 {
+            today_by_bot.insert(bot_id.clone(), today);
+        }
+        if queued > 0 {
+            queued_by_bot.insert(bot_id.clone(), queued);
         }
     }
-
-    Ok(())
+    Ok((today_by_bot, queued_by_bot))
 }
 
-/// Loads ended handoff history from `state/bots-handoffs.json`.
-/// Fails closed if any in-flight handoff exists.
+/// Loads active and ended handoffs from `state/bots-handoffs.json`.
 pub(crate) fn load_handoff_history(profile: &Path) -> Result<Vec<StoredHandoffView>, &'static str> {
     let Some(val) = read_safe_json(
         profile,
@@ -589,23 +639,28 @@ pub(crate) fn load_handoff_history(profile: &Path) -> Result<Vec<StoredHandoffVi
     else {
         return Ok(Vec::new());
     };
-    let obj = val.as_object().ok_or(NEEDS_HOST)?;
+    let obj = val.as_object().ok_or("request_failed")?;
     if let Some(version) = obj.get("version").and_then(Value::as_i64)
         && version > 1
     {
-        return Err(NEEDS_HOST);
+        return Err("unsupported_version");
     }
-    if obj
-        .get("handoffs")
-        .and_then(Value::as_array)
-        .is_some_and(|arr| !arr.is_empty())
-    {
-        return Err(NEEDS_HOST);
-    }
+    let mut seen_ids = HashSet::new();
     let mut history = Vec::new();
+    if let Some(raw_active) = obj.get("handoffs").and_then(Value::as_array) {
+        for item in raw_active {
+            if let Some(view) = parse_handoff_view_with_running(item, true)
+                && seen_ids.insert(view.id.clone())
+            {
+                history.push(view);
+            }
+        }
+    }
     if let Some(raw_history) = obj.get("history").and_then(Value::as_array) {
         for item in raw_history {
-            if let Some(view) = parse_handoff_view(item) {
+            if let Some(view) = parse_handoff_view(item)
+                && seen_ids.insert(view.id.clone())
+            {
                 history.push(view);
             }
         }
@@ -635,14 +690,14 @@ pub(crate) fn load_requests(profile: &Path, now_ms: i64) -> Result<LoadedBotReco
         if sqlite_table_exists(&conn, "lists")? {
             let mut stmt = conn
                 .prepare("SELECT owner, json FROM lists WHERE kind = 'chat' ORDER BY owner, seq")
-                .map_err(|_| NEEDS_HOST)?;
+                .map_err(|_| "request_failed")?;
             let rows = stmt
                 .query_map([], |row| {
                     Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
                 })
-                .map_err(|_| NEEDS_HOST)?;
+                .map_err(|_| "request_failed")?;
             for row in rows {
-                let (owner, json_text) = row.map_err(|_| NEEDS_HOST)?;
+                let (owner, json_text) = row.map_err(|_| "request_failed")?;
                 if !is_bot_id(&owner) {
                     continue;
                 }
@@ -655,53 +710,15 @@ pub(crate) fn load_requests(profile: &Path, now_ms: i64) -> Result<LoadedBotReco
         }
 
         if sqlite_table_exists(&conn, "requests")? {
-            let mut db_ids_all: HashMap<String, i64> = HashMap::new();
-
-            // Check whether `bots-requests.json` has any entry newer than or
-            // absent from `bots.db`; if so, fail closed so Node migrates it.
-            if let Some(ref val) = file_json {
-                let obj = val.as_object().ok_or(NEEDS_HOST)?;
-                if let Some(version) = obj.get("version").and_then(Value::as_i64)
-                    && version > 1
-                {
-                    return Err(NEEDS_HOST);
-                }
-                let file_reqs = obj
-                    .get("requests")
-                    .and_then(Value::as_array)
-                    .ok_or(NEEDS_HOST)?;
-                if !file_reqs.is_empty() {
-                    let mut id_stmt = conn
-                        .prepare("SELECT id, updated_at FROM requests")
-                        .map_err(|_| NEEDS_HOST)?;
-                    let id_rows = id_stmt
-                        .query_map([], |row| {
-                            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-                        })
-                        .map_err(|_| NEEDS_HOST)?;
-                    for row in id_rows {
-                        let (id, updated_at) = row.map_err(|_| NEEDS_HOST)?;
-                        db_ids_all.insert(id, updated_at);
-                    }
-                    for raw_item in file_reqs {
-                        let req = parse_stored_request(raw_item).ok_or(NEEDS_HOST)?;
-                        match db_ids_all.get(&req.id) {
-                            Some(&db_updated) if db_updated >= req.updated_at => {}
-                            _ => return Err(NEEDS_HOST),
-                        }
-                    }
-                }
-            }
-
             // Mirror `BotRecordsDb::requestWindow(perBot = 100, since = now - 48h)`.
             let mut bot_stmt = conn
                 .prepare("SELECT DISTINCT bot_id FROM requests")
-                .map_err(|_| NEEDS_HOST)?;
+                .map_err(|_| "request_failed")?;
             let bot_ids: Vec<String> = bot_stmt
                 .query_map([], |row| row.get::<_, String>(0))
-                .map_err(|_| NEEDS_HOST)?
+                .map_err(|_| "request_failed")?
                 .collect::<Result<Vec<_>, _>>()
-                .map_err(|_| NEEDS_HOST)?;
+                .map_err(|_| "request_failed")?;
 
             let mut page_stmt = conn
                 .prepare(
@@ -709,7 +726,7 @@ pub(crate) fn load_requests(profile: &Path, now_ms: i64) -> Result<LoadedBotReco
                      WHERE bot_id = ?1 AND (created_at, id) < (?2, ?3) \
                      ORDER BY created_at DESC, id DESC LIMIT ?4",
                 )
-                .map_err(|_| NEEDS_HOST)?;
+                .map_err(|_| "request_failed")?;
 
             for bot_id in bot_ids {
                 let page_rows: Vec<(String, i64, String)> = page_stmt
@@ -717,9 +734,9 @@ pub(crate) fn load_requests(profile: &Path, now_ms: i64) -> Result<LoadedBotReco
                         rusqlite::params![bot_id, CURSOR_START_AT, "", BOT_REQUESTS_LOADED + 1],
                         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                     )
-                    .map_err(|_| NEEDS_HOST)?
+                    .map_err(|_| "request_failed")?
                     .collect::<Result<Vec<_>, _>>()
-                    .map_err(|_| NEEDS_HOST)?;
+                    .map_err(|_| "request_failed")?;
 
                 let limit = BOT_REQUESTS_LOADED as usize;
                 for (id, _at, json_text) in page_rows.iter().take(limit) {
@@ -744,30 +761,31 @@ pub(crate) fn load_requests(profile: &Path, now_ms: i64) -> Result<LoadedBotReco
 
             let mut open_stmt = conn
                 .prepare("SELECT id, json FROM requests WHERE open = 1")
-                .map_err(|_| NEEDS_HOST)?;
+                .map_err(|_| "request_failed")?;
             let open_rows = open_stmt
                 .query_map([], |row| {
                     Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
                 })
-                .map_err(|_| NEEDS_HOST)?;
+                .map_err(|_| "request_failed")?;
             for row in open_rows {
-                let (id, json_text) = row.map_err(|_| NEEDS_HOST)?;
-                let parsed_val: Value = serde_json::from_str(&json_text).map_err(|_| NEEDS_HOST)?;
-                let req = parse_stored_request(&parsed_val).ok_or(NEEDS_HOST)?;
+                let (id, json_text) = row.map_err(|_| "request_failed")?;
+                let parsed_val: Value =
+                    serde_json::from_str(&json_text).map_err(|_| "request_failed")?;
+                let req = parse_stored_request(&parsed_val).ok_or("request_failed")?;
                 requests_by_id.insert(id, req);
             }
 
             let since = now_ms.saturating_sub(RECENT_REQUESTS_MS);
             let mut since_stmt = conn
                 .prepare("SELECT id, json FROM requests WHERE created_at >= ?1")
-                .map_err(|_| NEEDS_HOST)?;
+                .map_err(|_| "request_failed")?;
             let since_rows = since_stmt
                 .query_map(rusqlite::params![since], |row| {
                     Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
                 })
-                .map_err(|_| NEEDS_HOST)?;
+                .map_err(|_| "request_failed")?;
             for row in since_rows {
-                let (id, json_text) = row.map_err(|_| NEEDS_HOST)?;
+                let (id, json_text) = row.map_err(|_| "request_failed")?;
                 if let Ok(parsed_val) = serde_json::from_str::<Value>(&json_text)
                     && let Some(req) = parse_stored_request(&parsed_val)
                 {
@@ -775,22 +793,13 @@ pub(crate) fn load_requests(profile: &Path, now_ms: i64) -> Result<LoadedBotReco
                 }
             }
         }
+
+        // Overlay any newer fallback entries from `state/bots-requests.json`.
+        if let Some(val) = file_json {
+            merge_fallback_requests(&val, &mut requests_by_id)?;
+        }
     } else if let Some(val) = file_json {
-        // Pure legacy JSON ledger (no `bots.db` yet).
-        let obj = val.as_object().ok_or(NEEDS_HOST)?;
-        if let Some(version) = obj.get("version").and_then(Value::as_i64)
-            && version > 1
-        {
-            return Err(NEEDS_HOST);
-        }
-        let file_reqs = obj
-            .get("requests")
-            .and_then(Value::as_array)
-            .ok_or(NEEDS_HOST)?;
-        for raw_item in file_reqs {
-            let req = parse_stored_request(raw_item).ok_or(NEEDS_HOST)?;
-            requests_by_id.insert(req.id.clone(), req);
-        }
+        merge_fallback_requests(&val, &mut requests_by_id)?;
     }
 
     Ok(LoadedBotRecords {
@@ -800,123 +809,98 @@ pub(crate) fn load_requests(profile: &Path, now_ms: i64) -> Result<LoadedBotReco
     })
 }
 
-// ---------------------------------------------------------------------------
-// Session reconciliation guard (`state/sessions.json`)
-// ---------------------------------------------------------------------------
-
-struct SessionMeta {
-    archived: bool,
-    unread: bool,
-    bot_id: Option<String>,
-    bot_role: Option<String>,
+fn merge_fallback_requests(
+    val: &Value,
+    requests_by_id: &mut HashMap<String, StoredBotRequest>,
+) -> Result<(), &'static str> {
+    let obj = val.as_object().ok_or("request_failed")?;
+    if let Some(version) = obj.get("version").and_then(Value::as_i64)
+        && version > 1
+    {
+        return Err("unsupported_version");
+    }
+    let file_reqs = obj
+        .get("requests")
+        .and_then(Value::as_array)
+        .ok_or("request_failed")?;
+    for raw_item in file_reqs {
+        let req = parse_stored_request(raw_item).ok_or("request_failed")?;
+        let keep = requests_by_id
+            .get(&req.id)
+            .is_none_or(|existing| req.updated_at > existing.updated_at);
+        if keep {
+            requests_by_id.insert(req.id.clone(), req);
+        }
+    }
+    Ok(())
 }
 
-/// Ensures no Bot references a dangling, archived, or unread chat session that
-/// `BotManager::reconcileMainSessions()` or `BotMoves::bringBack()` must fix.
-pub(crate) fn validate_bot_sessions_state(
+pub(crate) fn load_bot_requests_page(
     profile: &Path,
-    bots: &[ColdBotRecord],
-) -> Result<(), &'static str> {
-    let mut referenced_sessions = false;
-    let bot_ids: HashSet<&str> = bots.iter().map(|b| b.bot.id.as_str()).collect();
-    for item in bots {
-        if item.bot.main_session_id.is_some()
-            || item.bot.chats.iter().any(|c| c.session_id.is_some())
-        {
-            referenced_sessions = true;
-            break;
+    bot_id: &str,
+    before: Option<&PageCursor>,
+    limit: usize,
+) -> Result<(Vec<StoredBotRequest>, Option<PageCursor>), &'static str> {
+    if !is_bot_id(bot_id) {
+        return Err("invalid_request");
+    }
+    let db = open_readonly_sqlite(profile, &["state", "bots.db"], MAX_BOTS_DB_VERSION)?;
+    let file_json = read_safe_json(profile, &["state", "bots-requests.json"], MAX_JSON_BYTES)?;
+    let mut requests_by_id: HashMap<String, StoredBotRequest> = HashMap::new();
+
+    if let Some(conn) = db
+        && sqlite_table_exists(&conn, "requests")?
+    {
+        let mut stmt = conn
+            .prepare("SELECT id, json FROM requests WHERE bot_id = ?1")
+            .map_err(|_| "request_failed")?;
+        let rows = stmt
+            .query_map(rusqlite::params![bot_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|_| "request_failed")?;
+        for row in rows {
+            let (id, json_text) = row.map_err(|_| "request_failed")?;
+            if let Ok(parsed_val) = serde_json::from_str::<Value>(&json_text)
+                && let Some(req) = parse_stored_request(&parsed_val)
+            {
+                requests_by_id.insert(id, req);
+            }
         }
     }
 
-    let sessions_json = read_safe_json(profile, &["state", "sessions.json"], MAX_JSON_BYTES)?;
-    let Some(val) = sessions_json else {
-        // If Bots reference sessions that are not in `sessions.json`, Node must
-        // reconcile dangling session pointers.
-        if referenced_sessions {
-            return Err(NEEDS_HOST);
+    if let Some(val) = file_json {
+        let mut fallback = HashMap::new();
+        merge_fallback_requests(&val, &mut fallback)?;
+        for (id, req) in fallback {
+            if req.bot_id != bot_id {
+                continue;
+            }
+            let keep = requests_by_id
+                .get(&id)
+                .is_none_or(|existing| req.updated_at > existing.updated_at);
+            if keep {
+                requests_by_id.insert(id, req);
+            }
         }
+    }
+
+    let all: Vec<StoredBotRequest> = requests_by_id.into_values().collect();
+    Ok(page_of(&all, request_cursor, before, limit))
+}
+
+pub(crate) fn validate_sessions_index(profile: &Path) -> Result<(), &'static str> {
+    let Some(val) = read_safe_json(profile, &["state", "sessions.json"], MAX_JSON_BYTES)? else {
         return Ok(());
     };
-
-    let obj = val.as_object().ok_or(NEEDS_HOST)?;
+    let obj = val.as_object().ok_or("request_failed")?;
     if let Some(version) = obj.get("version").and_then(Value::as_i64)
         && !(1..=MAX_SESSIONS_VERSION).contains(&version)
     {
-        return Err(NEEDS_HOST);
+        return Err("unsupported_version");
     }
-    let sessions_arr = obj
-        .get("sessions")
+    obj.get("sessions")
         .and_then(Value::as_array)
-        .ok_or(NEEDS_HOST)?;
-
-    let mut by_id: HashMap<String, SessionMeta> = HashMap::new();
-    for item in sessions_arr {
-        let Some(rec) = item.as_object() else {
-            continue;
-        };
-        let Some(id) = rec.get("id").and_then(Value::as_str) else {
-            continue;
-        };
-        let archived = rec.get("archivedAt").is_some_and(|v| !v.is_null());
-        let unread = rec.get("unread").and_then(Value::as_bool) == Some(true);
-        let bot_obj = rec.get("bot").and_then(Value::as_object);
-        let bot_id = bot_obj
-            .and_then(|b| b.get("botId"))
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let bot_role = bot_obj
-            .and_then(|b| b.get("role"))
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-
-        // If a session carries moved-away Bot state for one of our local Bots,
-        // `BotMoves::bringBack()` must run in Node.
-        if let Some(b) = bot_obj {
-            if b.get("away").is_some_and(|v| !v.is_null())
-                && bot_id.as_deref().is_some_and(|bid| bot_ids.contains(bid))
-            {
-                return Err(NEEDS_HOST);
-            }
-        }
-
-        by_id.insert(
-            id.to_owned(),
-            SessionMeta {
-                archived,
-                unread,
-                bot_id,
-                bot_role,
-            },
-        );
-    }
-
-    for item in bots {
-        if let Some(main_sid) = item.bot.main_session_id.as_deref() {
-            let Some(meta) = by_id.get(main_sid) else {
-                return Err(NEEDS_HOST);
-            };
-            if meta.archived
-                || meta.bot_id.as_deref() != Some(item.bot.id.as_str())
-                || meta.bot_role.as_deref() == Some("work")
-            {
-                return Err(NEEDS_HOST);
-            }
-        }
-        for chat in &item.bot.chats {
-            let Some(sid) = chat.session_id.as_deref() else {
-                continue;
-            };
-            let Some(meta) = by_id.get(sid) else {
-                return Err(NEEDS_HOST);
-            };
-            if !chat.archived && (meta.archived || meta.unread) {
-                return Err(NEEDS_HOST);
-            }
-            if meta.bot_id.as_deref() != Some(item.bot.id.as_str()) {
-                return Err(NEEDS_HOST);
-            }
-        }
-    }
-
+        .ok_or("request_failed")?;
     Ok(())
 }

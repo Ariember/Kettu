@@ -9,7 +9,7 @@ use jiff::civil::DateTime as JiffDateTime;
 use jiff::tz::TimeZone;
 use serde_json::{Map, Value};
 
-use super::storage::{NEEDS_HOST, check_allowed_keys, json_finite_i64, utf16_len};
+use super::storage::{check_allowed_keys, json_finite_i64, utf16_len};
 
 pub(crate) const MINUTE_MS: i64 = 60_000;
 pub(crate) const HOUR_MS: i64 = 60 * MINUTE_MS;
@@ -94,7 +94,7 @@ impl TzResolver {
                     return Ok(Some(tz));
                 }
                 jiff::tz::reset_system_time_zone_cache();
-                let tz = TimeZone::try_system().map_err(|_| NEEDS_HOST)?;
+                let tz = TimeZone::try_system().map_err(|_| "request_failed")?;
                 let _ = cell.set(tz);
                 Ok(cell.get())
             }
@@ -107,28 +107,28 @@ impl TzResolver {
 
     pub(crate) fn offset_secs_at(&self, utc_ms: i64) -> Result<i32, &'static str> {
         if let Some(tz) = self.resolve_jiff_zone()? {
-            let ts = Timestamp::from_millisecond(utc_ms).map_err(|_| NEEDS_HOST)?;
+            let ts = Timestamp::from_millisecond(utc_ms).map_err(|_| "request_failed")?;
             return Ok(tz.to_offset(ts).seconds());
         }
         #[cfg(test)]
         if let TzResolverKind::Custom(f) = &self.kind {
-            return f(utc_ms).map_err(|_| NEEDS_HOST);
+            return f(utc_ms).map_err(|_| "request_failed");
         }
-        Err(NEEDS_HOST)
+        Err("request_failed")
     }
 
     /// Returns the real IANA identifier of the host local timezone (matching
     /// JS `Intl.DateTimeFormat().resolvedOptions().timeZone`), or fails closed
-    /// with `Err("needs_host")` instead of faking a fixed offset or `UTC`.
+    /// instead of faking a fixed offset or `UTC`.
     pub(crate) fn host_iana_name(&self) -> Result<String, &'static str> {
         let Some(tz) = self.resolve_jiff_zone()? else {
-            return Err(NEEDS_HOST);
+            return Err("request_failed");
         };
         let Some(name) = tz.iana_name() else {
-            return Err(NEEDS_HOST);
+            return Err("request_failed");
         };
         if !is_valid_iana_name_for_js(name) {
-            return Err(NEEDS_HOST);
+            return Err("request_failed");
         }
         Ok(name.to_owned())
     }
@@ -136,34 +136,31 @@ impl TzResolver {
 
 pub(crate) enum ScheduleTz<'a> {
     Zone(TimeZone),
+    Fixed(i32),
     Local(&'a TzResolver),
 }
 
 impl<'a> ScheduleTz<'a> {
     fn is_utc(&self) -> bool {
-        matches!(self, Self::Zone(tz) if *tz == TimeZone::UTC)
+        matches!(self, Self::Zone(tz) if *tz == TimeZone::UTC) || matches!(self, Self::Fixed(0))
     }
 
     fn offset_secs_at(&self, utc_ms: i64) -> Result<i32, &'static str> {
         match self {
             Self::Zone(tz) => {
-                let ts = Timestamp::from_millisecond(utc_ms).map_err(|_| NEEDS_HOST)?;
+                let ts = Timestamp::from_millisecond(utc_ms).map_err(|_| "request_failed")?;
                 Ok(tz.to_offset(ts).seconds())
             }
+            Self::Fixed(secs) => Ok(*secs),
             Self::Local(tz) => tz.offset_secs_at(utc_ms),
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TimeZoneLookupError {
-    /// Rejected by JS `isTimeZone` (`Intl.DateTimeFormat`), e.g. `"local"`,
-    /// `"Mars/Olympus"`, `"Etc/Unknown"`, `"Factory"`, whitespace, or empty.
-    Invalid,
-    /// Accepted by JS `Intl.DateTimeFormat` (such as ECMA-402 numeric offset
-    /// strings like `"+08:00"`), so Rust delegates to Node instead of faking it
-    /// or falsely rejecting a valid host timezone.
-    Unsupported,
+#[derive(Clone, Debug)]
+pub(crate) enum ResolvedTimeZone {
+    Iana(TimeZone),
+    Fixed(i32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -219,26 +216,22 @@ fn is_valid_iana_name_for_js(name: &str) -> bool {
     !name.eq_ignore_ascii_case("factory") && !name.eq_ignore_ascii_case("etc/unknown")
 }
 
-/// Recognizes ECMA-402 numeric offset timezone identifiers (`±HH`, `±HHMM`,
-/// `±HH:MM`, `±HHMMSS`, `±HH:MM:SS`) that Node's `Intl.DateTimeFormat` accepts
-/// but that are not IANA tzdb entries.
-fn is_numeric_offset_zone(name: &str) -> bool {
+/// Parses ECMA-402 numeric offset timezone identifiers (`+/-HH`, `+/-HHMM`,
+/// `+/-HH:MM`, `+/-HHMMSS`, `+/-HH:MM:SS`) into signed seconds east of UTC.
+fn parse_numeric_offset_secs(name: &str) -> Option<i32> {
     let b = name.as_bytes();
-    if b.len() < 3 || !matches!(b[0], b'+' | b'-') {
-        return false;
+    if b.len() < 3 || !name.is_ascii() || !matches!(b[0], b'+' | b'-') {
+        return None;
     }
+    let sign: i32 = if b[0] == b'-' { -1 } else { 1 };
     let rest = &name[1..];
     let (h_str, m_str, s_str) = if rest.contains(':') {
         let mut parts = rest.split(':');
-        let Some(h) = parts.next() else {
-            return false;
-        };
-        let Some(m) = parts.next() else {
-            return false;
-        };
+        let h = parts.next()?;
+        let m = parts.next()?;
         let s = parts.next();
         if parts.next().is_some() {
-            return false;
+            return None;
         }
         (h, Some(m), s)
     } else {
@@ -246,57 +239,69 @@ fn is_numeric_offset_zone(name: &str) -> bool {
             2 => (rest, None, None),
             4 => (&rest[0..2], Some(&rest[2..4]), None),
             6 => (&rest[0..2], Some(&rest[2..4]), Some(&rest[4..6])),
-            _ => return false,
+            _ => return None,
         }
     };
-    let parse_two = |s: &str, max: u8| -> bool {
-        s.len() == 2
-            && s.bytes().all(|c| c.is_ascii_digit())
-            && s.parse::<u8>().is_ok_and(|v| v <= max)
+    let parse_two = |s: &str, max: u8| -> Option<i32> {
+        if s.len() != 2 || !s.bytes().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        let v = s.parse::<u8>().ok()?;
+        (v <= max).then_some(i32::from(v))
     };
-    if !parse_two(h_str, 23) {
-        return false;
-    }
-    if let Some(m) = m_str
-        && !parse_two(m, 59)
-    {
-        return false;
-    }
-    if let Some(s) = s_str
-        && !parse_two(s, 59)
-    {
-        return false;
-    }
-    true
+    let h = parse_two(h_str, 23)?;
+    let m = match m_str {
+        Some(ms) => parse_two(ms, 59)?,
+        None => 0,
+    };
+    let s = match s_str {
+        Some(ss) => parse_two(ss, 59)?,
+        None => 0,
+    };
+    Some(sign * (h * 3_600 + m * 60 + s))
 }
 
 /// Resolves an explicit `schedule.timeZone` string against jiff's bundled IANA
-/// database, aligning strictly with JS `src/shared/routines.ts::isTimeZone`.
-pub(crate) fn lookup_iana_time_zone(name: &str) -> Result<TimeZone, TimeZoneLookupError> {
+/// database or ECMA-402 numeric offsets, matching JS `src/shared/routines.ts::isTimeZone`.
+pub(crate) fn lookup_time_zone(name: &str) -> Result<ResolvedTimeZone, ()> {
     if name.is_empty()
         || utf16_len(name) > TIME_ZONE_MAX_CHARS
         || name.trim() != name
         || name.chars().any(char::is_control)
     {
-        return Err(TimeZoneLookupError::Invalid);
+        return Err(());
     }
-    if is_numeric_offset_zone(name) {
-        return Err(TimeZoneLookupError::Unsupported);
+    if let Some(secs) = parse_numeric_offset_secs(name) {
+        return Ok(ResolvedTimeZone::Fixed(secs));
     }
     if !is_valid_iana_name_for_js(name) {
-        return Err(TimeZoneLookupError::Invalid);
+        return Err(());
     }
     let Ok(tz) = TimeZone::get(name) else {
-        return Err(TimeZoneLookupError::Invalid);
+        return Err(());
     };
-    // Reject `Etc/Unknown` or any non-IANA entry returned without an IANA name.
     let Some(canonical) = tz.iana_name() else {
-        return Err(TimeZoneLookupError::Invalid);
+        return Err(());
     };
     if !is_valid_iana_name_for_js(canonical) {
-        return Err(TimeZoneLookupError::Invalid);
+        return Err(());
     }
-    Ok(tz)
+    Ok(ResolvedTimeZone::Iana(tz))
+}
+
+#[test]
+fn rejects_non_ascii_offsets_before_slicing() {
+    for offset in ["+1界", "-1界12", "+２:３０"] {
+        assert!(parse_numeric_offset_secs(offset).is_none());
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn lookup_iana_time_zone(name: &str) -> Result<TimeZone, ()> {
+    match lookup_time_zone(name)? {
+        ResolvedTimeZone::Iana(tz) => Ok(tz),
+        ResolvedTimeZone::Fixed(_) => Err(()),
+    }
 }
 
 pub(crate) fn resolve_schedule_tz<'a>(
@@ -306,10 +311,10 @@ pub(crate) fn resolve_schedule_tz<'a>(
 ) -> Result<ScheduleTz<'a>, &'static str> {
     match time_zone {
         None => Ok(ScheduleTz::Local(tz)),
-        Some(name) => match lookup_iana_time_zone(name) {
-            Ok(zone) => Ok(ScheduleTz::Zone(zone)),
-            Err(TimeZoneLookupError::Invalid) => Err(invalid_err),
-            Err(TimeZoneLookupError::Unsupported) => Err(NEEDS_HOST),
+        Some(name) => match lookup_time_zone(name) {
+            Ok(ResolvedTimeZone::Iana(zone)) => Ok(ScheduleTz::Zone(zone)),
+            Ok(ResolvedTimeZone::Fixed(secs)) => Ok(ScheduleTz::Fixed(secs)),
+            Err(()) => Err(invalid_err),
         },
     }
 }
@@ -330,11 +335,8 @@ fn parse_optional_time_zone_with(
         return Ok(None);
     };
     let s = val.as_str().ok_or(invalid_err)?;
-    match lookup_iana_time_zone(s) {
-        Ok(_) => Ok(Some(s.to_owned())),
-        Err(TimeZoneLookupError::Invalid) => Err(invalid_err),
-        Err(TimeZoneLookupError::Unsupported) => Err(NEEDS_HOST),
-    }
+    lookup_time_zone(s).map_err(|_| invalid_err)?;
+    Ok(Some(s.to_owned()))
 }
 
 /// Parses an API request `schedule` object (strict wire validation for create/update).
@@ -343,9 +345,9 @@ pub(crate) fn parse_request_schedule(v: &Value) -> Result<ParsedSchedule, &'stat
 }
 
 /// Parses a persisted `trigger.schedule` object from `state/routines.json`.
-/// Any invalid or unsupported schedule/timeZone fails closed with `Err("needs_host")`.
+/// Any corrupt or invalid schedule/timeZone fails closed with `Err("request_failed")`.
 pub(crate) fn parse_stored_schedule(v: &Value) -> Result<ParsedSchedule, &'static str> {
-    parse_schedule_value(v, NEEDS_HOST, false)
+    parse_schedule_value(v, "request_failed", false)
 }
 
 fn parse_schedule_value(
@@ -609,8 +611,8 @@ fn wall_utc_ms_at(tz: &ScheduleTz<'_>, utc_ms: i64) -> Result<i64, &'static str>
     let sec_ms = utc_ms
         .div_euclid(1_000)
         .checked_mul(1_000)
-        .ok_or(NEEDS_HOST)?;
-    sec_ms.checked_add(off_ms).ok_or(NEEDS_HOST)
+        .ok_or("request_failed")?;
+    sec_ms.checked_add(off_ms).ok_or("request_failed")
 }
 
 fn local_day_of(tz: &ScheduleTz<'_>, utc_ms: i64) -> Result<i64, &'static str> {
@@ -732,8 +734,8 @@ pub(crate) fn resolve_civil_run(
         .map(|&off| nominal.saturating_sub(off))
         .collect();
     candidates.sort_unstable();
-    let mut low = *candidates.first().ok_or(NEEDS_HOST)?;
-    let mut high = *candidates.last().ok_or(NEEDS_HOST)?;
+    let mut low = *candidates.first().ok_or("request_failed")?;
+    let mut high = *candidates.last().ok_or("request_failed")?;
     if wall_utc_ms_at(tz, low)? >= nominal {
         low = nominal.saturating_sub(48 * HOUR_MS);
     }
@@ -1164,7 +1166,7 @@ fn days_mask_of(days: &[u8], err: &'static str) -> Result<u8, &'static str> {
 
 /// Computes the next scheduled instant strictly after `after_ms` for a stored
 /// routine schedule, matching `src/shared/schedule.ts::nextRuns(schedule, after, { count: 1 })`.
-/// Fails closed with `Err("needs_host")` if a stored schedule cannot be evaluated locally.
+/// Fails closed if a stored schedule cannot be evaluated locally.
 pub(crate) fn next_run_after(
     schedule: &ParsedSchedule,
     after_ms: i64,
@@ -1174,14 +1176,14 @@ pub(crate) fn next_run_after(
     match schedule {
         ParsedSchedule::Every { minutes, from } => {
             if !(EVERY_MIN_MINUTES..=EVERY_MAX_MINUTES).contains(minutes) || *from < 0 {
-                return Err(NEEDS_HOST);
+                return Err("request_failed");
             }
-            let step = minutes.checked_mul(MINUTE_MS).ok_or(NEEDS_HOST)?;
+            let step = minutes.checked_mul(MINUTE_MS).ok_or("request_failed")?;
             Ok(next_every_after(*from, step, after_ms, None))
         }
         ParsedSchedule::Once { at, time_zone } => {
-            let zone = resolve_schedule_tz(time_zone.as_deref(), tz, NEEDS_HOST)?;
-            let civil = parse_once_civil(at).ok_or(NEEDS_HOST)?;
+            let zone = resolve_schedule_tz(time_zone.as_deref(), tz, "request_failed")?;
+            let civil = parse_once_civil(at).ok_or("request_failed")?;
             let run_at = resolve_civil_instant(civil, &zone)?;
             Ok((run_at > after_ms).then_some(run_at))
         }
@@ -1190,17 +1192,17 @@ pub(crate) fn next_run_after(
             time,
             time_zone,
         } => {
-            let zone = resolve_schedule_tz(time_zone.as_deref(), tz, NEEDS_HOST)?;
-            let days_mask = days_mask_of(days, NEEDS_HOST)?;
-            let (hour, minute) = parse_clock_hm(time).ok_or(NEEDS_HOST)?;
+            let zone = resolve_schedule_tz(time_zone.as_deref(), tz, "request_failed")?;
+            let days_mask = days_mask_of(days, "request_failed")?;
+            let (hour, minute) = parse_clock_hm(time).ok_or("request_failed")?;
             find_first_weekly(days_mask, hour, minute, after_ms, until, &zone)
         }
         ParsedSchedule::Cron {
             expression,
             time_zone,
         } => {
-            let zone = resolve_schedule_tz(time_zone.as_deref(), tz, NEEDS_HOST)?;
-            let cron = parse_cron(expression).ok_or(NEEDS_HOST)?;
+            let zone = resolve_schedule_tz(time_zone.as_deref(), tz, "request_failed")?;
+            let cron = parse_cron(expression).ok_or("request_failed")?;
             find_first_cron(&cron, after_ms, until, &zone)
         }
     }
@@ -1221,8 +1223,8 @@ pub(crate) fn occurrences_between(
     let floor = after_ms.max(until_ms.saturating_sub(SCHEDULE_HORIZON_MS));
     match schedule {
         ParsedSchedule::Once { at, time_zone } => {
-            let zone = resolve_schedule_tz(time_zone.as_deref(), tz, NEEDS_HOST)?;
-            let civil = parse_once_civil(at).ok_or(NEEDS_HOST)?;
+            let zone = resolve_schedule_tz(time_zone.as_deref(), tz, "request_failed")?;
+            let civil = parse_once_civil(at).ok_or("request_failed")?;
             let run = resolve_civil_run(civil, &zone)?;
             if run.at > after_ms && run.at <= until_ms {
                 Ok(Some(Occurrences {
@@ -1236,26 +1238,26 @@ pub(crate) fn occurrences_between(
         }
         ParsedSchedule::Every { minutes, from } => {
             if !(EVERY_MIN_MINUTES..=EVERY_MAX_MINUTES).contains(minutes) || *from < 0 {
-                return Err(NEEDS_HOST);
+                return Err("request_failed");
             }
-            let step = minutes.checked_mul(MINUTE_MS).ok_or(NEEDS_HOST)?;
+            let step = minutes.checked_mul(MINUTE_MS).ok_or("request_failed")?;
             let Some(first_at) = next_every_after(*from, step, floor, Some(until_ms)) else {
                 return Ok(None);
             };
             let first_index = first_at
                 .checked_sub(*from)
-                .ok_or(NEEDS_HOST)?
+                .ok_or("request_failed")?
                 .div_euclid(step);
             let mut last_index = until_ms
                 .checked_sub(*from)
-                .ok_or(NEEDS_HOST)?
+                .ok_or("request_failed")?
                 .div_euclid(step);
             if last_index < first_index {
                 return Ok(None);
             }
             let mut last_at = from
-                .checked_add(last_index.checked_mul(step).ok_or(NEEDS_HOST)?)
-                .ok_or(NEEDS_HOST)?;
+                .checked_add(last_index.checked_mul(step).ok_or("request_failed")?)
+                .ok_or("request_failed")?;
             while last_at > until_ms {
                 last_index -= 1;
                 if last_index < first_index {
@@ -1282,9 +1284,9 @@ pub(crate) fn occurrences_between(
             time,
             time_zone,
         } => {
-            let zone = resolve_schedule_tz(time_zone.as_deref(), tz, NEEDS_HOST)?;
-            let days_mask = days_mask_of(days, NEEDS_HOST)?;
-            let (hour, minute) = parse_clock_hm(time).ok_or(NEEDS_HOST)?;
+            let zone = resolve_schedule_tz(time_zone.as_deref(), tz, "request_failed")?;
+            let days_mask = days_mask_of(days, "request_failed")?;
+            let (hour, minute) = parse_clock_hm(time).ok_or("request_failed")?;
             let start_day = local_day_of(&zone, floor)?.saturating_sub(1);
             let end_day = local_day_of(&zone, until_ms)?.saturating_add(1);
             let mut first: Option<ScheduledOccurrence> = None;
@@ -1325,12 +1327,12 @@ pub(crate) fn occurrences_between(
             expression,
             time_zone,
         } => {
-            let zone = resolve_schedule_tz(time_zone.as_deref(), tz, NEEDS_HOST)?;
+            let zone = resolve_schedule_tz(time_zone.as_deref(), tz, "request_failed")?;
             let trimmed = expression.trim();
             if trimmed.is_empty() || utf16_len(expression) > 200 {
-                return Err(NEEDS_HOST);
+                return Err("request_failed");
             }
-            let cron = parse_cron(trimmed).ok_or(NEEDS_HOST)?;
+            let cron = parse_cron(trimmed).ok_or("request_failed")?;
             let start_day = local_day_of(&zone, floor)?.saturating_sub(1);
             let end_day = local_day_of(&zone, until_ms)?.saturating_add(1);
             let per_day = cron.hours.len().saturating_mul(cron.minutes.len());
@@ -1439,9 +1441,9 @@ pub(crate) fn evaluate_routine_schedule(
     match schedule {
         ParsedSchedule::Every { minutes, from } => {
             if !(EVERY_MIN_MINUTES..=EVERY_MAX_MINUTES).contains(minutes) || *from < 0 {
-                return Err(NEEDS_HOST);
+                return Err("request_failed");
             }
-            let step = minutes.checked_mul(MINUTE_MS).ok_or(NEEDS_HOST)?;
+            let step = minutes.checked_mul(MINUTE_MS).ok_or("request_failed")?;
             if has_every_occurrence_between(*from, step, checked_through, now_ms) {
                 return Ok(Some(now_ms));
             }
@@ -1449,8 +1451,8 @@ pub(crate) fn evaluate_routine_schedule(
             Ok(next_every_after(*from, step, after, None))
         }
         ParsedSchedule::Once { at, time_zone } => {
-            let zone = resolve_schedule_tz(time_zone.as_deref(), tz, NEEDS_HOST)?;
-            let civil = parse_once_civil(at).ok_or(NEEDS_HOST)?;
+            let zone = resolve_schedule_tz(time_zone.as_deref(), tz, "request_failed")?;
+            let civil = parse_once_civil(at).ok_or("request_failed")?;
             let run_at = resolve_civil_instant(civil, &zone)?;
             if run_at > checked_through && run_at <= now_ms {
                 return Ok(Some(now_ms));
@@ -1463,9 +1465,9 @@ pub(crate) fn evaluate_routine_schedule(
             time,
             time_zone,
         } => {
-            let zone = resolve_schedule_tz(time_zone.as_deref(), tz, NEEDS_HOST)?;
-            let days_mask = days_mask_of(days, NEEDS_HOST)?;
-            let (hour, minute) = parse_clock_hm(time).ok_or(NEEDS_HOST)?;
+            let zone = resolve_schedule_tz(time_zone.as_deref(), tz, "request_failed")?;
+            let days_mask = days_mask_of(days, "request_failed")?;
+            let (hour, minute) = parse_clock_hm(time).ok_or("request_failed")?;
             if now_ms > checked_through {
                 let floor = checked_through.max(now_ms.saturating_sub(SCHEDULE_HORIZON_MS));
                 if find_first_weekly(days_mask, hour, minute, floor, now_ms, &zone)?.is_some() {
@@ -1480,12 +1482,12 @@ pub(crate) fn evaluate_routine_schedule(
             expression,
             time_zone,
         } => {
-            let zone = resolve_schedule_tz(time_zone.as_deref(), tz, NEEDS_HOST)?;
+            let zone = resolve_schedule_tz(time_zone.as_deref(), tz, "request_failed")?;
             let trimmed = expression.trim();
             if trimmed.is_empty() || utf16_len(expression) > 200 {
-                return Err(NEEDS_HOST);
+                return Err("request_failed");
             }
-            let cron = parse_cron(trimmed).ok_or(NEEDS_HOST)?;
+            let cron = parse_cron(trimmed).ok_or("request_failed")?;
             if now_ms > checked_through {
                 let floor = checked_through.max(now_ms.saturating_sub(SCHEDULE_HORIZON_MS));
                 if find_first_cron(&cron, floor, now_ms, &zone)?.is_some() {

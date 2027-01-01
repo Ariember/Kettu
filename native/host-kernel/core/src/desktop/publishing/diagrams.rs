@@ -8,15 +8,15 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs;
 use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value, json};
 
 use crate::desktop::account::store::{
-    is_regular_single_link_file, is_symlink_or_reparse, sha256_hex,
+    check_profile_dir, check_regular_file_or_missing, is_symlink_or_reparse, read_checked_file,
+    sha256_hex,
 };
 
 use super::kettu::PageFile;
@@ -28,6 +28,7 @@ pub const MAX_EMBEDDED_DIAGRAMS: usize = 40;
 const MAX_OVERFLOW_DIAGRAMS: usize = 200;
 const MAX_SLIDE_ELEMENTS: usize = 60;
 const MAX_DIAGRAM_FILE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_ENTRY_FILE_BYTES: usize = 20 * 1024 * 1024;
 const MAX_BAKED_PNG_BYTES: usize = 20 * 1024 * 1024;
 
 const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
@@ -1288,25 +1289,19 @@ fn artifact_visible(owner_account_id: Option<&str>, active_account_id: Option<&s
     }
 }
 
-fn read_content_file_checked(content_dir: &Path, hash: &str, max_bytes: usize) -> Option<Vec<u8>> {
+fn read_content_file_checked(
+    content_dir: &Path,
+    canonical_content: &Path,
+    hash: &str,
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
     if hash.len() != 64 || !hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
         return None;
     }
     let path = content_dir.join(hash);
-    let meta = fs::symlink_metadata(&path).ok()?;
-    if is_symlink_or_reparse(&meta)
-        || !is_regular_single_link_file(&meta)
-        || meta.len() as usize > max_bytes
-    {
-        return None;
-    }
-    let mut buf = Vec::with_capacity(meta.len() as usize);
-    File::open(&path)
-        .ok()?
-        .take((max_bytes + 1) as u64)
-        .read_to_end(&mut buf)
-        .ok()?;
-    if buf.len() > max_bytes {
+    let buf = read_checked_file(&path, max_bytes as u64).ok()??;
+    let canonical_file = fs::canonicalize(&path).ok()?;
+    if !canonical_file.starts_with(canonical_content) {
         return None;
     }
     Some(buf)
@@ -1314,6 +1309,7 @@ fn read_content_file_checked(content_dir: &Path, hash: &str, max_bytes: usize) -
 
 fn load_target_diagram(
     content_dir: &Path,
+    canonical_content: &Path,
     conn: &Connection,
     host_project: &str,
     active_account_id: Option<&str>,
@@ -1370,7 +1366,12 @@ fn load_target_diagram(
     let Some(hash) = hash else {
         return TargetDiagram::Unavailable { title: Some(title) };
     };
-    let Some(bytes) = read_content_file_checked(content_dir, &hash, MAX_DIAGRAM_FILE_BYTES) else {
+    let Some(bytes) = read_content_file_checked(
+        content_dir,
+        canonical_content,
+        &hash,
+        MAX_DIAGRAM_FILE_BYTES,
+    ) else {
         return TargetDiagram::Unavailable { title: Some(title) };
     };
     let Ok(text) = String::from_utf8(bytes) else {
@@ -1379,6 +1380,9 @@ fn load_target_diagram(
     let Ok(val) = serde_json::from_str::<Value>(&text) else {
         return TargetDiagram::Unavailable { title: Some(title) };
     };
+    if val.get("format").is_some_and(|f| f.as_u64() != Some(1)) {
+        return TargetDiagram::Unavailable { title: Some(title) };
+    }
     let Some(pages) = val.get("pages").and_then(Value::as_array).filter(|p| {
         !p.is_empty()
             && p.len() <= 30
@@ -1428,12 +1432,20 @@ pub fn resolve_local_embedded_diagrams(
     if all_refs.is_empty() {
         return Ok(ResolvedEmbeddedDiagrams::default());
     }
-    let content_dir = profile.join("artifacts").join("content");
+    let artifacts_dir = profile.join("artifacts");
+    let artifacts_meta =
+        fs::symlink_metadata(&artifacts_dir).map_err(|_| SharingFailure::Unavailable)?;
+    if is_symlink_or_reparse(&artifacts_meta) || !artifacts_meta.is_dir() {
+        return Err(SharingFailure::Unavailable);
+    }
+    let content_dir = artifacts_dir.join("content");
     let content_meta =
         fs::symlink_metadata(&content_dir).map_err(|_| SharingFailure::Unavailable)?;
     if is_symlink_or_reparse(&content_meta) || !content_meta.is_dir() {
         return Err(SharingFailure::Unavailable);
     }
+    let canonical_content =
+        fs::canonicalize(&content_dir).map_err(|_| SharingFailure::Unavailable)?;
 
     let split_at = all_refs.len().min(MAX_EMBEDDED_DIAGRAMS);
     let refs = &all_refs[..split_at];
@@ -1450,8 +1462,14 @@ pub fn resolve_local_embedded_diagrams(
     for r in refs {
         let key = diagram_ref_key(r);
         if !cache.contains_key(&r.id) {
-            let loaded =
-                load_target_diagram(&content_dir, conn, host_project, active_account_id, &r.id);
+            let loaded = load_target_diagram(
+                &content_dir,
+                &canonical_content,
+                conn,
+                host_project,
+                active_account_id,
+                &r.id,
+            );
             cache.insert(r.id.clone(), loaded);
         }
         let target = cache.get(&r.id).unwrap();
@@ -1563,14 +1581,21 @@ pub fn resolve_local_artifact_embedded_diagrams(
     if !is_artifact_id(artifact_id) || version < 1 {
         return Ok(None);
     }
-    let db_path = profile.join("state").join("threads.db");
-    let meta = match fs::symlink_metadata(&db_path) {
+    check_profile_dir(profile).map_err(|_| SharingFailure::Unavailable)?;
+    let state_dir = profile.join("state");
+    let state_meta = match fs::symlink_metadata(&state_dir) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(SharingFailure::Unavailable),
     };
-    if is_symlink_or_reparse(&meta) || !is_regular_single_link_file(&meta) {
+    if is_symlink_or_reparse(&state_meta) || !state_meta.is_dir() {
         return Err(SharingFailure::Unavailable);
+    }
+    let db_path = state_dir.join("threads.db");
+    match check_regular_file_or_missing(&db_path) {
+        Ok(false) => return Ok(None),
+        Ok(true) => {}
+        Err(_) => return Err(SharingFailure::Unavailable),
     }
     let conn = crate::desktop::read_database(&db_path).map_err(|_| SharingFailure::Unavailable)?;
     let _ = conn.busy_timeout(std::time::Duration::from_millis(500));
@@ -1620,8 +1645,26 @@ pub fn resolve_local_artifact_embedded_diagrams(
     let Some(hash) = hash else {
         return Ok(None);
     };
-    let content_dir = profile.join("artifacts").join("content");
-    let Some(bytes) = read_content_file_checked(&content_dir, &hash, MAX_DIAGRAM_FILE_BYTES) else {
+    let artifacts_dir = profile.join("artifacts");
+    let artifacts_meta =
+        fs::symlink_metadata(&artifacts_dir).map_err(|_| SharingFailure::Unavailable)?;
+    if is_symlink_or_reparse(&artifacts_meta) || !artifacts_meta.is_dir() {
+        return Err(SharingFailure::Unavailable);
+    }
+    let content_dir = artifacts_dir.join("content");
+    let content_meta =
+        fs::symlink_metadata(&content_dir).map_err(|_| SharingFailure::Unavailable)?;
+    if is_symlink_or_reparse(&content_meta) || !content_meta.is_dir() {
+        return Err(SharingFailure::Unavailable);
+    }
+    let canonical_content =
+        fs::canonicalize(&content_dir).map_err(|_| SharingFailure::Unavailable)?;
+    let Some(bytes) = read_content_file_checked(
+        &content_dir,
+        &canonical_content,
+        &hash,
+        MAX_ENTRY_FILE_BYTES,
+    ) else {
         return Err(SharingFailure::Unavailable);
     };
     let text = String::from_utf8(bytes).map_err(|_| SharingFailure::Unavailable)?;

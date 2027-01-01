@@ -3,8 +3,7 @@
 //!
 //! Maps actual `"workflows"` and `"tasks"` wire requests to native engine APIs
 //! without duplicating `desktop::jobs` read/settled handlers. Never mutates on
-//! preflight or unsupported requests and never falls back to `Err("needs_host")`
-//! after committing to SQLite.
+//! preflight or unsupported requests.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -19,8 +18,8 @@ use super::super::format::{
 use super::super::project::{TASK_TEXT_CHARS, has_forbidden_control, has_forbidden_multiline};
 use super::super::settings::handle_settings_action;
 use super::super::state::{
-    AUTO_MODEL_ID_CHARS, AutoModelCandidate, MAX_AUTO_MODEL_POOL, NEEDS_HOST, now_ms, utf16_len,
-    validate_raw_settings,
+    AUTO_MODEL_ID_CHARS, AutoModelCandidate, MAX_AUTO_MODEL_POOL, OPERATION_RESTRICTED, now_ms,
+    utf16_len, validate_raw_settings,
 };
 use super::super::{assert_allowed_keys, parse_workflow_agent_id};
 use super::engine::{
@@ -37,8 +36,9 @@ use super::store::{
 use super::{
     ExecutionAction, ExecutionOutcome, TASK_NOTE_CHARS, add_note_plan, allow_shared_review_plan,
     answer_plan, cancel_plan, clear_asking_plan, complete_step_plan, extend_circuit_breaker_plan,
-    extend_send_back_limit_plan, reopen_round_plan, retrigger_step_plan, retry_plan, review_plan,
-    set_auto_pool_plan, start_plan, trigger_input_plan,
+    extend_send_back_limit_plan, ignore_plan_limits_plan, overview_step_plan, reopen_round_plan,
+    retrigger_step_plan, retry_plan, review_plan, run_local_plan, set_auto_pool_plan, start_plan,
+    trigger_input_plan,
 };
 
 const MAX_ID_CHARS: usize = 64;
@@ -212,8 +212,7 @@ pub fn preview_execute(
 /// authorization, SQLite atomicity, `ExecutionAction` directives, and events.
 ///
 /// Returns `Ok(None)` strictly for non-execution actions. Fails closed with
-/// `Err("needs_host")` before any mutation when an action or task requires host
-/// capabilities, and never returns `Err("needs_host")` after committing.
+/// domain errors before any mutation when an action or task is invalid or restricted.
 pub fn try_execute(
     profile: &Path,
     raw: &Value,
@@ -644,12 +643,9 @@ fn dispatch_wire(
             let text = parse_optional_multiline(obj.get("text"), TASK_TEXT_CHARS)?;
             let choice = parse_optional_single_line(obj.get("choice"), STEP_INPUT_CHOICE_CHARS)?;
             let outcome = parse_optional_id(obj.get("outcome"), MAX_OUTCOME_CHARS)?;
-            let has_attachments = validate_optional_attachments(obj.get("attachments"))?;
+            let attachments = parse_optional_attachments(obj.get("attachments"))?;
             let task_id = parse_required_id(obj.get("taskId"), MAX_ID_CHARS)?;
             let step_id = parse_required_id(obj.get("stepId"), MAX_ID_CHARS)?;
-            if has_attachments {
-                return Err(NEEDS_HOST);
-            }
             trigger_input_plan(
                 profile,
                 raw,
@@ -659,6 +655,7 @@ fn dispatch_wire(
                 text.as_deref(),
                 choice.as_deref(),
                 outcome.as_deref(),
+                attachments.as_deref(),
                 true,
                 now,
                 commit,
@@ -706,12 +703,9 @@ fn dispatch_wire(
             let text = parse_optional_multiline(obj.get("text"), TASK_TEXT_CHARS)?;
             let choice = parse_optional_single_line(obj.get("choice"), STEP_INPUT_CHOICE_CHARS)?;
             let outcome = parse_optional_id(obj.get("outcome"), MAX_OUTCOME_CHARS)?;
-            let has_attachments = validate_optional_attachments(obj.get("attachments"))?;
+            let attachments = parse_optional_attachments(obj.get("attachments"))?;
             let task_id = parse_required_id(obj.get("taskId"), MAX_ID_CHARS)?;
             let step_id = parse_required_id(obj.get("stepId"), MAX_ID_CHARS)?;
-            if has_attachments {
-                return Err(NEEDS_HOST);
-            }
             retrigger_step_plan(
                 profile,
                 raw,
@@ -721,6 +715,7 @@ fn dispatch_wire(
                 text.as_deref(),
                 choice.as_deref(),
                 outcome.as_deref(),
+                attachments.as_deref(),
                 now,
                 commit,
             )
@@ -864,43 +859,59 @@ fn dispatch_wire(
             allow_shared_review_plan(profile, raw, &task_id, &step_id, now, commit)
         }
 
-        // Host-only execution actions: validate envelope strictly, then fail closed
-        // with `Err("needs_host")` before any side effect.
         "runLocal" => {
             assert_allowed_keys(obj, RUN_LOCAL_KEYS)?;
-            let _ = parse_required_id(obj.get("taskId"), MAX_ID_CHARS)?;
-            let _ = parse_required_id(obj.get("stepId"), MAX_ID_CHARS)?;
-            Err(NEEDS_HOST)
+            let task_id = parse_required_id(obj.get("taskId"), MAX_ID_CHARS)?;
+            let step_id = parse_required_id(obj.get("stepId"), MAX_ID_CHARS)?;
+            run_local_plan(profile, raw, &task_id, &step_id, now, commit)
         }
         "ignorePlanLimits" => {
             assert_allowed_keys(obj, IGNORE_PLAN_LIMITS_KEYS)?;
-            let _ = parse_optional_id(obj.get("stepId"), MAX_ID_CHARS)?;
-            let _ = parse_optional_multiline(obj.get("note"), TASK_NOTE_CHARS)?;
-            let _ = parse_required_id(obj.get("taskId"), MAX_ID_CHARS)?;
-            Err(NEEDS_HOST)
+            let step_id = parse_optional_id(obj.get("stepId"), MAX_ID_CHARS)?;
+            let note = parse_optional_multiline(obj.get("note"), TASK_NOTE_CHARS)?;
+            let task_id = parse_required_id(obj.get("taskId"), MAX_ID_CHARS)?;
+            ignore_plan_limits_plan(
+                profile,
+                raw,
+                &task_id,
+                step_id.as_deref(),
+                note.as_deref(),
+                now,
+                commit,
+            )
         }
         "overviewStep" => {
             assert_allowed_keys(obj, OVERVIEW_STEP_KEYS)?;
-            if !matches!(
-                obj.get("mode").and_then(Value::as_str),
-                Some("queue" | "retrigger")
-            ) {
-                return Err("invalid_request");
-            }
-            let text = parse_optional_multiline(obj.get("text"), TASK_TEXT_CHARS)?;
-            if text.is_none() {
-                return Err("empty_text");
-            }
-            let _ = parse_required_id(obj.get("taskId"), MAX_ID_CHARS)?;
-            let _ = parse_required_id(obj.get("stepId"), MAX_ID_CHARS)?;
-            if obj.get("roundId") != Some(&Value::Null) {
-                let _ = parse_required_id(obj.get("roundId"), MAX_ID_CHARS)?;
-            }
-            Err(NEEDS_HOST)
+            let mode = obj
+                .get("mode")
+                .and_then(Value::as_str)
+                .filter(|m| matches!(*m, "queue" | "retrigger"))
+                .ok_or("invalid_request")?;
+            let text =
+                parse_optional_multiline(obj.get("text"), TASK_TEXT_CHARS)?.ok_or("empty_text")?;
+            let task_id = parse_required_id(obj.get("taskId"), MAX_ID_CHARS)?;
+            let step_id = parse_required_id(obj.get("stepId"), MAX_ID_CHARS)?;
+            let round_id = if obj.get("roundId") == Some(&Value::Null) {
+                None
+            } else {
+                Some(parse_required_id(obj.get("roundId"), MAX_ID_CHARS)?)
+            };
+            overview_step_plan(
+                profile,
+                raw,
+                &task_id,
+                &step_id,
+                mode,
+                round_id.as_deref(),
+                &text,
+                now,
+                commit,
+            )
         }
+        // Step session prompt/cancel require the broker's live session bindings.
         "promptStepSession" | "cancelStepSession" => {
             parse_step_session(data)?;
-            Err(NEEDS_HOST)
+            Err(OPERATION_RESTRICTED)
         }
         _ => Err("unsupported_op"),
     }
@@ -1031,23 +1042,27 @@ fn parse_auto_pool(val: Option<&Value>) -> Result<Option<Vec<AutoModelCandidate>
 }
 
 /// Validates optional `attachments` matching `live-tasks.ts::parseOptionalAttachments`.
-/// Returns `Ok(true)` when non-empty (requiring host attachment materialization).
-fn validate_optional_attachments(val: Option<&Value>) -> Result<bool, &'static str> {
+/// Inline `dataUrl` image uploads require external upload materialization and are rejected
+/// with `operation_restricted`; persisted/path attachment references are normalized and kept.
+fn parse_optional_attachments(val: Option<&Value>) -> Result<Option<Vec<Value>>, &'static str> {
     let Some(v) = val else {
-        return Ok(false);
+        return Ok(None);
     };
     let arr = v.as_array().ok_or("invalid_request")?;
     if arr.len() > MAX_STEP_INPUT_ATTACHMENTS {
         return Err("invalid_request");
     }
+    if arr.is_empty() {
+        return Ok(None);
+    }
+    let mut out = Vec::with_capacity(arr.len());
     for item in arr {
         let obj = item.as_object().ok_or("invalid_request")?;
-        if !matches!(
-            obj.get("kind").and_then(Value::as_str),
-            Some("image" | "file")
-        ) {
-            return Err("invalid_request");
-        }
+        let kind = obj
+            .get("kind")
+            .and_then(Value::as_str)
+            .filter(|k| matches!(*k, "image" | "file"))
+            .ok_or("invalid_request")?;
         let name = obj
             .get("name")
             .and_then(Value::as_str)
@@ -1056,30 +1071,38 @@ fn validate_optional_attachments(val: Option<&Value>) -> Result<bool, &'static s
         if name.is_empty() || utf16_len(name) > STEP_INPUT_ATTACHMENT_NAME_CHARS {
             return Err("invalid_request");
         }
+        let mut clean = Map::new();
+        clean.insert("kind".into(), Value::String(kind.to_owned()));
+        clean.insert("name".into(), Value::String(name.to_owned()));
         if let Some(p) = obj.get("path") {
             let s = p.as_str().ok_or("invalid_request")?;
             if s.is_empty() || utf16_len(s) > STEP_INPUT_ATTACHMENT_PATH_CHARS {
                 return Err("invalid_request");
             }
+            clean.insert("path".into(), Value::String(s.to_owned()));
         }
         if let Some(m) = obj.get("mimeType") {
             let s = m.as_str().ok_or("invalid_request")?;
             if s.is_empty() || utf16_len(s) > 128 {
                 return Err("invalid_request");
             }
+            clean.insert("mimeType".into(), Value::String(s.to_owned()));
         }
         if let Some(d) = obj.get("dataUrl") {
             let s = d.as_str().ok_or("invalid_request")?;
             if !s.starts_with("data:image/") || utf16_len(s) > STEP_INPUT_ATTACHMENT_DATA_CHARS {
                 return Err("invalid_request");
             }
+            return Err(OPERATION_RESTRICTED);
         }
         if let Some(aid) = obj.get("attachmentId") {
             let s = aid.as_str().ok_or("invalid_request")?;
             if s.is_empty() || utf16_len(s) > 128 {
                 return Err("invalid_request");
             }
+            clean.insert("attachmentId".into(), Value::String(s.to_owned()));
         }
+        out.push(Value::Object(clean));
     }
-    Ok(!arr.is_empty())
+    Ok(Some(out))
 }

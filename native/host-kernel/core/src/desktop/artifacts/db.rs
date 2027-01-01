@@ -5,6 +5,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use serde_json::{Value, json};
 
 use super::content::{parse_stored_anchor, serialize_comment_anchor};
 use super::parse::SentThreadScope;
@@ -12,14 +13,8 @@ use super::state::{is_symlink_or_reparse, probe_rel_entry, put_content, remove_c
 use super::types::*;
 
 const SQLITE_BUSY_TIMEOUT_MS: u64 = 500;
-
-const LISTING_SQL: &str = "
-  SELECT a.id, a.title, a.project, COALESCE(v.author, a.session_id) AS shown_under, a.head,
-    v.pages, v.size, a.created_at, a.updated_at, a.deleted_at, a.seen,
-    (SELECT COUNT(*) FROM artifact_files f WHERE f.artifact_id = a.id AND f.n = a.head) AS files,
-    EXISTS (SELECT 1 FROM artifact_files f
-      WHERE f.artifact_id = a.id AND f.n = a.head AND f.path = 'canvas.json') AS canvas
-  FROM artifacts a JOIN artifact_versions v ON v.artifact_id = a.id AND v.n = a.head";
+const MAX_DATA_DOC_BYTES: usize = 256 * 1024;
+const MAX_DATA_TOTAL_BYTES: i64 = 16 * 1024 * 1024;
 
 pub(crate) fn artifact_visible(owner_account_id: Option<&str>, account_id: Option<&str>) -> bool {
     match owner_account_id {
@@ -28,54 +23,62 @@ pub(crate) fn artifact_visible(owner_account_id: Option<&str>, account_id: Optio
     }
 }
 
+fn effective_owner<'a>(
+    db_owner: Option<&'a str>,
+    artifact_id: &str,
+    legacy_owners: &'a HashMap<String, String>,
+) -> Option<&'a str> {
+    db_owner.or_else(|| legacy_owners.get(artifact_id).map(String::as_str))
+}
+
 fn check_schema_version(conn: &Connection) -> Result<(), &'static str> {
     let ver: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
-        .map_err(|_| NEEDS_HOST)?;
+        .map_err(|_| "request_failed")?;
     if ver != THREAD_DB_SCHEMA_VERSION {
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     }
     Ok(())
 }
 
 /// Opens `<profile>/state/threads.db` read-only. Returns `Ok(None)` when the database file
-/// and its sidecars do not exist yet (fresh profile). Fails closed with `Err("needs_host")`
+/// and its sidecars do not exist yet (fresh profile). Fails closed with `Err("request_failed")`
 /// on symlinks, reparse points, stray sidecars, schema mismatch, or corruption.
 pub(crate) fn open_read(profile: &Path) -> Result<Option<Connection>, &'static str> {
     let db_entry = probe_rel_entry(profile, &["state", "threads.db"])?;
     let Some((db_path, meta)) = db_entry else {
         for suffix in ["threads.db-wal", "threads.db-shm", "threads.db-journal"] {
             if probe_rel_entry(profile, &["state", suffix])?.is_some() {
-                return Err(NEEDS_HOST);
+                return Err("request_failed");
             }
         }
         return Ok(None);
     };
     if !meta.is_file() {
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     }
-    let conn = super::super::read_database(&db_path)?;
+    let conn = super::super::read_database(&db_path).map_err(|_| "request_failed")?;
     conn.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS))
-        .map_err(|_| NEEDS_HOST)?;
+        .map_err(|_| "request_failed")?;
     check_schema_version(&conn)?;
     Ok(Some(conn))
 }
 
 /// Opens an existing `<profile>/state/threads.db` read-write with foreign keys enabled and
 /// trusted_schema disabled. Returns `Ok(None)` when the database and sidecars do not exist yet,
-/// and fails closed with `Err("needs_host")` on symlinks, reparse points, stray sidecars, or
+/// and fails closed with `Err("request_failed")` on symlinks, reparse points, stray sidecars, or
 /// schema mismatch.
 pub(crate) fn open_write_if_exists(profile: &Path) -> Result<Option<Connection>, &'static str> {
     let Some((db_path, meta)) = probe_rel_entry(profile, &["state", "threads.db"])? else {
         for suffix in ["threads.db-wal", "threads.db-shm", "threads.db-journal"] {
             if probe_rel_entry(profile, &["state", suffix])?.is_some() {
-                return Err(NEEDS_HOST);
+                return Err("request_failed");
             }
         }
         return Ok(None);
     };
     if !meta.is_file() {
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     }
     for suffix in ["-wal", "-shm", "-journal"] {
         let mut name = db_path.as_os_str().to_owned();
@@ -83,60 +86,67 @@ pub(crate) fn open_write_if_exists(profile: &Path) -> Result<Option<Connection>,
         match fs::symlink_metadata(&name) {
             Ok(side_meta) => {
                 if is_symlink_or_reparse(&side_meta) || !side_meta.is_file() {
-                    return Err(NEEDS_HOST);
+                    return Err("request_failed");
                 }
                 if suffix == "-journal" && side_meta.len() > 0 {
-                    return Err(NEEDS_HOST);
+                    return Err("request_failed");
                 }
             }
             Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(_) => return Err(NEEDS_HOST),
+            Err(_) => return Err("request_failed"),
         }
     }
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
         | OpenFlags::SQLITE_OPEN_NO_MUTEX
         | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-    let conn = Connection::open_with_flags(&db_path, flags).map_err(|_| NEEDS_HOST)?;
+    let conn = Connection::open_with_flags(&db_path, flags).map_err(|_| "request_failed")?;
     conn.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS))
-        .map_err(|_| NEEDS_HOST)?;
+        .map_err(|_| "request_failed")?;
     conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA trusted_schema = OFF;")
-        .map_err(|_| NEEDS_HOST)?;
+        .map_err(|_| "request_failed")?;
     check_schema_version(&conn)?;
     Ok(Some(conn))
 }
 
 /// Opens an existing `<profile>/state/threads.db` read-write with foreign keys enabled and
 /// trusted_schema disabled. Never creates a new database file; returns `Err("not_found")` if
-/// absent and `Err("needs_host")` on symlinks or schema mismatch.
+/// absent and `Err("request_failed")` on symlinks or schema mismatch.
 pub(crate) fn open_write(profile: &Path) -> Result<Connection, &'static str> {
     open_write_if_exists(profile)?.ok_or("not_found")
 }
 
-pub(crate) fn has_unclaimed_legacy_owners(
-    conn: &Connection,
-    legacy_ids: &[String],
-) -> Result<bool, &'static str> {
-    if legacy_ids.is_empty() {
-        return Ok(false);
+/// Backfills verified legacy Kettu account ownership onto unowned artifacts without overwriting
+/// existing owners, matching `ArtifactStore.claimOwners`.
+pub(crate) fn claim_legacy_owners(
+    conn: &mut Connection,
+    legacy_owners: &HashMap<String, String>,
+) -> Result<usize, &'static str> {
+    if legacy_owners.is_empty() {
+        return Ok(0);
     }
-    let mut stmt = conn
-        .prepare("SELECT 1 FROM artifacts WHERE id = ? AND owner_account_id IS NULL LIMIT 1")
-        .map_err(|_| NEEDS_HOST)?;
-    for id in legacy_ids {
-        let exists = stmt
-            .query_row(params![id], |_| Ok(()))
-            .optional()
-            .map_err(|_| NEEDS_HOST)?;
-        if exists.is_some() {
-            return Ok(true);
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|_| "request_failed")?;
+    let mut changed = 0usize;
+    {
+        let mut stmt = tx
+            .prepare("UPDATE artifacts SET owner_account_id = ? WHERE id = ? AND owner_account_id IS NULL")
+            .map_err(|_| "request_failed")?;
+        for (id, acct) in legacy_owners {
+            let n = stmt
+                .execute(params![acct, id])
+                .map_err(|_| "request_failed")?;
+            changed += n;
         }
     }
-    Ok(false)
+    tx.commit().map_err(|_| "request_failed")?;
+    Ok(changed)
 }
 
 pub(crate) fn list_artifacts(
     conn: &Connection,
     account_id: Option<&str>,
+    legacy_owners: &HashMap<String, String>,
     deleted: bool,
 ) -> Result<Vec<ArtifactListingRow>, &'static str> {
     let mut head_types: HashMap<String, String> = HashMap::new();
@@ -159,40 +169,57 @@ pub(crate) fn list_artifacts(
     }
 
     let query = if deleted {
-        format!(
-            "{LISTING_SQL} WHERE a.deleted_at IS NOT NULL AND (a.owner_account_id IS NULL OR a.owner_account_id = ?) ORDER BY a.deleted_at DESC, a.id DESC"
-        )
+        "SELECT a.id, a.title, a.project, COALESCE(v.author, a.session_id) AS shown_under, a.head,
+           v.pages, v.size, a.created_at, a.updated_at, a.deleted_at, a.seen,
+           (SELECT COUNT(*) FROM artifact_files f WHERE f.artifact_id = a.id AND f.n = a.head) AS files,
+           EXISTS (SELECT 1 FROM artifact_files f
+             WHERE f.artifact_id = a.id AND f.n = a.head AND f.path = 'canvas.json') AS canvas,
+           a.owner_account_id
+         FROM artifacts a JOIN artifact_versions v ON v.artifact_id = a.id AND v.n = a.head
+         WHERE a.deleted_at IS NOT NULL ORDER BY a.deleted_at DESC, a.id DESC"
     } else {
-        format!(
-            "{LISTING_SQL} WHERE a.deleted_at IS NULL AND (a.owner_account_id IS NULL OR a.owner_account_id = ?) ORDER BY a.updated_at DESC, a.id DESC"
-        )
+        "SELECT a.id, a.title, a.project, COALESCE(v.author, a.session_id) AS shown_under, a.head,
+           v.pages, v.size, a.created_at, a.updated_at, a.deleted_at, a.seen,
+           (SELECT COUNT(*) FROM artifact_files f WHERE f.artifact_id = a.id AND f.n = a.head) AS files,
+           EXISTS (SELECT 1 FROM artifact_files f
+             WHERE f.artifact_id = a.id AND f.n = a.head AND f.path = 'canvas.json') AS canvas,
+           a.owner_account_id
+         FROM artifacts a JOIN artifact_versions v ON v.artifact_id = a.id AND v.n = a.head
+         WHERE a.deleted_at IS NULL ORDER BY a.updated_at DESC, a.id DESC"
     };
-    let mut stmt = conn.prepare(&query).map_err(|_| "request_failed")?;
+    let mut stmt = conn.prepare(query).map_err(|_| "request_failed")?;
     let rows = stmt
-        .query_map(params![account_id], |row| {
+        .query_map([], |row| {
             let id: String = row.get(0)?;
-            Ok(ArtifactListingRow {
-                id,
-                title: row.get(1)?,
-                project: row.get(2)?,
-                shown_under: row.get(3)?,
-                head: row.get(4)?,
-                pages: row.get(5)?,
-                size: row.get(6)?,
-                created_at: row.get(7)?,
-                updated_at: row.get(8)?,
-                deleted_at: row.get(9)?,
-                seen: row.get(10)?,
-                files: row.get(11)?,
-                canvas: row.get::<_, i64>(12)? == 1,
-                type_name: None,
-            })
+            Ok((
+                ArtifactListingRow {
+                    id,
+                    title: row.get(1)?,
+                    project: row.get(2)?,
+                    shown_under: row.get(3)?,
+                    head: row.get(4)?,
+                    pages: row.get(5)?,
+                    size: row.get(6)?,
+                    created_at: row.get(7)?,
+                    updated_at: row.get(8)?,
+                    deleted_at: row.get(9)?,
+                    seen: row.get(10)?,
+                    files: row.get(11)?,
+                    canvas: row.get::<_, i64>(12)? == 1,
+                    type_name: None,
+                },
+                row.get::<_, Option<String>>(13)?,
+            ))
         })
         .map_err(|_| "request_failed")?;
 
     let mut out = Vec::new();
     for r in rows {
-        let mut item = r.map_err(|_| "request_failed")?;
+        let (mut item, db_owner) = r.map_err(|_| "request_failed")?;
+        let eff_owner = effective_owner(db_owner.as_deref(), &item.id, legacy_owners);
+        if !artifact_visible(eff_owner, account_id) {
+            continue;
+        }
         let typ = head_types.get(&item.id).cloned();
         if let Some(ref t) = typ
             && !is_artifact_type_name(t)
@@ -208,15 +235,14 @@ pub(crate) fn list_artifacts(
 pub(crate) fn hidden_ids(
     conn: &Connection,
     account_id: Option<&str>,
+    legacy_owners: &HashMap<String, String>,
 ) -> Result<Vec<String>, &'static str> {
     let mut stmt = conn
-        .prepare(
-            "SELECT id FROM artifacts WHERE owner_account_id IS NOT NULL AND (? IS NULL OR owner_account_id != ?)",
-        )
+        .prepare("SELECT id, owner_account_id FROM artifacts")
         .map_err(|_| "request_failed")?;
     let rows = stmt
-        .query_map(params![account_id, account_id], |row| {
-            row.get::<_, String>(0)
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
         })
         .map_err(|_| "request_failed")?;
     let mut out = Vec::new();
@@ -225,8 +251,13 @@ pub(crate) fn hidden_ids(
         if out.len() >= MAX_HIDDEN_IDS {
             break;
         }
-        let id = r.map_err(|_| "request_failed")?;
-        if is_artifact_id(&id) && seen.insert(id.clone()) {
+        let (id, db_owner) = r.map_err(|_| "request_failed")?;
+        let eff_owner = effective_owner(db_owner.as_deref(), &id, legacy_owners);
+        if eff_owner.is_some()
+            && !artifact_visible(eff_owner, account_id)
+            && is_artifact_id(&id)
+            && seen.insert(id.clone())
+        {
             out.push(id);
         }
     }
@@ -237,6 +268,7 @@ pub(crate) fn get_artifact_record(
     conn: &Connection,
     id: &str,
     account_id: Option<&str>,
+    legacy_owners: &HashMap<String, String>,
 ) -> Result<ArtifactRecord, &'static str> {
     let row = conn
         .query_row(
@@ -260,11 +292,21 @@ pub(crate) fn get_artifact_record(
         )
         .optional()
         .map_err(|_| "request_failed")?;
-    let Some(artifact) = row else {
+    let Some(mut artifact) = row else {
         return Err("not_found");
     };
-    if !artifact_visible(artifact.owner_account_id.as_deref(), account_id) {
+    let eff_owner = effective_owner(
+        artifact.owner_account_id.as_deref(),
+        &artifact.id,
+        legacy_owners,
+    );
+    if !artifact_visible(eff_owner, account_id) {
         return Err("not_found");
+    }
+    if artifact.owner_account_id.is_none()
+        && let Some(claimed) = legacy_owners.get(&artifact.id)
+    {
+        artifact.owner_account_id = Some(claimed.clone());
     }
     // Check if head has an unsupported newer type (same exclusion as listArtifacts).
     let head_type: Option<String> = conn
@@ -312,8 +354,9 @@ pub(crate) fn get_found_version(
     id: &str,
     version: Option<i64>,
     account_id: Option<&str>,
+    legacy_owners: &HashMap<String, String>,
 ) -> Result<FoundVersion, &'static str> {
-    let artifact = get_artifact_record(conn, id, account_id)?;
+    let artifact = get_artifact_record(conn, id, account_id, legacy_owners)?;
     let n = version.unwrap_or(artifact.head);
     let ver = conn
         .query_row(
@@ -364,8 +407,9 @@ pub(crate) fn get_versions(
     conn: &Connection,
     id: &str,
     account_id: Option<&str>,
+    legacy_owners: &HashMap<String, String>,
 ) -> Result<Vec<VersionRecord>, &'static str> {
-    get_artifact_record(conn, id, account_id)?;
+    get_artifact_record(conn, id, account_id, legacy_owners)?;
     let mut stmt = conn
         .prepare(
             "SELECT n, size, pages, author, note, created_at FROM artifact_versions WHERE artifact_id = ? ORDER BY n DESC",
@@ -501,7 +545,8 @@ pub(crate) fn see_artifact(
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|_| "request_failed")?;
-    let artifact = get_artifact_record(&tx, id, account_id)?;
+    let empty_legacy = HashMap::new();
+    let artifact = get_artifact_record(&tx, id, account_id, &empty_legacy)?;
     if artifact.deleted_at.is_some() {
         return Ok((artifact.seen, false));
     }
@@ -531,7 +576,8 @@ pub(crate) fn rename_artifact(
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|_| "request_failed")?;
-    let artifact = get_artifact_record(&tx, id, account_id)?;
+    let empty_legacy = HashMap::new();
+    let artifact = get_artifact_record(&tx, id, account_id, &empty_legacy)?;
     if artifact.deleted_at.is_some() {
         return Err("conflict");
     }
@@ -560,7 +606,8 @@ pub(crate) fn trash_artifact(
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|_| "request_failed")?;
-    let artifact = get_artifact_record(&tx, id, account_id)?;
+    let empty_legacy = HashMap::new();
+    let artifact = get_artifact_record(&tx, id, account_id, &empty_legacy)?;
     if artifact.deleted_at.is_some() {
         return Err("conflict");
     }
@@ -585,7 +632,8 @@ pub(crate) fn restore_artifact(
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|_| "request_failed")?;
-    let artifact = get_artifact_record(&tx, id, account_id)?;
+    let empty_legacy = HashMap::new();
+    let artifact = get_artifact_record(&tx, id, account_id, &empty_legacy)?;
     if artifact.deleted_at.is_none() {
         return Err("conflict");
     }
@@ -611,7 +659,8 @@ pub(crate) fn erase_artifact(
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|_| "request_failed")?;
-    let artifact = get_artifact_record(&tx, id, account_id)?;
+    let empty_legacy = HashMap::new();
+    let artifact = get_artifact_record(&tx, id, account_id, &empty_legacy)?;
     if artifact.deleted_at.is_none() {
         return Err("conflict");
     }
@@ -707,7 +756,8 @@ pub(crate) fn restore_version(
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|_| "request_failed")?;
-    let artifact = get_artifact_record(&tx, id, account_id)?;
+    let empty_legacy = HashMap::new();
+    let artifact = get_artifact_record(&tx, id, account_id, &empty_legacy)?;
     if artifact.deleted_at.is_some() {
         return Err("conflict");
     }
@@ -822,7 +872,8 @@ pub(super) fn write_version(
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|_| "request_failed")?;
-    let artifact = get_artifact_record(&tx, id, account_id)?;
+    let empty_legacy = HashMap::new();
+    let artifact = get_artifact_record(&tx, id, account_id, &empty_legacy)?;
     if artifact.deleted_at.is_some() {
         return Err("conflict");
     }
@@ -1043,8 +1094,9 @@ pub(crate) fn read_threads(
     conn: &Connection,
     id: &str,
     account_id: Option<&str>,
+    legacy_owners: &HashMap<String, String>,
 ) -> Result<Vec<CommentThreadRow>, &'static str> {
-    get_artifact_record(conn, id, account_id)?;
+    get_artifact_record(conn, id, account_id, legacy_owners)?;
     let mut comments_by_thread: HashMap<String, Vec<ArtifactCommentRow>> = HashMap::new();
     {
         let mut stmt = conn
@@ -1118,7 +1170,8 @@ pub(crate) fn reanchor_threads(
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|_| "request_failed")?;
-    get_artifact_record(&tx, id, account_id)?;
+    let empty_legacy = HashMap::new();
+    get_artifact_record(&tx, id, account_id, &empty_legacy)?;
     for (tid, anchor) in updates {
         let json_str = serde_json::to_string(&serialize_comment_anchor(anchor))
             .map_err(|_| "request_failed")?;
@@ -1144,7 +1197,8 @@ pub(crate) fn add_thread(
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|_| "request_failed")?;
-    let artifact = get_artifact_record(&tx, id, account_id)?;
+    let empty_legacy = HashMap::new();
+    let artifact = get_artifact_record(&tx, id, account_id, &empty_legacy)?;
     if artifact.deleted_at.is_some() {
         return Err("conflict");
     }
@@ -1187,7 +1241,8 @@ pub(crate) fn reply_thread(
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|_| "request_failed")?;
-    let artifact = get_artifact_record(&tx, id, account_id)?;
+    let empty_legacy = HashMap::new();
+    let artifact = get_artifact_record(&tx, id, account_id, &empty_legacy)?;
     if artifact.deleted_at.is_some() {
         return Err("conflict");
     }
@@ -1244,7 +1299,8 @@ pub(crate) fn resolve_thread(
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|_| "request_failed")?;
-    let artifact = get_artifact_record(&tx, id, account_id)?;
+    let empty_legacy = HashMap::new();
+    let artifact = get_artifact_record(&tx, id, account_id, &empty_legacy)?;
     if artifact.deleted_at.is_some() {
         return Err("conflict");
     }
@@ -1276,7 +1332,8 @@ pub(crate) fn delete_thread(
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|_| "request_failed")?;
-    let artifact = get_artifact_record(&tx, id, account_id)?;
+    let empty_legacy = HashMap::new();
+    let artifact = get_artifact_record(&tx, id, account_id, &empty_legacy)?;
     if artifact.deleted_at.is_some() {
         return Err("conflict");
     }
@@ -1304,7 +1361,8 @@ pub(crate) fn delete_comment_message(
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|_| "request_failed")?;
-    let artifact = get_artifact_record(&tx, id, account_id)?;
+    let empty_legacy = HashMap::new();
+    let artifact = get_artifact_record(&tx, id, account_id, &empty_legacy)?;
     if artifact.deleted_at.is_some() {
         return Err("conflict");
     }
@@ -1397,7 +1455,8 @@ pub(crate) fn repin_thread(
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|_| "request_failed")?;
-    let artifact = get_artifact_record(&tx, id, account_id)?;
+    let empty_legacy = HashMap::new();
+    let artifact = get_artifact_record(&tx, id, account_id, &empty_legacy)?;
     if artifact.deleted_at.is_some() {
         return Err("conflict");
     }
@@ -1430,7 +1489,8 @@ pub(crate) fn mark_threads_sent(
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|_| "request_failed")?;
-    let artifact = get_artifact_record(&tx, id, account_id)?;
+    let empty_legacy = HashMap::new();
+    let artifact = get_artifact_record(&tx, id, account_id, &empty_legacy)?;
     if artifact.deleted_at.is_some() {
         return Err("conflict");
     }
@@ -1503,17 +1563,18 @@ pub(crate) fn mark_threads_sent(
 pub(crate) fn list_consents(
     conn: &Connection,
     account_id: Option<&str>,
+    legacy_owners: &HashMap<String, String>,
 ) -> Result<Vec<ConsentDbRow>, &'static str> {
     let mut stmt = conn
         .prepare(
-            "SELECT a.id, a.title, a.project, group_concat(c.capability) AS capabilities
+            "SELECT a.id, a.title, a.project, group_concat(c.capability) AS capabilities, a.owner_account_id
              FROM artifact_consents c JOIN artifacts a ON a.id = c.artifact_id
-             WHERE a.deleted_at IS NULL AND (a.owner_account_id IS NULL OR a.owner_account_id = ?)
+             WHERE a.deleted_at IS NULL
              GROUP BY a.id ORDER BY a.title COLLATE NOCASE, a.id",
         )
         .map_err(|_| "request_failed")?;
     let rows = stmt
-        .query_map(params![account_id], |r| {
+        .query_map([], |r| {
             let raw_caps: String = r.get(3)?;
             let mut caps: Vec<String> = raw_caps
                 .split(',')
@@ -1522,12 +1583,15 @@ pub(crate) fn list_consents(
                 .collect();
             caps.sort();
             caps.dedup();
-            Ok(ConsentDbRow {
-                id: r.get(0)?,
-                title: r.get(1)?,
-                project: r.get(2)?,
-                capabilities: caps,
-            })
+            Ok((
+                ConsentDbRow {
+                    id: r.get(0)?,
+                    title: r.get(1)?,
+                    project: r.get(2)?,
+                    capabilities: caps,
+                },
+                r.get::<_, Option<String>>(4)?,
+            ))
         })
         .map_err(|_| "request_failed")?;
     let mut out = Vec::new();
@@ -1535,9 +1599,283 @@ pub(crate) fn list_consents(
         if out.len() >= MAX_CONSENTS {
             break;
         }
+        let (row, db_owner) = r.map_err(|_| "request_failed")?;
+        let eff_owner = effective_owner(db_owner.as_deref(), &row.id, legacy_owners);
+        if artifact_visible(eff_owner, account_id) {
+            out.push(row);
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn has_consent(
+    conn: &Connection,
+    id: &str,
+    capability: &str,
+) -> Result<bool, &'static str> {
+    let found: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM artifact_consents WHERE artifact_id = ? AND capability = ? LIMIT 1",
+            params![id, capability],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|_| "request_failed")?;
+    Ok(found.is_some())
+}
+
+// ---------------------------------------------------------------------------
+// Artifact runtime data store (`artifact_data` / `artifact_data_totals`)
+// ---------------------------------------------------------------------------
+
+pub(crate) fn data_collections(
+    conn: &Connection,
+    artifact_id: &str,
+) -> Result<Vec<String>, &'static str> {
+    let mut stmt = conn
+        .prepare("SELECT DISTINCT collection FROM artifact_data WHERE artifact_id = ? ORDER BY collection")
+        .map_err(|_| "request_failed")?;
+    let rows = stmt
+        .query_map(params![artifact_id], |r| r.get::<_, String>(0))
+        .map_err(|_| "request_failed")?;
+    let mut out = Vec::new();
+    for r in rows {
         out.push(r.map_err(|_| "request_failed")?);
     }
     Ok(out)
+}
+
+pub(crate) fn data_get(
+    conn: &Connection,
+    artifact_id: &str,
+    collection: &str,
+    doc_id: &str,
+) -> Result<Option<Value>, &'static str> {
+    let row: Option<(String, i64, i64)> = conn
+        .query_row(
+            "SELECT json, version, updated_at FROM artifact_data WHERE artifact_id = ? AND collection = ? AND doc_id = ?",
+            params![artifact_id, collection, doc_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(|_| "request_failed")?;
+    let Some((raw_json, version, updated_at)) = row else {
+        return Ok(None);
+    };
+    let value: Value = serde_json::from_str(&raw_json).map_err(|_| "request_failed")?;
+    Ok(Some(json!({
+        "id": doc_id,
+        "version": version,
+        "updatedAt": updated_at,
+        "value": value,
+    })))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn data_put(
+    conn: &mut Connection,
+    artifact_id: &str,
+    collection: &str,
+    doc_id: &str,
+    input: &Value,
+    merge: bool,
+    base_version: Option<i64>,
+    at: i64,
+) -> Result<(String, i64), &'static str> {
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|_| "request_failed")?;
+    let existing: Option<(String, i64, i64)> = tx
+        .query_row(
+            "SELECT json, size, version FROM artifact_data WHERE artifact_id = ? AND collection = ? AND doc_id = ?",
+            params![artifact_id, collection, doc_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(|_| "request_failed")?;
+
+    let (cur_ver, old_size, next_val) = match existing {
+        Some((raw, sz, ver)) => {
+            if let Some(exp) = base_version
+                && exp != ver
+            {
+                return Err("conflict");
+            }
+            let val = if merge {
+                let mut cur: Value = serde_json::from_str(&raw).map_err(|_| "request_failed")?;
+                let (Some(cur_obj), Some(patch_obj)) = (cur.as_object_mut(), input.as_object())
+                else {
+                    return Err("invalid_request");
+                };
+                for (k, v) in patch_obj {
+                    if v.is_null() {
+                        cur_obj.remove(k);
+                    } else {
+                        cur_obj.insert(k.clone(), v.clone());
+                    }
+                }
+                cur
+            } else {
+                input.clone()
+            };
+            (ver, sz, val)
+        }
+        None => {
+            if let Some(exp) = base_version
+                && exp != 0
+            {
+                return Err("conflict");
+            }
+            if merge && !input.is_object() {
+                return Err("invalid_request");
+            }
+            (0, 0, input.clone())
+        }
+    };
+
+    let serialized = serde_json::to_string(&next_val).map_err(|_| "invalid_request")?;
+    let new_size = serialized.len();
+    if new_size > MAX_DATA_DOC_BYTES {
+        return Err("text_too_long");
+    }
+    let cur_total: i64 = tx
+        .query_row(
+            "SELECT bytes FROM artifact_data_totals WHERE artifact_id = ?",
+            params![artifact_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|_| "request_failed")?
+        .unwrap_or(0);
+    let next_total = cur_total
+        .saturating_sub(old_size)
+        .saturating_add(new_size as i64);
+    if next_total > MAX_DATA_TOTAL_BYTES {
+        return Err("text_too_long");
+    }
+    let next_ver = cur_ver + 1;
+    tx.execute(
+        "INSERT INTO artifact_data (artifact_id, collection, doc_id, json, size, version, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (artifact_id, collection, doc_id) DO UPDATE SET
+           json = excluded.json,
+           size = excluded.size,
+           version = excluded.version,
+           updated_at = excluded.updated_at",
+        params![artifact_id, collection, doc_id, serialized, new_size as i64, next_ver, at],
+    )
+    .map_err(|_| "request_failed")?;
+    tx.execute(
+        "INSERT INTO artifact_data_totals (artifact_id, bytes, seq) VALUES (?, ?, 1)
+         ON CONFLICT (artifact_id) DO UPDATE SET bytes = excluded.bytes, seq = seq + 1",
+        params![artifact_id, next_total],
+    )
+    .map_err(|_| "request_failed")?;
+    tx.commit().map_err(|_| "request_failed")?;
+    Ok((doc_id.to_owned(), next_ver))
+}
+
+pub(crate) fn data_delete(
+    conn: &mut Connection,
+    artifact_id: &str,
+    collection: &str,
+    doc_id: &str,
+    base_version: Option<i64>,
+) -> Result<bool, &'static str> {
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|_| "request_failed")?;
+    let existing: Option<(i64, i64)> = tx
+        .query_row(
+            "SELECT size, version FROM artifact_data WHERE artifact_id = ? AND collection = ? AND doc_id = ?",
+            params![artifact_id, collection, doc_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|_| "request_failed")?;
+    let Some((old_size, ver)) = existing else {
+        return Ok(false);
+    };
+    if let Some(exp) = base_version
+        && exp != ver
+    {
+        return Err("conflict");
+    }
+    tx.execute(
+        "DELETE FROM artifact_data WHERE artifact_id = ? AND collection = ? AND doc_id = ?",
+        params![artifact_id, collection, doc_id],
+    )
+    .map_err(|_| "request_failed")?;
+    tx.execute(
+        "UPDATE artifact_data_totals SET bytes = MAX(0, bytes - ?), seq = seq + 1 WHERE artifact_id = ?",
+        params![old_size, artifact_id],
+    )
+    .map_err(|_| "request_failed")?;
+    tx.commit().map_err(|_| "request_failed")?;
+    Ok(true)
+}
+
+pub(crate) fn data_list(
+    conn: &Connection,
+    artifact_id: &str,
+    collection: &str,
+    after: Option<&str>,
+    limit: usize,
+) -> Result<Value, &'static str> {
+    let fetch = (limit + 1) as i64;
+    let mut stmt = if after.is_some() {
+        conn.prepare(
+            "SELECT doc_id, json, version, updated_at FROM artifact_data
+             WHERE artifact_id = ? AND collection = ? AND doc_id > ?
+             ORDER BY doc_id LIMIT ?",
+        )
+    } else {
+        conn.prepare(
+            "SELECT doc_id, json, version, updated_at FROM artifact_data
+             WHERE artifact_id = ? AND collection = ?
+             ORDER BY doc_id LIMIT ?",
+        )
+    }
+    .map_err(|_| "request_failed")?;
+
+    let mut items = Vec::new();
+    let mut next_cursor: Option<String> = None;
+    let map_row = |r: &rusqlite::Row<'_>| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, i64>(2)?,
+            r.get::<_, i64>(3)?,
+        ))
+    };
+    let rows_vec: Vec<(String, String, i64, i64)> = if let Some(cur) = after {
+        stmt.query_map(params![artifact_id, collection, cur, fetch], map_row)
+            .map_err(|_| "request_failed")?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| "request_failed")?
+    } else {
+        stmt.query_map(params![artifact_id, collection, fetch], map_row)
+            .map_err(|_| "request_failed")?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| "request_failed")?
+    };
+
+    for (idx, (did, raw_json, ver, updated_at)) in rows_vec.into_iter().enumerate() {
+        if idx >= limit {
+            next_cursor = items
+                .last()
+                .and_then(|v: &Value| v.get("id").and_then(Value::as_str).map(ToOwned::to_owned));
+            break;
+        }
+        let val: Value = serde_json::from_str(&raw_json).map_err(|_| "request_failed")?;
+        items.push(json!({
+            "id": did,
+            "version": ver,
+            "updatedAt": updated_at,
+            "value": val,
+        }));
+    }
+    Ok(json!({ "items": items, "next": next_cursor }))
 }
 
 pub(crate) fn revoke_consent(

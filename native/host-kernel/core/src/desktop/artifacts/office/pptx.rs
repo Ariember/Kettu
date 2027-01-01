@@ -54,8 +54,9 @@ pub(crate) struct PptxImport {
 fn map_archive_err(e: ArchiveError) -> OfficeError {
     match e {
         ArchiveError::TooLarge => OfficeError::TooLarge,
-        ArchiveError::Unsupported => OfficeError::NeedsHost,
-        ArchiveError::Unsafe | ArchiveError::Invalid => OfficeError::Invalid,
+        ArchiveError::Unsupported | ArchiveError::Unsafe | ArchiveError::Invalid => {
+            OfficeError::Invalid
+        }
     }
 }
 
@@ -1858,7 +1859,7 @@ pub(crate) fn write_pptx_deck(
     max_bytes: usize,
 ) -> Result<Vec<u8>, OfficeError> {
     if deck_has_diagrams(deck) {
-        return Err(OfficeError::NeedsHost);
+        return Err(OfficeError::Unsupported);
     }
     let slides = deck
         .get("slides")

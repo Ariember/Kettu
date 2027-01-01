@@ -5,15 +5,16 @@
 //! (`fenceLanguages`), and `src/host-services/sharing/content-files.ts` (`viewerOf`).
 
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use serde_json::Value;
 use unicode_normalization::UnicodeNormalization;
 
-use crate::desktop::account::store::{is_regular_single_link_file, is_symlink_or_reparse};
+use crate::desktop::account::store::{
+    check_regular_file_or_missing, is_symlink_or_reparse, read_checked_file,
+};
 
 use super::auto::with_meta;
 use super::kettu::PageFile;
@@ -495,26 +496,11 @@ fn read_parts_manifest(
     languages: &[String],
 ) -> Result<Option<Vec<String>>, SharingFailure> {
     let parts_path = root.join("parts.json");
-    let meta = match fs::symlink_metadata(&parts_path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(SharingFailure::Failed),
-    };
-    if is_symlink_or_reparse(&meta)
-        || !is_regular_single_link_file(&meta)
-        || meta.len() > MAX_VIEWER_PARTS_BYTES
-    {
-        return Err(SharingFailure::Failed);
-    }
-    let mut raw = Vec::new();
-    File::open(&parts_path)
+    let Some(raw) = read_checked_file(&parts_path, MAX_VIEWER_PARTS_BYTES)
         .map_err(|_| SharingFailure::Failed)?
-        .take(MAX_VIEWER_PARTS_BYTES + 1)
-        .read_to_end(&mut raw)
-        .map_err(|_| SharingFailure::Failed)?;
-    if raw.len() as u64 > MAX_VIEWER_PARTS_BYTES {
-        return Err(SharingFailure::Failed);
-    }
+    else {
+        return Ok(None);
+    };
     let val: Value = serde_json::from_slice(&raw).map_err(|_| SharingFailure::Failed)?;
     let obj = val.as_object().ok_or(SharingFailure::Failed)?;
     let Some(entry_val) = obj.get(entry) else {
@@ -588,7 +574,7 @@ fn collect_safe_tree(
         if meta.is_dir() {
             collect_safe_tree(&path, &rel, out, seen)?;
         } else {
-            if !is_regular_single_link_file(&meta) {
+            if !matches!(check_regular_file_or_missing(&path), Ok(true)) {
                 return Err(SharingFailure::Failed);
             }
             if name.ends_with(".map") {
@@ -625,19 +611,9 @@ fn read_checked_viewer_file(root: &Path, rel: &str) -> Result<Vec<u8>, SharingFa
                 return Err(SharingFailure::Failed);
             }
         } else {
-            if !is_regular_single_link_file(&meta) || meta.len() as usize > MAX_VIEWER_FILE_BYTES {
-                return Err(SharingFailure::Failed);
-            }
-            let mut buf = Vec::with_capacity(meta.len() as usize);
-            File::open(&cur)
+            return read_checked_file(&cur, MAX_VIEWER_FILE_BYTES as u64)
                 .map_err(|_| SharingFailure::Failed)?
-                .take((MAX_VIEWER_FILE_BYTES + 1) as u64)
-                .read_to_end(&mut buf)
-                .map_err(|_| SharingFailure::Failed)?;
-            if buf.len() > MAX_VIEWER_FILE_BYTES {
-                return Err(SharingFailure::Failed);
-            }
-            return Ok(buf);
+                .ok_or(SharingFailure::Failed);
         }
     }
     Err(SharingFailure::Failed)

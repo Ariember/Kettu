@@ -5,10 +5,10 @@
 //! and GPUI `account_context` in `native/desktop/preview/live-bot-account-context.ts`.
 //!
 //! `remote/account.json` persists only the OAuth refresh token (`The access token
-//! is never written down` in `src/host-services/account/store.ts`). Cold profile
-//! recovery therefore preflights `Err("needs_host")` before any side effects when
-//! an official route requires an OAuth refresh, and never substitutes the refresh
-//! token as a connector bearer token.
+//! is never written down` in `src/host-services/account/store.ts`). Official target
+//! resolution therefore returns `Err("auth_required")` before any side effects when
+//! no live OAuth access token is supplied, and never substitutes the refresh token
+//! as a connector bearer token.
 
 pub(super) mod pin;
 mod relay;
@@ -34,8 +34,6 @@ use crate::desktop::account::store::{
 use crate::desktop::account::vault::{
     CredentialCipher, SystemCredentialCipher, open_account_token,
 };
-
-use super::super::NEEDS_HOST;
 
 pub const DEFAULT_OFFICIAL_CONNECTORS_URL: &str = "https://connectors.kettu.sh";
 
@@ -96,11 +94,12 @@ fn process_env(key: &str) -> EnvVar {
 /// Returns:
 /// - `Ok(None)` when cloud/onboarding is off or no account is signed in (and no
 ///   own relay is configured), without reading credentials or mutating disk.
-/// - `Err("needs_host")` strictly before any side effects when settings/paths
-///   are invalid, a proxy or own/pinned relay is configured, the official
-///   connector origin override is outside the strict allowlist, OS credentials
-///   are unreadable, or signed-in official login recovery requires an OAuth
-///   refresh.
+/// - Precise domain errors (`invalid_path`, `invalid_request`, `unsupported_version`,
+///   `operation_restricted`, `auth_required`, `request_failed`) strictly before
+///   any side effects when settings/paths are invalid, a proxy or own/pinned relay
+///   is configured, the official connector origin override is outside the strict
+///   allowlist, OS credentials are unreadable, or official login requires an OAuth
+///   access token.
 pub fn resolve(profile: &Path, raw: &Value) -> Result<Option<Target>, &'static str> {
     resolve_with_cipher_and_env(profile, raw, None, &SystemCredentialCipher, process_env)
 }
@@ -113,15 +112,20 @@ pub fn connector_target(
     access: &crate::desktop::account::oauth::Access,
     entries: Vec<String>,
 ) -> Result<super::connector::ConnectorTarget, &'static str> {
-    let AccountLoadState::SignedIn(account) = read_account_state(profile) else {
-        return Err(NEEDS_HOST);
+    let account = match read_account_state(profile) {
+        AccountLoadState::SignedIn(account) => account,
+        AccountLoadState::SignedOut => return Err("auth_required"),
+        AccountLoadState::Unavailable => return Err("request_failed"),
     };
     if !access.matches_account(&account.profile.id) {
-        return Err(NEEDS_HOST);
+        return Err("auth_required");
     }
-    let target =
-        resolve_with_official_token(profile, raw, access.token.as_str().map_err(|_| NEEDS_HOST)?)?
-            .ok_or(NEEDS_HOST)?;
+    let target = resolve_with_official_token(
+        profile,
+        raw,
+        access.token.as_str().map_err(|_| "invalid_request")?,
+    )?
+    .ok_or("auth_required")?;
     Ok(super::connector::ConnectorTarget::new(
         target.url,
         super::SecretBytes::new(target.token.into_bytes()),
@@ -166,7 +170,7 @@ where
     // Own-relay routes require live capability probing and may use TLS pins;
     // never downgrade them to official connectors.
     if settings.has_scoped_own_relay {
-        return Err(NEEDS_HOST);
+        return Err("operation_restricted");
     }
 
     official(
@@ -191,35 +195,36 @@ fn official(
         return Ok(None);
     }
 
-    check_store_file(&account_file(profile)).map_err(|_| NEEDS_HOST)?;
+    check_store_file(&account_file(profile))?;
     let stored = match read_account_state(profile) {
         AccountLoadState::SignedOut => return Ok(None),
-        AccountLoadState::Unavailable => return Err(NEEDS_HOST),
+        AccountLoadState::Unavailable => return Err("request_failed"),
         AccountLoadState::SignedIn(account) => account,
     };
 
-    if settings.has_custom_proxy || has_proxy_env(&env_lookup) {
-        return Err(NEEDS_HOST);
+    // A cold account has no bearer to send. Proxy settings can only block
+    // dispatch after OAuth supplies one, and must still precede any writes.
+    if settings.has_custom_proxy || (official_access_token.is_some() && has_proxy_env(&env_lookup))
+    {
+        return Err("operation_restricted");
     }
 
     let url = resolve_official_connector_origin(env_lookup(CONNECTORS_URL_ENV))?;
 
     let access_token = {
-        let refresh_bytes = open_account_token(&stored, cipher).map_err(|_| NEEDS_HOST)?;
-        let refresh_text = refresh_bytes.as_str().map_err(|_| NEEDS_HOST)?;
+        let refresh_bytes = open_account_token(&stored, cipher)?;
+        let refresh_text = refresh_bytes.as_str().map_err(|_| "request_failed")?;
         if !validate_token_value(refresh_text) {
-            return Err(NEEDS_HOST);
+            return Err("request_failed");
         }
-        // `remote/account.json` holds only the OAuth refresh token; cold recovery
-        // needs the live host to perform refresh-token rotation and mint an access
-        // token in memory.
         let Some(access_token) = official_access_token else {
-            return Err(NEEDS_HOST);
+            return Err("auth_required");
         };
-        if !validate_token_value(access_token)
-            || super::ct_eq(access_token.as_bytes(), refresh_text.as_bytes())
-        {
-            return Err(NEEDS_HOST);
+        if !validate_token_value(access_token) {
+            return Err("invalid_request");
+        }
+        if super::ct_eq(access_token.as_bytes(), refresh_text.as_bytes()) {
+            return Err("operation_restricted");
         }
         access_token
     };
@@ -241,24 +246,24 @@ struct TargetSettings {
 
 fn validate_profile_root_strict(profile: &Path) -> Result<bool, &'static str> {
     let Some(text) = profile.to_str() else {
-        return Err(NEEDS_HOST);
+        return Err("invalid_path");
     };
     if text.trim().is_empty()
         || !profile.is_absolute()
         || text.contains('\0')
         || text.chars().any(char::is_control)
     {
-        return Err(NEEDS_HOST);
+        return Err("invalid_path");
     }
     match fs::symlink_metadata(profile) {
         Ok(meta) => {
             if is_symlink_or_reparse(&meta) || !meta.is_dir() {
-                return Err(NEEDS_HOST);
+                return Err("operation_restricted");
             }
             Ok(true)
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(_) => Err(NEEDS_HOST),
+        Err(_) => Err("request_failed"),
     }
 }
 
@@ -272,37 +277,42 @@ fn parse_target_settings(raw: &Value) -> Result<TargetSettings, &'static str> {
             });
         }
         Value::Object(map) => map,
-        _ => return Err(NEEDS_HOST),
+        _ => return Err("invalid_request"),
     };
 
-    if opt_bool_field(map, "unread", false)? {
-        return Err(NEEDS_HOST);
+    if opt_bool_field(map, "unread", false).map_err(|_| "invalid_request")? {
+        return Err("invalid_request");
     }
     if let Some(version) = map.get("version")
         && !version.is_null()
-        && json_i64_opt(Some(version)) != Some(1)
     {
-        return Err(NEEDS_HOST);
+        match json_i64_opt(Some(version)) {
+            Some(1) => {}
+            Some(_) => return Err("unsupported_version"),
+            None => return Err("invalid_request"),
+        }
     }
 
     let onboarded = match map.get("onboarding") {
         None | Some(Value::Null) => true,
         Some(Value::Object(ob)) => {
-            let done = opt_bool_field(ob, "done", false)?;
+            let done = opt_bool_field(ob, "done", false).map_err(|_| "invalid_request")?;
             let step = match ob.get("step") {
                 None | Some(Value::Null) => "",
                 Some(Value::String(s)) => s.as_str(),
-                Some(_) => return Err(NEEDS_HOST),
+                Some(_) => return Err("invalid_request"),
             };
             done || matches!(step, "sign-in" | "agents")
         }
-        Some(_) => return Err(NEEDS_HOST),
+        Some(_) => return Err("invalid_request"),
     };
 
     let cloud_enabled = match map.get("cloud") {
         None | Some(Value::Null) => true,
-        Some(Value::Object(cloud)) => opt_bool_field(cloud, "enabled", true)?,
-        Some(_) => return Err(NEEDS_HOST),
+        Some(Value::Object(cloud)) => {
+            opt_bool_field(cloud, "enabled", true).map_err(|_| "invalid_request")?
+        }
+        Some(_) => return Err("invalid_request"),
     };
 
     let has_custom_proxy =
@@ -331,7 +341,7 @@ fn parse_target_settings(raw: &Value) -> Result<TargetSettings, &'static str> {
 fn validate_optional_object(val: Option<&Value>) -> Result<(), &'static str> {
     match val {
         None | Some(Value::Null) | Some(Value::Object(_)) => Ok(()),
-        Some(_) => Err(NEEDS_HOST),
+        Some(_) => Err("invalid_request"),
     }
 }
 
@@ -339,20 +349,20 @@ fn parse_proxy_flag(val: Option<&Value>) -> Result<bool, &'static str> {
     let Some(val) = val.filter(|v| !v.is_null()) else {
         return Ok(false);
     };
-    let obj = val.as_object().ok_or(NEEDS_HOST)?;
+    let obj = val.as_object().ok_or("invalid_request")?;
     if obj.contains_key("sealedUrl") || obj.contains_key("url") {
         return Ok(true);
     }
     match obj.get("mode").and_then(Value::as_str) {
         Some("environment" | "off") if obj.len() == 1 => Ok(false),
         Some("custom" | "direct") => Ok(true),
-        _ => Err(NEEDS_HOST),
+        _ => Err("invalid_request"),
     }
 }
 
 fn parse_scoped_own_relay(remote: &Map<String, Value>) -> Result<bool, &'static str> {
-    let _ = opt_bool_field(remote, "officialRelay", true)?;
-    let _ = opt_bool_field(remote, "communityRelay", true)?;
+    let _ = opt_bool_field(remote, "officialRelay", true).map_err(|_| "invalid_request")?;
+    let _ = opt_bool_field(remote, "communityRelay", true).map_err(|_| "invalid_request")?;
 
     let mut legacy_relay_own = false;
     if let Some(v) = remote.get("relay")
@@ -364,14 +374,14 @@ fn parse_scoped_own_relay(remote: &Map<String, Value>) -> Result<bool, &'static 
         {
             legacy_relay_own = s == "own";
         } else {
-            return Err(NEEDS_HOST);
+            return Err("invalid_request");
         }
     }
 
     let webhook_relay_id = match remote.get("webhookRelayId") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) if super::is_relay_id(s) => Some(s.as_str()),
-        Some(_) => return Err(NEEDS_HOST),
+        Some(_) => return Err("invalid_request"),
     };
 
     let mut enabled_own_ids: Vec<&str> = Vec::new();
@@ -379,17 +389,17 @@ fn parse_scoped_own_relay(remote: &Map<String, Value>) -> Result<bool, &'static 
     if let Some(val) = remote.get("ownRelays")
         && !val.is_null()
     {
-        let arr = val.as_array().ok_or(NEEDS_HOST)?;
+        let arr = val.as_array().ok_or("invalid_request")?;
         has_nonempty_own_relays = !arr.is_empty();
         for item in arr {
-            let rec = item.as_object().ok_or(NEEDS_HOST)?;
+            let rec = item.as_object().ok_or("invalid_request")?;
             if let Some(pin) = rec.get("pin")
                 && !pin.is_null()
                 && !pin.is_string()
             {
-                return Err(NEEDS_HOST);
+                return Err("invalid_request");
             }
-            let enabled = opt_bool_field(rec, "enabled", false)?;
+            let enabled = opt_bool_field(rec, "enabled", false).map_err(|_| "invalid_request")?;
             let id = rec
                 .get("id")
                 .and_then(Value::as_str)
@@ -409,19 +419,20 @@ fn parse_scoped_own_relay(remote: &Map<String, Value>) -> Result<bool, &'static 
     let legacy_enabled = match remote.get("ownRelayEnabled") {
         None | Some(Value::Null) => legacy_relay_own,
         Some(Value::Bool(b)) => *b,
-        Some(_) => return Err(NEEDS_HOST),
+        Some(_) => return Err("invalid_request"),
     };
     if let Some(own) = remote.get("ownRelay")
         && !own.is_null()
     {
-        let rec = own.as_object().ok_or(NEEDS_HOST)?;
+        let rec = own.as_object().ok_or("invalid_request")?;
         if let Some(pin) = rec.get("pin")
             && !pin.is_null()
             && !pin.is_string()
         {
-            return Err(NEEDS_HOST);
+            return Err("invalid_request");
         }
-        let own_inner_enabled = opt_bool_field(rec, "enabled", false)?;
+        let own_inner_enabled =
+            opt_bool_field(rec, "enabled", false).map_err(|_| "invalid_request")?;
         if !has_nonempty_own_relays
             && (legacy_enabled || own_inner_enabled)
             && rec
@@ -456,7 +467,7 @@ where
 fn resolve_official_connector_origin(raw: EnvVar) -> Result<String, &'static str> {
     let text = match raw {
         EnvVar::Unset => return Ok(DEFAULT_OFFICIAL_CONNECTORS_URL.to_owned()),
-        EnvVar::NonUtf8 => return Err(NEEDS_HOST),
+        EnvVar::NonUtf8 => return Err("operation_restricted"),
         EnvVar::Text(s) => s,
     };
     let trimmed = text.trim();
@@ -468,27 +479,27 @@ fn resolve_official_connector_origin(raw: EnvVar) -> Result<String, &'static str
             .chars()
             .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '\\' | '?' | '#' | '@'))
     {
-        return Err(NEEDS_HOST);
+        return Err("operation_restricted");
     }
     let no_slash = trimmed.trim_end_matches('/');
     let rest = if no_slash.len() >= 8 && no_slash[..8].eq_ignore_ascii_case("https://") {
         &no_slash[8..]
     } else {
-        return Err(NEEDS_HOST);
+        return Err("operation_restricted");
     };
     if rest.is_empty() || rest.contains('/') {
-        return Err(NEEDS_HOST);
+        return Err("operation_restricted");
     }
     let host = match rest.split_once(':') {
         None => rest,
         Some((h, "443")) => h,
-        Some(_) => return Err(NEEDS_HOST),
+        Some(_) => return Err("operation_restricted"),
     };
     let canonical = format!("https://{}", host.to_ascii_lowercase());
     if OFFICIAL_CONNECTOR_ORIGINS.contains(&canonical.as_str()) {
         Ok(canonical)
     } else {
-        Err(NEEDS_HOST)
+        Err("operation_restricted")
     }
 }
 
@@ -581,15 +592,23 @@ fn webhook_host_file(profile: &Path) -> PathBuf {
 /// `wh-<32 lowercase hex>` host ID matching `webhookHostId` in
 /// `src/agent-host/bots/webhooks.ts`.
 ///
-/// Path restrictions and oversized/unreadable files fail with `Err("needs_host")`
-/// strictly before any write. Once persistence begins, errors never fall back to
-/// `Err("needs_host")`.
+/// Path restrictions and oversized/unreadable files fail with domain errors
+/// strictly before any write.
 fn load_or_create_host_id(profile: &Path) -> Result<String, &'static str> {
-    check_profile_dir(profile).map_err(|_| NEEDS_HOST)?;
+    check_profile_dir(profile)?;
     let file = webhook_host_file(profile);
-    check_store_file(&file).map_err(|_| NEEDS_HOST)?;
+    check_store_file(&file)?;
 
-    let existing = read_checked_file(&file, MAX_WEBHOOK_HOST_FILE_BYTES).map_err(|_| NEEDS_HOST)?;
+    let existing = read_checked_file(&file, MAX_WEBHOOK_HOST_FILE_BYTES).map_err(|err| {
+        if matches!(
+            err.kind(),
+            io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData
+        ) {
+            "operation_restricted"
+        } else {
+            REQUEST_FAILED
+        }
+    })?;
     if let Some(bytes) = existing
         && let Ok(text) = String::from_utf8(bytes)
     {

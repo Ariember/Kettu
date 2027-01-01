@@ -4,7 +4,6 @@
 
 use super::*;
 use crate::desktop::bots::{
-    NEEDS_HOST,
     inbound::load_bot_dirs,
     project::{StoredBot, StoredBotGrant, StoredGrantHoldRef},
     storage::read_role_snapshot,
@@ -61,7 +60,7 @@ fn policy(bot: &StoredBot, hook: &Value) -> ResultOf<(&'static str, &'static str
         ("pi", true) => "full-access",
         ("gemini", true) => "yolo",
         ("opencode", true) => "build",
-        _ => return Err(NEEDS_HOST),
+        _ => return Err("operation_restricted"),
     };
     Ok((if full { "full" } else { "read" }, mode))
 }
@@ -69,32 +68,52 @@ fn policy(bot: &StoredBot, hook: &Value) -> ResultOf<(&'static str, &'static str
 fn db(profile: &Path) -> ResultOf<BotsDbTx> {
     match open_bots_db_tx(profile).map_err(StateError::code)? {
         DbOpen::Ready(tx) => Ok(tx),
+        DbOpen::Missing => {
+            if has_unmigrated_legacy_requests(profile, None).map_err(StateError::code)? {
+                return Err("conflict");
+            }
+            match init_bots_db_v1(profile).map_err(StateError::code)? {
+                DbOpen::Ready(tx) => Ok(tx),
+                DbOpen::Busy => Err(CONFLICT),
+                DbOpen::Missing | DbOpen::Incompatible => Err(FAILED),
+            }
+        }
         DbOpen::Busy => Err(CONFLICT),
-        _ => Err(NEEDS_HOST),
+        DbOpen::Incompatible => Err(FAILED),
     }
 }
 
 pub(crate) fn supported(profile: &Path) -> ResultOf<()> {
-    let DbOpen::Ready(tx) = open_bots_db(profile, true).map_err(StateError::code)? else {
-        return Err(NEEDS_HOST);
-    };
-    if !verify_table_columns(
-        &tx.conn,
-        "requests",
-        &[
-            "host_id",
-            "task_id",
-            "archived",
-            "updated_at",
-            "source_session",
-            "thread_id",
-            "outside",
-        ],
-    )
-    .map_err(StateError::code)?
-        || has_unmigrated_legacy_requests(profile, Some(&tx.conn)).map_err(StateError::code)?
-    {
-        return Err(NEEDS_HOST);
+    match open_bots_db(profile, true).map_err(StateError::code)? {
+        DbOpen::Ready(tx) => {
+            if !verify_table_columns(
+                &tx.conn,
+                "requests",
+                &[
+                    "host_id",
+                    "task_id",
+                    "archived",
+                    "updated_at",
+                    "source_session",
+                    "thread_id",
+                    "outside",
+                ],
+            )
+            .map_err(StateError::code)?
+            {
+                return Err(FAILED);
+            }
+            if has_unmigrated_legacy_requests(profile, Some(&tx.conn)).map_err(StateError::code)? {
+                return Err("conflict");
+            }
+        }
+        DbOpen::Missing => {
+            if has_unmigrated_legacy_requests(profile, None).map_err(StateError::code)? {
+                return Err("conflict");
+            }
+        }
+        DbOpen::Busy => return Err(CONFLICT),
+        DbOpen::Incompatible => return Err(FAILED),
     }
     let doc = load_runtime_doc(profile).map_err(StateError::code)?;
     for dir in load_bot_dirs(profile)? {
@@ -112,7 +131,7 @@ pub(crate) fn supported(profile: &Path) -> ResultOf<()> {
                     .filter(|s| hook["id"] == s.webhook_id)
                     .any(|s| s.waiting.iter().any(|call| call.policy != policy))
             }) {
-                return Err(NEEDS_HOST);
+                return Err(CONFLICT);
             }
         }
     }
@@ -121,6 +140,18 @@ pub(crate) fn supported(profile: &Path) -> ResultOf<()> {
 
 fn verify_hook(bot: &StoredBot, hook: &Value) -> ResultOf<()> {
     policy(bot, hook)?;
+    if !matches!(&hook["maxLevel"], Value::Null | Value::String(_))
+        || !matches!(
+            hook["maxLevel"].as_str(),
+            None | Some("read" | "write" | "commands" | "full")
+        )
+        || hook["instruction"]
+            .as_str()
+            .is_none_or(|s| s.trim().is_empty())
+        || hook["id"].as_str().is_none_or(|s| !is_id(s, 16, 64, true))
+    {
+        return Err("invalid_request");
+    }
     if bot.is_external
         || bot.has_enabled_channel
         || bot.relocated_to.is_some()
@@ -129,25 +160,15 @@ fn verify_hook(bot: &StoredBot, hook: &Value) -> ResultOf<()> {
         || bot.legacy_limits
         || bot.legacy_topics
         || (!hook["callbackUrl"].is_null() && callback::url(hook).is_none())
-        || !matches!(&hook["maxLevel"], Value::Null | Value::String(_))
-        || !matches!(
-            hook["maxLevel"].as_str(),
-            None | Some("read" | "write" | "commands" | "full")
-        )
         || !hook["project"]["hostId"].is_null()
         || bot.limits.inactivity_limit_minutes.is_some()
         || bot.limits.max_unattended_rounds.is_some()
-        || hook["instruction"]
-            .as_str()
-            .is_none_or(|s| s.trim().is_empty())
-        || hook["id"].as_str().is_none_or(|s| !is_id(s, 16, 64, true))
     {
-        return Err(NEEDS_HOST);
+        return Err("operation_restricted");
     }
     if !hook["project"].is_null() {
-        let path = hook["project"]["path"].as_str().ok_or(NEEDS_HOST)?;
-        // Only exact registered projects. Extra folders and inherited grants
-        // require the live host's canonicalization and writer coordination.
+        let path = hook["project"]["path"].as_str().ok_or("invalid_request")?;
+        // Only exact registered local projects without parent-dir traversal.
         if !bot.grants.iter().any(|grant| {
             matches!(grant,
             StoredBotGrant::Project { host_id: None, path: granted, .. } if granted == path)
@@ -156,7 +177,7 @@ fn verify_hook(bot: &StoredBot, hook: &Value) -> ResultOf<()> {
                 .components()
                 .any(|c| c == std::path::Component::ParentDir)
         {
-            return Err(NEEDS_HOST);
+            return Err("operation_restricted");
         }
     }
     Ok(())
@@ -171,9 +192,11 @@ fn workspace(profile: &Path, bot_id: &str) -> ResultOf<String> {
     }
     let meta = fs::symlink_metadata(&dir).map_err(|_| FAILED)?;
     if !meta.is_dir() || is_symlink_or_reparse(&meta) {
-        return Err(NEEDS_HOST);
+        return Err("operation_restricted");
     }
-    dir.to_str().map(str::to_owned).ok_or(NEEDS_HOST)
+    dir.to_str()
+        .map(str::to_owned)
+        .ok_or("operation_restricted")
 }
 
 fn request_id() -> ResultOf<String> {
@@ -204,12 +227,12 @@ pub struct Work {
 fn check_quota(profile: &Path, agent: &str, model: Option<&str>, now: i64) -> ResultOf<()> {
     let limits = CachedLimitsContext::load(profile)?;
     if model.is_some_and(is_provider_model_choice) || limits.official_disabled.contains(agent) {
-        return Err(NEEDS_HOST);
+        return Err("operation_restricted");
     }
     if let Some(list) = limits.limits.get(agent)
         && !unattended_limits(list, limits.model_options.get(agent), model, now).is_empty()
     {
-        return Err(NEEDS_HOST);
+        return Err("operation_restricted");
     }
     Ok(())
 }
@@ -231,24 +254,26 @@ pub fn next(profile: &Path, now: i64) -> ResultOf<Option<Work>> {
     else {
         return Ok(None);
     };
-    if now.saturating_sub(call.at) >= MAX_WAIT_MS || !is_bot_id(id) {
-        return Err(NEEDS_HOST);
+    if !is_bot_id(id) {
+        return Err("invalid_request");
+    }
+    if now.saturating_sub(call.at) >= MAX_WAIT_MS {
+        return Err("webhook_expired");
     }
     let raw = read_safe_json(profile, &["bots", id, "bot.json"], MAX_SMALL_JSON_BYTES)?
-        .ok_or(NEEDS_HOST)?;
+        .ok_or(CONFLICT)?;
     let bot = parse_stored_bot(&raw, id, &[])?;
     let hook = raw["webhooks"]
         .as_array()
         .and_then(|items| items.iter().find(|hook| hook["id"] == slot.webhook_id))
-        .ok_or(NEEDS_HOST)?;
+        .ok_or(CONFLICT)?;
     verify_hook(&bot, hook)?;
     let (level, mode) = policy(&bot, hook)?;
-    if call.policy != policy_digest(&raw, hook)
-        || bot.paused
-        || bot.collab.private
-        || hook["enabled"] == false
-    {
-        return Err(NEEDS_HOST);
+    if call.policy != policy_digest(&raw, hook) {
+        return Err(CONFLICT);
+    }
+    if bot.paused || bot.collab.private || hook["enabled"] == false {
+        return Err("operation_restricted");
     }
     let agent = hook["start"]["agentId"]
         .as_str()
@@ -275,14 +300,13 @@ pub fn next(profile: &Path, now: i64) -> ResultOf<Option<Work>> {
             (path.to_owned(), name.to_owned(), false)
         }
         None if slot.place.is_empty() => (workspace(profile, id)?, bot.name.clone(), true),
-        _ => return Err(NEEDS_HOST),
+        _ => return Err(CONFLICT),
     };
     let tx = db(profile)?;
     if db_request_of_call_exists(&tx.conn, id, &slot.webhook_id, &call.delivery_id)
         .map_err(StateError::code)?
     {
-        // Recovery must reconcile the already claimed request first.
-        return Err(NEEDS_HOST);
+        return Err("conflict");
     }
     let idle = hook["sessionIdleMinutes"]
         .as_i64()
@@ -298,8 +322,8 @@ pub fn next(profile: &Path, now: i64) -> ResultOf<Option<Work>> {
         let json: String = tx.conn.query_row(
             "SELECT json FROM requests WHERE bot_id=?1 AND id=?2 AND archived=0 AND parent_id IS NULL",
             params![id, req], |row| row.get(0)
-        ).map_err(|_| NEEDS_HOST)?;
-        let old: Value = serde_json::from_str(&json).map_err(|_| NEEDS_HOST)?;
+        ).map_err(|_| CONFLICT)?;
+        let old: Value = serde_json::from_str(&json).map_err(|_| FAILED)?;
         if old["id"] != *req
             || old["botId"] != *id
             || old["source"]["kind"] != "webhook"
@@ -316,10 +340,10 @@ pub fn next(profile: &Path, now: i64) -> ResultOf<Option<Work>> {
             || old["model"].as_str() != model.as_deref()
             || old["effort"].as_str() != effort.as_deref()
         {
-            return Err(NEEDS_HOST);
+            return Err(CONFLICT);
         }
-        created = old["createdAt"].as_i64().ok_or(NEEDS_HOST)?;
-        session = Some(old["sessionId"].as_str().ok_or(NEEDS_HOST)?.to_owned());
+        created = old["createdAt"].as_i64().ok_or(FAILED)?;
+        session = Some(old["sessionId"].as_str().ok_or(CONFLICT)?.to_owned());
         previous = Some(json);
         req.clone()
     } else {
@@ -327,8 +351,8 @@ pub fn next(profile: &Path, now: i64) -> ResultOf<Option<Work>> {
     };
     let follow = session.is_some();
     let role = read_role_snapshot(profile, id)?;
-    let name = hook["name"].as_str().ok_or(NEEDS_HOST)?;
-    let instruction = hook["instruction"].as_str().ok_or(NEEDS_HOST)?;
+    let name = hook["name"].as_str().ok_or("invalid_request")?;
+    let instruction = hook["instruction"].as_str().ok_or("invalid_request")?;
     let label = if level == "full" { "full" } else { "read-only" };
     let destination = if hook["callbackUrl"].is_null() {
         "Your reply stays in Oinas."

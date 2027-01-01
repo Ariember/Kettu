@@ -71,6 +71,21 @@ const SCHEMA_V20: &str = "
     PRIMARY KEY (artifact_id, n),
     FOREIGN KEY (artifact_id, n) REFERENCES artifact_versions (artifact_id, n) ON DELETE CASCADE
   ) STRICT, WITHOUT ROWID;
+  CREATE TABLE artifact_data (
+    artifact_id TEXT NOT NULL REFERENCES artifacts (id) ON DELETE CASCADE,
+    collection  TEXT NOT NULL,
+    doc_id      TEXT NOT NULL,
+    json        TEXT NOT NULL,
+    size        INTEGER NOT NULL,
+    version     INTEGER NOT NULL,
+    updated_at  INTEGER NOT NULL,
+    PRIMARY KEY (artifact_id, collection, doc_id)
+  ) STRICT, WITHOUT ROWID;
+  CREATE TABLE artifact_data_totals (
+    artifact_id TEXT PRIMARY KEY REFERENCES artifacts (id) ON DELETE CASCADE,
+    bytes       INTEGER NOT NULL,
+    seq         INTEGER NOT NULL
+  ) STRICT;
   CREATE TABLE artifact_consents (
     artifact_id TEXT NOT NULL REFERENCES artifacts (id) ON DELETE CASCADE,
     capability  TEXT NOT NULL,
@@ -413,7 +428,7 @@ fn account_isolation_hides_other_accounts_and_rejects_access() {
         );
     }
 
-    // Legacy unclaimed Kettu owner in published-artifacts.json forces fail-closed needs_host.
+    // Legacy unclaimed Kettu owner in published-artifacts.json enforces ownership natively.
     fs::write(
         profile.join("published-artifacts.json"),
         serde_json::to_vec(&json!({
@@ -423,15 +438,37 @@ fn account_isolation_hides_other_accounts_and_rejects_access() {
         .unwrap(),
     )
     .unwrap();
+    let after_legacy = service(
+        profile,
+        &json!({ "action": "list" }),
+        None,
+        &projects,
+        &sessions,
+    )
+    .unwrap();
+    let after_ids: Vec<&str> = after_legacy["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["id"].as_str().unwrap())
+        .collect();
+    assert!(!after_ids.contains(&DOC_ID));
+    assert!(
+        after_legacy["hiddenIds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|id| id == DOC_ID)
+    );
     assert_eq!(
         service(
             profile,
-            &json!({ "action": "list" }),
+            &json!({ "action": "read", "id": DOC_ID }),
             None,
             &projects,
-            &sessions
+            &sessions,
         ),
-        Err("needs_host")
+        Err("not_found")
     );
 }
 
@@ -698,17 +735,25 @@ fn read_document_slides_sheet_canvas_web_and_changes() {
     .unwrap();
     assert_eq!(big["detail"]["content"]["kind"], "tooLarge");
 
-    // Diagram rendering delegates to Node host.
-    assert_eq!(
-        service(
-            profile,
-            &json!({ "action": "read", "id": DIAGRAM_ID }),
-            None,
-            &projects,
-            &sessions,
-        ),
-        Err("needs_host")
+    // Diagram rendering works natively in Rust.
+    let diag = service(
+        profile,
+        &json!({ "action": "read", "id": DIAGRAM_ID }),
+        None,
+        &projects,
+        &sessions,
+    )
+    .unwrap();
+    assert_eq!(diag["detail"]["content"]["kind"], "diagram");
+    let diag_pages = diag["detail"]["content"]["pages"].as_array().unwrap();
+    assert_eq!(diag_pages.len(), 1);
+    assert!(
+        diag_pages[0]["light"]
+            .as_str()
+            .unwrap()
+            .starts_with("<svg ")
     );
+    assert!(diag_pages[0]["dark"].as_str().unwrap().starts_with("<svg "));
 }
 
 #[test]
@@ -1073,25 +1118,24 @@ fn html_inspect_set_params_edit_element_and_document_write_content() {
         ),
         Err("invalid_request")
     );
-    assert_eq!(
-        service(
-            profile,
-            &json!({ "action": "writeContent", "id": DOC_ID, "baseVersion": 1, "text": format!("![d](kettu://artifact/{DIAGRAM_ID})") }),
-            None,
-            &[],
-            &[],
-        ),
-        Err("needs_host")
-    );
-    let written = service(
+    let written_embed = service(
         profile,
-        &json!({ "action": "writeContent", "id": DOC_ID, "baseVersion": 1, "text": "# Updated\n\nClean text" }),
+        &json!({ "action": "writeContent", "id": DOC_ID, "baseVersion": 1, "text": format!("![d](kettu://artifact/{DIAGRAM_ID})") }),
         None,
         &[],
         &[],
     )
     .unwrap();
-    assert_eq!(written["version"], 2);
+    assert_eq!(written_embed["version"], 2);
+    let written = service(
+        profile,
+        &json!({ "action": "writeContent", "id": DOC_ID, "baseVersion": 2, "text": "# Updated\n\nClean text" }),
+        None,
+        &[],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(written["version"], 3);
     assert_eq!(
         written["detail"]["content"]["markdown"],
         "# Updated\n\nClean text"
@@ -1292,22 +1336,21 @@ fn comments_positions_consents_and_stop_sync_work_end_to_end() {
         .unwrap(),
     )
     .unwrap();
-    // Active sync blocks native writeContent -> needs_host before writing!
-    assert_eq!(
-        service(
-            profile,
-            &json!({ "action": "writeContent", "id": DOC_ID, "baseVersion": 1, "text": "# New" }),
-            None,
-            &projects,
-            &[],
-        ),
-        Err("needs_host")
-    );
+    // Active sync allows native writeContent and advances version.
+    let synced_write = service(
+        profile,
+        &json!({ "action": "writeContent", "id": DOC_ID, "baseVersion": 1, "text": "# New" }),
+        None,
+        &projects,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(synced_write["version"], 2);
     // Unauthorized project rejected on stopSync.
     assert_eq!(
         service(
             profile,
-            &json!({ "action": "stopSync", "id": DOC_ID, "version": 1, "projectFile": "docs/spec.md" }),
+            &json!({ "action": "stopSync", "id": DOC_ID, "version": 2, "projectFile": "docs/spec.md" }),
             None,
             &[],
             &[],
@@ -1316,7 +1359,7 @@ fn comments_positions_consents_and_stop_sync_work_end_to_end() {
     );
     let stopped = service(
         profile,
-        &json!({ "action": "stopSync", "id": DOC_ID, "version": 1, "projectFile": "docs/spec.md" }),
+        &json!({ "action": "stopSync", "id": DOC_ID, "version": 2, "projectFile": "docs/spec.md" }),
         None,
         &projects,
         &[],
@@ -1327,7 +1370,7 @@ fn comments_positions_consents_and_stop_sync_work_end_to_end() {
 }
 
 #[test]
-fn validation_and_needs_host_delegation_before_writes() {
+fn validation_and_schema_guards_before_writes() {
     let dir = tempdir().unwrap();
     let profile = dir.path();
     let conn = init_db(profile);
@@ -1397,22 +1440,30 @@ fn validation_and_needs_host_delegation_before_writes() {
         Err("project_unavailable")
     );
     let docx = service(
-            profile,
-            &json!({ "action": "export", "id": DOC_ID, "version": 1, "format": "docx" }),
-            None,
-            &projects,
-            &[],
-        ).unwrap();
+        profile,
+        &json!({ "action": "export", "id": DOC_ID, "version": 1, "format": "docx" }),
+        None,
+        &projects,
+        &[],
+    )
+    .unwrap();
     check_office_package(&docx, "word/document.xml");
-    assert_eq!(
-        service(
-            profile,
-            &json!({ "action": "openFrame", "id": DOC_ID, "theme": "dark", "locale": "en" }),
-            None,
-            &projects,
-            &[],
-        ),
-        Err("needs_host")
+    let frame = service(
+        profile,
+        &json!({ "action": "openFrame", "id": DOC_ID, "theme": "dark", "locale": "en" }),
+        None,
+        &projects,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(frame["action"], "openFrame");
+    assert_eq!(frame["kind"], "document");
+    assert_eq!(frame["bridgeToken"].as_str().unwrap().len(), 64);
+    assert!(
+        frame["document"]
+            .as_str()
+            .unwrap()
+            .contains("Content-Security-Policy")
     );
     assert_eq!(
         service(
@@ -1434,13 +1485,13 @@ fn validation_and_needs_host_delegation_before_writes() {
         ),
         Err("project_unavailable")
     );
-    // Schema mismatch fails closed with needs_host.
+    // Schema mismatch fails closed with request_failed.
     let conn = Connection::open(profile.join("state").join("threads.db")).unwrap();
     conn.execute_batch("PRAGMA user_version = 19;").unwrap();
     drop(conn);
     assert_eq!(
         service(profile, &json!({ "action": "list" }), None, &projects, &[]),
-        Err("needs_host")
+        Err("request_failed")
     );
 }
 
@@ -1603,28 +1654,25 @@ fn extensionless_paths_reanchoring_sample_consents_and_running_sessions_guard() 
         "unwatch"
     );
 
-    // `sample` consent delegates BEFORE any write on revokeConsent of DOC_ID.
-    assert_eq!(
-        service(
-            profile,
-            &json!({ "action": "consents" }),
-            None,
-            &projects,
-            &[]
-        ),
-        Err("needs_host")
-    );
-    assert_eq!(
-        service(
-            profile,
-            &json!({ "action": "revokeConsent", "id": DOC_ID }),
-            None,
-            &projects,
-            &[],
-        ),
-        Err("needs_host")
-    );
-    // Verify DOC_ID consent was NOT deleted before returning needs_host!
+    // `sample` consent lists and revokes natively without sidecar fallback.
+    let listed_consents = service(
+        profile,
+        &json!({ "action": "consents" }),
+        None,
+        &projects,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(listed_consents["rows"].as_array().unwrap().len(), 2);
+    let revoked_doc = service(
+        profile,
+        &json!({ "action": "revokeConsent", "id": DOC_ID }),
+        None,
+        &projects,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(revoked_doc["rows"].as_array().unwrap().len(), 1);
     let conn = Connection::open(profile.join("state").join("threads.db")).unwrap();
     let count: i64 = conn
         .query_row(
@@ -1633,19 +1681,18 @@ fn extensionless_paths_reanchoring_sample_consents_and_running_sessions_guard() 
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(count, 1);
+    assert_eq!(count, 0);
     drop(conn);
 
-    // Non-empty running-sessions.json fails closed with needs_host.
+    // Non-empty running-sessions.json does not block native local artifact reads.
     fs::write(
         profile.join("state").join("running-sessions.json"),
         serde_json::to_vec(&json!({ "version": 1, "sessions": ["sess-1"] })).unwrap(),
     )
     .unwrap();
-    assert_eq!(
-        service(profile, &json!({ "action": "list" }), None, &projects, &[]),
-        Err("needs_host")
-    );
+    let listed_while_running =
+        service(profile, &json!({ "action": "list" }), None, &projects, &[]).unwrap();
+    assert_eq!(listed_while_running["action"], "list");
 }
 
 #[test]
@@ -2345,16 +2392,23 @@ fn service_with_events_pre_commit_delegation_security_and_no_secret_leak() {
 
     let projects = vec![("/repo/proj".to_owned(), "p1".to_owned())];
 
-    // 1. restoreVersion on a diagram delegates BEFORE writing (head must stay at 2).
+    // 1. restoreVersion on a diagram succeeds natively and advances head to 3.
+    let (restored_diag, restored_ev) = service_with_events(
+        profile,
+        &json!({ "action": "restoreVersion", "id": DIAGRAM_ID, "version": 1, "baseVersion": 2 }),
+        None,
+        &projects,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(restored_diag["version"], 3);
+    assert_eq!(restored_diag["detail"]["content"]["kind"], "diagram");
     assert_eq!(
-        service_with_events(
-            profile,
-            &json!({ "action": "restoreVersion", "id": DIAGRAM_ID, "version": 1, "baseVersion": 2 }),
-            None,
-            &projects,
-            &[],
-        ),
-        Err("needs_host")
+        restored_ev,
+        vec![
+            json!({ "event": "changed" }),
+            json!({ "event": "version", "id": DIAGRAM_ID, "version": 3 }),
+        ]
     );
     let conn = Connection::open(profile.join("state").join("threads.db")).unwrap();
     let diagram_head: i64 = conn
@@ -2364,19 +2418,18 @@ fn service_with_events_pre_commit_delegation_security_and_no_secret_leak() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(diagram_head, 2);
+    assert_eq!(diagram_head, 3);
 
-    // 2. writeContent on an artifact with node-anchored comments delegates BEFORE writing (head stays 1).
-    assert_eq!(
-        service_with_events(
-            profile,
-            &json!({ "action": "writeContent", "id": DOC_ID, "baseVersion": 1, "text": "# V2" }),
-            None,
-            &projects,
-            &[],
-        ),
-        Err("needs_host")
-    );
+    // 2. writeContent on an artifact with node-anchored comments succeeds and re-anchors threads.
+    let (written_doc, _) = service_with_events(
+        profile,
+        &json!({ "action": "writeContent", "id": DOC_ID, "baseVersion": 1, "text": "# V2" }),
+        None,
+        &projects,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(written_doc["version"], 2);
     let doc_head: i64 = conn
         .query_row(
             "SELECT head FROM artifacts WHERE id = ?",
@@ -2384,7 +2437,7 @@ fn service_with_events_pre_commit_delegation_security_and_no_secret_leak() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(doc_head, 1);
+    assert_eq!(doc_head, 2);
     drop(conn);
 
     // 3. Responses and events must never leak account tokens, emails, or account IDs.
@@ -2403,15 +2456,15 @@ fn service_with_events_pre_commit_delegation_security_and_no_secret_leak() {
     assert!(!wire_dump.contains("user@example.com"));
     assert!(!wire_dump.contains("acct-secret-owner"));
 
-    // 4. Non-regular published-artifacts.json (directory) fails closed with needs_host.
+    // 4. Non-regular published-artifacts.json (directory) fails closed with request_failed.
     fs::create_dir(profile.join("published-artifacts.json")).unwrap();
     assert_eq!(
         service_with_events(profile, &json!({ "action": "list" }), None, &projects, &[]),
-        Err("needs_host")
+        Err("request_failed")
     );
     fs::remove_dir(profile.join("published-artifacts.json")).unwrap();
 
-    // 5. Non-empty hot rollback journal fails closed with needs_host before writes.
+    // 5. Non-empty hot rollback journal fails closed with request_failed before writes.
     fs::write(profile.join("state").join("threads.db-journal"), b"hot").unwrap();
     assert_eq!(
         service_with_events(
@@ -2421,7 +2474,7 @@ fn service_with_events_pre_commit_delegation_security_and_no_secret_leak() {
             &projects,
             &[],
         ),
-        Err("needs_host")
+        Err("request_failed")
     );
     fs::remove_file(profile.join("state").join("threads.db-journal")).unwrap();
 
@@ -2441,7 +2494,7 @@ fn service_with_events_pre_commit_delegation_security_and_no_secret_leak() {
             &projects,
             &[],
         ),
-        Err("needs_host")
+        Err("request_failed")
     );
 }
 
@@ -2715,7 +2768,7 @@ fn invalid_or_unread_settings_fails_closed_before_artifact_access() {
         fs::write(profile.join("settings.json"), payload).unwrap();
         assert_eq!(
             service(profile, &json!({ "action": "list" }), None, &projects, &[]),
-            Err("needs_host")
+            Err("request_failed")
         );
         assert_eq!(
             service(
@@ -2725,7 +2778,7 @@ fn invalid_or_unread_settings_fails_closed_before_artifact_access() {
                 &projects,
                 &[],
             ),
-            Err("needs_host")
+            Err("request_failed")
         );
     }
 
@@ -2743,7 +2796,9 @@ fn invalid_or_unread_settings_fails_closed_before_artifact_access() {
 
 fn check_office_package(response: &serde_json::Value, entry: &str) {
     assert_eq!(response["status"], "ready");
-    let bytes = STANDARD.decode(response["base64"].as_str().unwrap()).unwrap();
+    let bytes = STANDARD
+        .decode(response["base64"].as_str().unwrap())
+        .unwrap();
     let mut package = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
     assert!(package.by_name("[Content_Types].xml").unwrap().size() > 0);
     assert!(package.by_name(entry).unwrap().size() > 0);
@@ -2798,7 +2853,7 @@ fn export_local_text_binary_bundles_pdf_and_delegations() {
         Some(1),
         None,
     );
-    // Document with no images -> single md export; v2 adds image -> bundle export; v3 adds kettu:// -> needs_host.
+    // Document with no images -> single md export; v2 adds image -> bundle export; v3 adds kettu:// -> operation_restricted.
     seed_artifact(
         &conn,
         profile,
@@ -2968,7 +3023,7 @@ fn export_local_text_binary_bundles_pdf_and_delegations() {
         Err("request_failed")
     );
 
-    // 3. Markdown export: single file v1, binary image bundle v2, kettu:// diagram v3 -> needs_host.
+    // 3. Markdown export: single file v1, binary image bundle v2, kettu:// diagram v3 -> operation_restricted.
     let md_v1 = service(
         profile,
         &json!({ "action": "export", "id": DOC_ID, "version": 1, "format": "md" }),
@@ -3014,7 +3069,7 @@ fn export_local_text_binary_bundles_pdf_and_delegations() {
             &[],
             &[],
         ),
-        Err("needs_host")
+        Err("operation_restricted")
     );
 
     // 4. CSV export respects hidden rows/columns and escapes formula-trigger text.
@@ -3088,16 +3143,24 @@ fn export_local_text_binary_bundles_pdf_and_delegations() {
         ),
         Err("invalid_request")
     );
-    assert_eq!(
-        service(
-            profile,
-            &json!({ "action": "export", "id": DIAGRAM_ID, "version": 1, "format": "svg", "sheet": 0 }),
-            None,
-            &[],
-            &[],
-        ),
-        Err("needs_host")
-    );
+    let svg_exp = service(
+        profile,
+        &json!({ "action": "export", "id": DIAGRAM_ID, "version": 1, "format": "svg", "sheet": 0 }),
+        None,
+        &[],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(svg_exp["status"], "ready");
+    assert_eq!(svg_exp["extension"], "svg");
+    let svg_text = String::from_utf8(
+        STANDARD
+            .decode(svg_exp["base64"].as_str().unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(svg_text.starts_with("<svg "));
+    assert!(svg_text.contains("Core"));
     assert_eq!(
         service(
             profile,
@@ -3109,12 +3172,13 @@ fn export_local_text_binary_bundles_pdf_and_delegations() {
         Err("invalid_request")
     );
     let xlsx = service(
-            profile,
-            &json!({ "action": "export", "id": SHEET_ID, "version": 1, "format": "xlsx" }),
-            None,
-            &[],
-            &[],
-        ).unwrap();
+        profile,
+        &json!({ "action": "export", "id": SHEET_ID, "version": 1, "format": "xlsx" }),
+        None,
+        &[],
+        &[],
+    )
+    .unwrap();
     check_office_package(&xlsx, "xl/worksheets/sheet1.xml");
     assert_eq!(
         service(
@@ -3297,21 +3361,21 @@ fn write_content_slides_sheet_diagram_and_format_guards() {
         ),
         Err("invalid_entry")
     );
-    assert_eq!(
-        service(
-            profile,
-            &json!({
-                "action": "writeContent",
-                "id": DIAGRAM_ID,
-                "baseVersion": 1,
-                "text": r#"{"pages":[{"id":"p1","name":"Updated","nodes":[],"edges":[]}]}"#
-            }),
-            None,
-            &[],
-            &[],
-        ),
-        Err("needs_host")
-    );
+    let diag_v2 = service(
+        profile,
+        &json!({
+            "action": "writeContent",
+            "id": DIAGRAM_ID,
+            "baseVersion": 1,
+            "text": r#"{"pages":[{"id":"p1","name":"Updated","nodes":[],"edges":[]}]}"#
+        }),
+        None,
+        &[],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(diag_v2["version"], 2);
+    assert_eq!(diag_v2["detail"]["content"]["kind"], "diagram");
 
     // 4. Angle-bracketed image path with space works in document writeContent.
     let doc_v2 = service(
@@ -3329,7 +3393,7 @@ fn write_content_slides_sheet_diagram_and_format_guards() {
     .unwrap();
     assert_eq!(doc_v2["version"], 2);
 
-    // 5. Unknown future format version delegates before writing.
+    // 5. Unknown future format version fails with operation_restricted before writing.
     let conn = Connection::open(profile.join("state").join("threads.db")).unwrap();
     conn.execute(
         "UPDATE artifact_types SET format = 2 WHERE artifact_id = ? AND n = 2",
@@ -3345,7 +3409,7 @@ fn write_content_slides_sheet_diagram_and_format_guards() {
             &[],
             &[],
         ),
-        Err("needs_host")
+        Err("operation_restricted")
     );
 }
 
@@ -3408,7 +3472,7 @@ fn save_to_project_markdown_binary_images_and_sync_lifecycle() {
         Err("project_unavailable")
     );
 
-    // Embedded kettu:// diagram delegates before writing anything.
+    // Embedded kettu:// diagram rejects saveToProject before writing anything.
     assert_eq!(
         service(
             &profile,
@@ -3417,7 +3481,7 @@ fn save_to_project_markdown_binary_images_and_sync_lifecycle() {
             &projects,
             &[],
         ),
-        Err("needs_host")
+        Err("operation_restricted")
     );
     assert!(!project_dir.join("docs").join("emb.md").exists());
 
@@ -3483,22 +3547,25 @@ fn save_to_project_markdown_binary_images_and_sync_lifecycle() {
         Err("conflict")
     );
 
-    // Active sync delegates writeContent to host before writing.
+    // Active sync writes new version and syncs updated Markdown to disk natively.
+    let synced_v2 = service(
+        &profile,
+        &json!({ "action": "writeContent", "id": DOC_ID, "baseVersion": 1, "text": "# Changed" }),
+        None,
+        &projects,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(synced_v2["version"], 2);
     assert_eq!(
-        service(
-            &profile,
-            &json!({ "action": "writeContent", "id": DOC_ID, "baseVersion": 1, "text": "# Changed" }),
-            None,
-            &projects,
-            &[],
-        ),
-        Err("needs_host")
+        fs::read_to_string(project_dir.join("docs").join("spec.md")).unwrap(),
+        "# Changed"
     );
 
-    // stopSync stops sync and restores local writeContent ability.
+    // stopSync stops sync cleanly.
     let stopped = service(
         &profile,
-        &json!({ "action": "stopSync", "id": DOC_ID, "version": 1, "projectFile": "docs/spec.md" }),
+        &json!({ "action": "stopSync", "id": DOC_ID, "version": 2, "projectFile": "docs/spec.md" }),
         None,
         &projects,
         &[],
@@ -3690,13 +3757,17 @@ fn import_local_html_csv_multifile_binary_and_canvas_folders() {
     let xlsx_file = inputs_dir.join("book.xlsx");
     fs::write(&xlsx_file, b"PK\x03\x04fake").unwrap();
     let unreadable = service(
-            &profile,
-            &json!({ "action": "import", "path": xlsx_file.to_string_lossy(), "project": proj_str }),
-            None,
-            &projects,
-            &[],
-        ).unwrap();
-    assert_eq!(unreadable, json!({"action":"import","status":"failed","reason":"unreadable"}));
+        &profile,
+        &json!({ "action": "import", "path": xlsx_file.to_string_lossy(), "project": proj_str }),
+        None,
+        &projects,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        unreadable,
+        json!({"action":"import","status":"failed","reason":"unreadable"})
+    );
 
     let ghost_proj = dir.path().join("ghost-proj").to_string_lossy().to_string();
     let projects_with_ghost = vec![(ghost_proj.clone(), "p2".to_owned())];
@@ -3938,43 +4009,51 @@ fn open_frame_serves_static_and_safe_interactive_html_and_delegates_browser() {
     assert_eq!(interactive_frame["action"], "openFrame");
     assert_eq!(interactive_frame["hasScript"], true);
 
-    // 3. Browser API (`fetch`) delegates to host.
-    assert_eq!(
-        service(
-            profile,
-            &json!({
-                "action": "openFrame",
-                "id": OTHER_ACCT_ID,
-                "inline": true,
-                "preferStatic": true,
-                "theme": "light",
-                "locale": "en"
-            }),
-            None,
-            &[],
-            &[],
-        ),
-        Err("needs_host")
+    // 3. Browser API (`fetch`) returns full sandboxed shell frame document natively.
+    let fetch_frame = service(
+        profile,
+        &json!({
+            "action": "openFrame",
+            "id": OTHER_ACCT_ID,
+            "inline": true,
+            "preferStatic": true,
+            "theme": "light",
+            "locale": "en"
+        }),
+        None,
+        &[],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(fetch_frame["action"], "openFrame");
+    assert!(fetch_frame["staticHtml"].is_null());
+    assert_eq!(fetch_frame["bridgeToken"].as_str().unwrap().len(), 64);
+
+    // 4. Non-preferStatic or strict capability returns full sandboxed shell frame document natively.
+    let full_frame = service(
+        profile,
+        &json!({
+            "action": "openFrame",
+            "id": WEB_ID,
+            "inline": true,
+            "preferStatic": false,
+            "theme": "light",
+            "locale": "en"
+        }),
+        None,
+        &[],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(full_frame["action"], "openFrame");
+    assert_eq!(full_frame["strict"], false);
+    assert!(
+        full_frame["document"]
+            .as_str()
+            .unwrap()
+            .contains("kaf-frame")
     );
 
-    // 4. Non-preferStatic or strict capability delegates to host.
-    assert_eq!(
-        service(
-            profile,
-            &json!({
-                "action": "openFrame",
-                "id": WEB_ID,
-                "inline": true,
-                "preferStatic": false,
-                "theme": "light",
-                "locale": "en"
-            }),
-            None,
-            &[],
-            &[],
-        ),
-        Err("needs_host")
-    );
     let conn = Connection::open(profile.join("state").join("threads.db")).unwrap();
     conn.execute(
         "UPDATE artifact_runtime SET capabilities = '[\"files\"]' WHERE artifact_id = ? AND n = 1",
@@ -3982,21 +4061,295 @@ fn open_frame_serves_static_and_safe_interactive_html_and_delegates_browser() {
     )
     .unwrap();
     drop(conn);
+    let strict_frame = service(
+        profile,
+        &json!({
+            "action": "openFrame",
+            "id": WEB_ID,
+            "inline": true,
+            "preferStatic": true,
+            "theme": "light",
+            "locale": "en"
+        }),
+        None,
+        &[],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(strict_frame["action"], "openFrame");
+    assert_eq!(strict_frame["strict"], true);
+    assert!(strict_frame["staticHtml"].is_null());
+}
+
+#[test]
+fn native_canvas_convert_ops_capture_runtime_consent_and_custom_scratch_import() {
+    let dir = tempdir().unwrap();
+    let profile = dir.path().join("profile");
+    let project = dir.path().join("repo");
+    let custom_scratch = dir.path().join("custom-scratch");
+    fs::create_dir_all(&project).unwrap();
+    fs::create_dir_all(&custom_scratch).unwrap();
+    fs::write(project.join("hello.txt"), "world").unwrap();
+    let proj_str = project.to_string_lossy().to_string();
+    let projects = vec![(proj_str.clone(), "p1".to_owned())];
+
+    let conn = init_db(&profile);
+    let legacy_html = "<!doctype html><html><head><title>Deck</title></head><body><div data-page=\"Home\" data-page-size=\"800x600\"><h1>A</h1></div><div data-page=\"Details\"><h1>B</h1></div></body></html>";
+    seed_artifact(
+        &conn,
+        &profile,
+        CANVAS_ID,
+        &proj_str,
+        "Legacy Canvas",
+        "sess-1",
+        None,
+        &[("index.html", legacy_html.as_bytes())],
+        2,
+        None,
+        Some(1),
+        None,
+    );
+    seed_artifact(
+        &conn,
+        &profile,
+        WEB_ID,
+        &proj_str,
+        "Runtime App",
+        "sess-1",
+        None,
+        &[("index.html", b"<!doctype html><body><p>App</p></body>")],
+        1,
+        None,
+        Some(1),
+        None,
+    );
+    conn.execute(
+        "UPDATE artifact_runtime SET capabilities = '[\"db\",\"files\",\"sample\"]' WHERE artifact_id = ? AND n = 1",
+        params![WEB_ID],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO artifact_consents (artifact_id, capability, granted_at) VALUES (?, 'files', 100)",
+        params![WEB_ID],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO artifact_consents (artifact_id, capability, granted_at) VALUES (?, 'sample', 100)",
+        params![WEB_ID],
+    )
+    .unwrap();
+    drop(conn);
+
+    // 1. canvasConvert splits legacy multi-page index.html into canvas.json + per-page HTML.
+    let (converted, conv_ev) = service_with_events(
+        &profile,
+        &json!({ "action": "canvasConvert", "id": CANVAS_ID }),
+        None,
+        &projects,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(converted["action"], "canvasConvert");
+    assert_eq!(converted["version"], 2);
+    assert_eq!(converted["from"], 1);
+    assert_eq!(converted["detail"]["content"]["kind"], "canvas");
+    assert_eq!(
+        converted["detail"]["content"]["pages"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(conv_ev.len(), 2);
+
+    // 2. canvasOps adds a sticky note and persists a new canvas version.
+    let (ops_res, ops_ev) = service_with_events(
+        &profile,
+        &json!({
+            "action": "canvasOps",
+            "id": CANVAS_ID,
+            "client": "gpui-1",
+            "clientSeq": 1,
+            "ops": [{
+                "op": "add",
+                "object": {
+                    "type": "note",
+                    "id": "note-1",
+                    "kind": "sticky",
+                    "x": 20,
+                    "y": 30,
+                    "width": 200,
+                    "text": "Review layout"
+                }
+            }]
+        }),
+        None,
+        &projects,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(ops_res["action"], "canvasOps");
+    assert_eq!(ops_res["seq"], 2);
+    assert_eq!(ops_res["overview"]["notes"].as_array().unwrap().len(), 1);
+    assert_eq!(ops_ev.len(), 2);
+
+    // 3. prepareCapture builds an offline CSP-guarded capture document with thread versionInfo.
+    let cap = service(
+        &profile,
+        &json!({
+            "action": "prepareCapture",
+            "id": WEB_ID,
+            "thread": true,
+            "version": 1,
+            "theme": "dark",
+            "locale": "en",
+            "width": 640,
+            "height": 480
+        }),
+        None,
+        &projects,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(cap["action"], "prepareCapture");
+    assert_eq!(cap["width"], 640);
+    assert_eq!(cap["versionInfo"]["version"], 1);
+    assert!(
+        cap["document"]
+            .as_str()
+            .unwrap()
+            .contains("Content-Security-Policy")
+    );
+
+    // 4. runtime db set/get/list/delete and consented files read work natively; sample reports unsupported.
+    let set_res = service(
+        &profile,
+        &json!({
+            "action": "runtime",
+            "artifactId": WEB_ID,
+            "message": {
+                "v": 1, "id": "r1", "kind": "call", "cap": "db", "op": "set",
+                "args": { "collection": "items", "id": "a", "value": { "count": 1 } }
+            }
+        }),
+        None,
+        &projects,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(set_res["answer"]["ok"], true, "{}", set_res["answer"]);
+    assert_eq!(set_res["answer"]["value"]["version"], 1);
+
+    let get_res = service(
+        &profile,
+        &json!({
+            "action": "runtime",
+            "artifactId": WEB_ID,
+            "message": {
+                "v": 1, "id": "r2", "kind": "call", "cap": "db", "op": "get",
+                "args": { "collection": "items", "id": "a" }
+            }
+        }),
+        None,
+        &projects,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(get_res["answer"]["value"]["value"]["count"], 1);
+
+    let file_res = service(
+        &profile,
+        &json!({
+            "action": "runtime",
+            "artifactId": WEB_ID,
+            "message": {
+                "v": 1, "id": "r3", "kind": "call", "cap": "files", "op": "read",
+                "args": { "path": "hello.txt" }
+            }
+        }),
+        None,
+        &projects,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(file_res["answer"]["ok"], true);
+    assert_eq!(file_res["answer"]["value"]["text"], "world");
+
+    let sample_res = service(
+        &profile,
+        &json!({
+            "action": "runtime",
+            "artifactId": WEB_ID,
+            "message": { "v": 1, "id": "r4", "kind": "use", "cap": "sample" }
+        }),
+        None,
+        &projects,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(sample_res["answer"]["ok"], true);
+    assert!(sample_res["answer"]["value"].is_null());
+
+    // 5. Unknown consent requestId returns domain not_found.
     assert_eq!(
         service(
-            profile,
-            &json!({
-                "action": "openFrame",
-                "id": WEB_ID,
-                "inline": true,
-                "preferStatic": true,
-                "theme": "light",
-                "locale": "en"
-            }),
+            &profile,
+            &json!({ "action": "consent", "requestId": "missing-req", "allow": true }),
             None,
-            &[],
+            &projects,
             &[],
         ),
-        Err("needs_host")
+        Err("not_found")
+    );
+
+    // 6. Custom scratchRoot settings resolve sampling agent name and support scratch imports.
+    fs::write(
+        profile.join("settings.json"),
+        serde_json::to_vec(&json!({
+            "version": 1,
+            "general": {
+                "defaultAgent": "codex",
+                "scratchRoot": custom_scratch.to_string_lossy(),
+                "scratchSessionSubdirs": true
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let consents = service(
+        &profile,
+        &json!({ "action": "consents" }),
+        None,
+        &projects,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(consents["rows"][0]["agent"], "Codex");
+
+    let import_html = dir.path().join("page.html");
+    fs::write(
+        &import_html,
+        "<!doctype html><title>Custom Scratch</title><p>Hi</p>",
+    )
+    .unwrap();
+    let imported = service(
+        &profile,
+        &json!({ "action": "import", "path": import_html.to_string_lossy(), "project": null }),
+        None,
+        &projects,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(imported["status"], "imported");
+
+    // 7. Active project-move marker fails closed with conflict.
+    fs::write(
+        profile.join("state").join("project-move-request.json"),
+        b"{}",
+    )
+    .unwrap();
+    assert_eq!(
+        service(&profile, &json!({ "action": "list" }), None, &projects, &[]),
+        Err("conflict")
     );
 }

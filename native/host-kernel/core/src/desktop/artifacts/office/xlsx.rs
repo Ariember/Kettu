@@ -120,8 +120,9 @@ pub(crate) struct XlsxRead {
 fn map_archive_err(e: ArchiveError) -> OfficeError {
     match e {
         ArchiveError::TooLarge => OfficeError::TooLarge,
-        ArchiveError::Unsupported => OfficeError::NeedsHost,
-        ArchiveError::Unsafe | ArchiveError::Invalid => OfficeError::Invalid,
+        ArchiveError::Unsupported | ArchiveError::Unsafe | ArchiveError::Invalid => {
+            OfficeError::Invalid
+        }
     }
 }
 
@@ -2620,10 +2621,10 @@ pub(crate) fn read_xlsx_workbook(bytes: &[u8]) -> Result<XlsxRead, OfficeError> 
                         let ft = fn_.text.trim();
                         if fn_.attr("t") == Some("shared") && ft.is_empty() {
                             let Some(si) = fn_.attr("si").filter(|s| !s.is_empty()) else {
-                                return Err(OfficeError::NeedsHost);
+                                return Err(OfficeError::Invalid);
                             };
                             let Some((base_r, base_c, master_f)) = shared_masters.get(si) else {
-                                return Err(OfficeError::NeedsHost);
+                                return Err(OfficeError::Invalid);
                             };
                             let dr = r_idx as isize - *base_r as isize;
                             let dc = c_idx as isize - *base_c as isize;

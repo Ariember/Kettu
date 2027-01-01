@@ -9,8 +9,8 @@
 //! Preserves all unrelated state verbatim, validates shapes strictly, rejects
 //! duplicate `repeatId` / `deliveryId` / signed replays and concurrent updates,
 //! writes atomically without creating separate state files, and returns typed
-//! handoff outcomes before any side effects when DB migration or live agent
-//! continuation is required.
+//! domain errors before any side effects when schema incompatibility, pending
+//! migration, or an active external host session prevents local commit.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
@@ -150,20 +150,6 @@ pub struct SessionBinding {
     pub created_session: bool,
 }
 
-/// Reason a delivery cannot be committed locally and must be handed off to the
-/// live host strictly before any side effects.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HandoffReason {
-    /// `state/bots.db` has an incompatible schema version, missing tables/columns,
-    /// active rollback journal, corruption, or unreadable quarantine state.
-    IncompatibleDbSchema,
-    /// Legacy `bots-requests.json` or `bot.json` requires host migration first.
-    RequiresHostMigration,
-    /// Unkeyed webhook delivery (no queue in `bots-runtime.json`) or active
-    /// running sessions require live agent continuation.
-    RequiresAgentContinuation,
-}
-
 /// Metadata returned when an accepted delivery is durably committed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommittedDelivery {
@@ -205,7 +191,6 @@ impl fmt::Debug for CommitDelivery<'_> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CommitOutcome {
     Committed(CommittedDelivery),
-    Handoff(HandoffReason),
     DuplicateRepeat {
         repeat_id: String,
         existing_request_id: Option<String>,
@@ -230,17 +215,11 @@ impl CommitOutcome {
     pub fn is_committed(&self) -> bool {
         matches!(self, Self::Committed(_))
     }
-
-    pub fn handoff_reason(&self) -> Option<HandoffReason> {
-        match self {
-            Self::Handoff(reason) => Some(*reason),
-            _ => None,
-        }
-    }
 }
 
 /// Terminal error returned on invalid inputs, unsafe paths, malformed state
-/// shapes, concurrent revision conflicts, or storage I/O failures.
+/// shapes, incompatible schema, pending migration, active external sessions,
+/// concurrent revision conflicts, or storage I/O failures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StateError {
     InvalidProfile,
@@ -248,6 +227,9 @@ pub enum StateError {
     InvalidLease,
     WrongShape,
     UnsupportedVersion,
+    IncompatibleSchema,
+    MigrationRequired,
+    SessionBusy,
     ConcurrentUpdate,
     IoError,
     DatabaseError,
@@ -261,6 +243,9 @@ impl StateError {
             Self::InvalidLease => "invalid_lease",
             Self::WrongShape => "wrong_shape",
             Self::UnsupportedVersion => "unsupported_version",
+            Self::IncompatibleSchema => "incompatible_schema",
+            Self::MigrationRequired => "migration_required",
+            Self::SessionBusy => "session_busy",
             Self::ConcurrentUpdate => "concurrent_update",
             Self::IoError => "io_error",
             Self::DatabaseError => "database_error",
@@ -511,11 +496,10 @@ pub fn commit_accepted_delivery(
 /// - Validates inputs, lease ownership, `bot.json`, `bots-runtime.json`,
 ///   `running-sessions.json`, `bots-requests.json`, and `bots.db` schema strictly
 ///   before any disk or `InboundGate` mutation.
-/// - Returns `CommitOutcome::Handoff` (without mutating disk or settling `lease`)
-///   when `bots.db` has an incompatible schema, legacy migration is pending,
-///   active running sessions exist, or an unkeyed delivery requires immediate
-///   agent continuation.
-/// - Rejects wrong shapes, duplicate `repeatId` / `deliveryId` / signed replays,
+/// - Returns typed pre-write `StateError` variants (`IncompatibleSchema`,
+///   `MigrationRequired`, `SessionBusy`, `WrongShape`, `UnsupportedVersion`)
+///   without mutating disk or settling `lease`.
+/// - Rejects duplicate `repeatId` / `deliveryId` / signed replays,
 ///   daily-limit exhaustion, and concurrent updates without side effects.
 /// - Only on `CommitOutcome::Committed` does it write atomically and settle `lease`.
 pub fn commit_accepted_delivery_at(
@@ -547,15 +531,11 @@ pub(super) fn commit_delivery(
 
     // 1. Check unreadable quarantine and running-sessions before any writes.
     if state_file_exists_checked(profile, "bots-requests-unreadable.json")? {
-        return Ok(CommitOutcome::Handoff(HandoffReason::IncompatibleDbSchema));
+        return Err(StateError::IncompatibleSchema);
     }
     match check_running_sessions_idle(profile)? {
         RunningCheck::Idle => {}
-        RunningCheck::Active => {
-            return Ok(CommitOutcome::Handoff(
-                HandoffReason::RequiresAgentContinuation,
-            ));
-        }
+        RunningCheck::Active => return Err(StateError::SessionBusy),
     }
 
     // 2. Load and strictly validate `bots-runtime.json` and check expected revision.
@@ -569,7 +549,6 @@ pub(super) fn commit_delivery(
     // 3. Re-validate target bot and webhook entry from `<profile>/bots/<id>/bot.json`.
     let hook_meta = match load_bot_webhook_meta(profile, commit.webhook)? {
         BotHookLookup::Ready(meta) => meta,
-        BotHookLookup::Handoff(reason) => return Ok(CommitOutcome::Handoff(reason)),
         BotHookLookup::Rejected { cause, reason } => {
             return Ok(CommitOutcome::Rejected { cause, reason });
         }
@@ -580,15 +559,22 @@ pub(super) fn commit_delivery(
     let mut db_tx = match open_bots_db_tx(profile)? {
         DbOpen::Missing => None,
         DbOpen::Ready(tx) => Some(tx),
-        DbOpen::Incompatible => {
-            return Ok(CommitOutcome::Handoff(HandoffReason::IncompatibleDbSchema));
-        }
+        DbOpen::Incompatible => return Err(StateError::IncompatibleSchema),
         DbOpen::Busy => return Ok(CommitOutcome::ConcurrentUpdate),
     };
 
     // 5. Verify no unmigrated legacy `state/bots-requests.json` entries remain.
     if has_unmigrated_legacy_requests(profile, db_tx.as_ref().map(|t| &t.conn))? {
-        return Ok(CommitOutcome::Handoff(HandoffReason::RequiresHostMigration));
+        return Err(StateError::MigrationRequired);
+    }
+
+    // Initialize `state/bots.db` on fresh profiles when native broker dispatch is active.
+    if native && db_tx.is_none() {
+        db_tx = match init_bots_db_v1(profile)? {
+            DbOpen::Ready(tx) => Some(tx),
+            DbOpen::Busy => return Ok(CommitOutcome::ConcurrentUpdate),
+            DbOpen::Missing | DbOpen::Incompatible => return Err(StateError::IncompatibleSchema),
+        };
     }
 
     // 6. Check persisted signed replay ledger before any effects.
@@ -637,26 +623,20 @@ pub(super) fn commit_delivery(
     }
 
     // Native dispatch uses a one-shot queue for unkeyed calls. Keep the key
-    // null on disk so a worker recovering a crash opens an independent session.
+    // null on disk so recovery opens an independent session.
     let session_key = commit.webhook.session_key.as_deref();
-    if session_key.is_none() {
-        if let Some(repeat_id) = commit.webhook.repeat_id.as_deref()
-            && let Some(ref db) = db_tx
+    if session_key.is_none()
+        && let Some(repeat_id) = commit.webhook.repeat_id.as_deref()
+        && let Some(ref db) = db_tx
+    {
+        let dedup_key = format!("webhook:{}:{repeat_id}", commit.webhook.entry_id);
+        if let Some(existing_id) =
+            db_active_dedup_request(&db.conn, &commit.webhook.bot_id, &dedup_key)?
         {
-            let dedup_key = format!("webhook:{}:{repeat_id}", commit.webhook.entry_id);
-            if let Some(existing_id) =
-                db_active_dedup_request(&db.conn, &commit.webhook.bot_id, &dedup_key)?
-            {
-                return Ok(CommitOutcome::DuplicateRepeat {
-                    repeat_id: repeat_id.to_owned(),
-                    existing_request_id: Some(existing_id),
-                });
-            }
-        }
-        if !native || db_tx.is_none() {
-            return Ok(CommitOutcome::Handoff(
-                HandoffReason::RequiresAgentContinuation,
-            ));
+            return Ok(CommitOutcome::DuplicateRepeat {
+                repeat_id: repeat_id.to_owned(),
+                existing_request_id: Some(existing_id),
+            });
         }
     }
 
@@ -1599,7 +1579,6 @@ struct BotHookMeta {
 
 enum BotHookLookup {
     Ready(BotHookMeta),
-    Handoff(HandoffReason),
     Rejected {
         cause: Option<&'static str>,
         reason: String,
@@ -1633,7 +1612,7 @@ fn load_bot_webhook_meta(
         || bot.legacy_grants
         || bot.relocated_leaving
     {
-        return Ok(BotHookLookup::Handoff(HandoffReason::RequiresHostMigration));
+        return Err(StateError::MigrationRequired);
     }
     let Some(items) = raw_bot.get("webhooks").and_then(Value::as_array) else {
         return Ok(BotHookLookup::Rejected {
@@ -1935,6 +1914,107 @@ enum DbOpen {
     Ready(BotsDbTx),
     Incompatible,
     Busy,
+}
+
+const BOTS_DB_SCHEMA_V1: &str = "
+  CREATE TABLE IF NOT EXISTS lists (
+    seq INTEGER PRIMARY KEY,
+    kind TEXT NOT NULL,
+    owner TEXT NOT NULL,
+    id TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    json TEXT NOT NULL,
+    UNIQUE (kind, owner, id)
+  );
+  CREATE TABLE IF NOT EXISTS requests (
+    id TEXT PRIMARY KEY,
+    bot_id TEXT NOT NULL,
+    host_id TEXT,
+    session_id TEXT,
+    task_id TEXT NOT NULL,
+    open INTEGER NOT NULL,
+    archived INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    parent_id TEXT,
+    source_session TEXT,
+    thread_id TEXT,
+    outside INTEGER NOT NULL,
+    json TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS requests_by_bot ON requests (bot_id, created_at, id);
+  CREATE INDEX IF NOT EXISTS requests_by_time ON requests (created_at);
+  CREATE INDEX IF NOT EXISTS requests_by_session ON requests (session_id) WHERE session_id IS NOT NULL;
+  CREATE INDEX IF NOT EXISTS requests_by_task ON requests (task_id);
+  CREATE INDEX IF NOT EXISTS requests_open ON requests (id) WHERE open = 1;
+  CREATE INDEX IF NOT EXISTS requests_unarchived ON requests (bot_id) WHERE archived = 0;
+  CREATE INDEX IF NOT EXISTS requests_by_thread ON requests (bot_id, thread_id)
+    WHERE thread_id IS NOT NULL AND archived = 0;
+  CREATE TABLE IF NOT EXISTS webhook_calls (
+    webhook_id TEXT NOT NULL,
+    id TEXT NOT NULL,
+    bot_id TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    json TEXT NOT NULL,
+    PRIMARY KEY (webhook_id, id)
+  ) WITHOUT ROWID;
+  CREATE INDEX IF NOT EXISTS webhook_calls_by_time ON webhook_calls (webhook_id, at, id);
+  CREATE INDEX IF NOT EXISTS webhook_calls_by_bot ON webhook_calls (bot_id);
+  PRAGMA user_version = 1;
+";
+
+fn init_bots_db_v1(profile: &Path) -> Result<DbOpen, StateError> {
+    validate_profile_root_for_write(profile)?;
+    let state_dir = profile.join("state");
+    match fs::symlink_metadata(&state_dir) {
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) || !meta.is_dir() {
+                return Err(StateError::InvalidProfile);
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            fs::create_dir(&state_dir).map_err(|_| StateError::IoError)?;
+            let meta = fs::symlink_metadata(&state_dir).map_err(|_| StateError::IoError)?;
+            if is_symlink_or_reparse(&meta) || !meta.is_dir() {
+                return Err(StateError::InvalidProfile);
+            }
+        }
+        Err(_) => return Err(StateError::IoError),
+    }
+    let db_path = state_dir.join("bots.db");
+    if let Ok(meta) = fs::symlink_metadata(&db_path) {
+        if !is_regular_single_link(&db_path, &meta) {
+            return Err(StateError::InvalidProfile);
+        }
+        return open_bots_db_tx(profile);
+    }
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_CREATE
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let conn = match Connection::open_with_flags(&db_path, flags) {
+        Ok(c) => c,
+        Err(err) => return Ok(classify_sqlite_open_err(&err)),
+    };
+    if conn
+        .busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS))
+        .is_err()
+        || conn.execute_batch("PRAGMA trusted_schema = OFF;").is_err()
+    {
+        return Ok(DbOpen::Incompatible);
+    }
+    match conn.execute_batch("BEGIN IMMEDIATE;") {
+        Ok(()) => {}
+        Err(err) => return Ok(classify_sqlite_open_err(&err)),
+    }
+    let tx = BotsDbTx {
+        conn,
+        committed: false,
+    };
+    if tx.conn.execute_batch(BOTS_DB_SCHEMA_V1).is_err() {
+        return Ok(DbOpen::Incompatible);
+    }
+    Ok(DbOpen::Ready(tx))
 }
 
 fn open_bots_db_tx(profile: &Path) -> Result<DbOpen, StateError> {

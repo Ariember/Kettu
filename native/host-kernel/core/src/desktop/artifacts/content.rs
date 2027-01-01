@@ -3,6 +3,7 @@ use std::path::Path;
 
 use serde_json::{Map, Value, json};
 
+use super::diagram::{MAX_EMBEDDED_DIAGRAMS, node_name, parse_diagram_ref};
 use super::html::{inspect_html_source, utf16_offset_of_byte};
 use super::parse::safe_i64;
 use super::state::read_content_bytes;
@@ -607,10 +608,92 @@ pub(crate) fn has_kettu_diagram_refs(markdown: &str) -> bool {
     non_code.to_ascii_lowercase().contains("kettu://")
 }
 
-pub(crate) fn has_reference_images(markdown: &str) -> bool {
+fn normalize_md_label(label: &str) -> String {
+    label
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn unwrap_md_url(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('<') && trimmed.ends_with('>') && trimmed.len() >= 2 {
+        &trimmed[1..trimmed.len() - 1]
+    } else {
+        trimmed
+    }
+}
+
+fn parse_link_ref_definitions(markdown: &str) -> HashMap<String, (usize, usize, String)> {
+    let mut defs = HashMap::new();
+    let mut block_code_ranges = Vec::new();
+    for block in markdown_blocks(markdown) {
+        if block.kind == "FencedCode" || block.kind == "CodeBlock" {
+            block_code_ranges.push((block.from_byte, block.to_byte));
+        }
+    }
+    let in_code = |pos: usize| block_code_ranges.iter().any(|&(s, e)| pos >= s && pos < e);
+    let mut pos = 0usize;
+    for raw_line in markdown.split('\n') {
+        let line_len = raw_line.len();
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if !in_code(pos) {
+            let lead = line.len() - line.trim_start().len();
+            let trimmed = &line[lead..];
+            if let Some(rest) = trimmed.strip_prefix('[')
+                && let Some(close) = rest.find("]:")
+                && close > 0
+            {
+                let key = normalize_md_label(&rest[..close]);
+                let after_colon = &rest[close + 2..];
+                let ws = after_colon.len() - after_colon.trim_start().len();
+                let url_rest = &after_colon[ws..];
+                let url_len = if url_rest.starts_with('<') {
+                    url_rest.find('>').map(|i| i + 1).unwrap_or(url_rest.len())
+                } else {
+                    url_rest.find(char::is_whitespace).unwrap_or(url_rest.len())
+                };
+                if url_len > 0 && !defs.contains_key(&key) {
+                    let url_start = pos + lead + 1 + close + 2 + ws;
+                    let url_end = url_start + url_len;
+                    defs.insert(key, (url_start, url_end, url_rest[..url_len].to_owned()));
+                }
+            }
+        }
+        pos += line_len + 1;
+    }
+    defs
+}
+
+fn extract_reference_image_targets(markdown: &str) -> Vec<(String, String)> {
+    let defs = parse_link_ref_definitions(markdown);
+    if defs.is_empty() {
+        return Vec::new();
+    }
     let non_code = strip_code_from_markdown(markdown);
-    let ref_img_re = regex::Regex::new(r"!\[[^\]]*\](?:\[[^\]]*\]|[^(])").unwrap();
-    ref_img_re.is_match(&non_code)
+    let mut found = Vec::new();
+    let full_re = regex::Regex::new(r"!\[([^\]]*)\]\[([^\]]*)\]").unwrap();
+    for cap in full_re.captures_iter(&non_code) {
+        let alt = cap.get(1).map_or("", |m| m.as_str());
+        let lbl = cap.get(2).map_or("", |m| m.as_str());
+        let key = if lbl.trim().is_empty() {
+            normalize_md_label(alt)
+        } else {
+            normalize_md_label(lbl)
+        };
+        if let Some((_, _, raw_url)) = defs.get(&key) {
+            found.push((key, unwrap_md_url(raw_url).to_owned()));
+        }
+    }
+    let short_re = regex::Regex::new(r"!\[([^\]]+)\](?:[^(\[]|$)").unwrap();
+    for cap in short_re.captures_iter(&non_code) {
+        let key = normalize_md_label(cap.get(1).map_or("", |m| m.as_str()));
+        if let Some((_, _, raw_url)) = defs.get(&key) {
+            found.push((key, unwrap_md_url(raw_url).to_owned()));
+        }
+    }
+    found
 }
 
 fn encode_image_path(target: &str) -> String {
@@ -749,27 +832,56 @@ pub(crate) fn rewrite_inline_markdown_images(
         }
     }
 
+    let defs = parse_link_ref_definitions(markdown);
+    let used_ref_keys: HashSet<String> = extract_reference_image_targets(markdown)
+        .into_iter()
+        .map(|(k, _)| k)
+        .collect();
+    for key in used_ref_keys {
+        if let Some((from, to, raw_url)) = defs.get(&key)
+            && let Some(replacement) = rewrite_image_target(raw_url, targets)
+        {
+            edits.push((*from, *to, replacement));
+        }
+    }
+
     if edits.is_empty() {
         return markdown.to_owned();
     }
+    edits.sort_by(|a, b| b.0.cmp(&a.0));
     let mut out = markdown.to_owned();
-    for (from, to, repl) in edits.into_iter().rev() {
+    for (from, to, repl) in edits {
         out.replace_range(from..to, &repl);
     }
     out
 }
 
-/// Validates Markdown content for safe native `writeContent`.
-/// Delegates complex reference-style images or embedded `kettu://` diagrams to the Node host
-/// before any write occurs.
+/// Validates Markdown content (inline + reference images and `kettu://` diagram embeds) for native
+/// `writeContent`.
 pub(crate) fn check_document_for_write(
     markdown: &str,
     existing_paths: &HashSet<String>,
 ) -> Result<(), &'static str> {
-    if has_kettu_diagram_refs(markdown) || has_reference_images(markdown) {
-        return Err(NEEDS_HOST);
+    let mut all_targets = extract_inline_image_targets(markdown);
+    for (_, target) in extract_reference_image_targets(markdown) {
+        all_targets.push(target);
     }
-    for target in extract_inline_image_targets(markdown) {
+    let mut diagram_keys: HashSet<String> = HashSet::new();
+    for target in all_targets {
+        if target.to_ascii_lowercase().starts_with("kettu:") {
+            let Some((id, page)) = parse_diagram_ref(&target) else {
+                return Err("invalid_request");
+            };
+            let key = match page {
+                Some(p) => format!("{id}#{p}"),
+                None => id,
+            };
+            diagram_keys.insert(key);
+            if diagram_keys.len() > MAX_EMBEDDED_DIAGRAMS {
+                return Err("invalid_request");
+            }
+            continue;
+        }
         let Some(path) = image_path_of(&target) else {
             return Err("invalid_request");
         };
@@ -778,6 +890,77 @@ pub(crate) fn check_document_for_write(
         }
     }
     Ok(())
+}
+
+/// Re-anchors node-anchored diagram comment threads against the head `diagram.json` version,
+/// matching `currentNodeAnchors` in `src/agent-host/artifacts/node-anchors.ts`.
+pub(crate) fn reanchor_node_threads(
+    diagram_text: Option<&str>,
+    head: i64,
+    threads: &mut [CommentThreadRow],
+) -> Vec<(String, CommentAnchor)> {
+    let parsed_pages: Vec<Value> = diagram_text
+        .and_then(|t| serde_json::from_str::<Value>(t).ok())
+        .and_then(|v| v.get("pages").and_then(Value::as_array).cloned())
+        .unwrap_or_default();
+
+    let mut moved = Vec::new();
+    for thread in threads.iter_mut() {
+        if !thread.anchor.has_nodes || thread.anchor.version == head {
+            continue;
+        }
+        let nodes_obj = thread
+            .anchor
+            .raw_extra
+            .as_ref()
+            .and_then(|m| m.get("nodes"))
+            .and_then(Value::as_object);
+        let page_id = nodes_obj
+            .and_then(|o| o.get("page"))
+            .and_then(Value::as_str);
+        let node_ids: Vec<&str> = nodes_obj
+            .and_then(|o| o.get("ids"))
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+
+        let page_pos = page_id.and_then(|pid| {
+            parsed_pages
+                .iter()
+                .position(|p| p.get("id").and_then(Value::as_str) == Some(pid))
+        });
+        let found_page = page_pos.and_then(|idx| parsed_pages.get(idx));
+        let first_node = found_page
+            .and_then(|p| p.get("nodes").and_then(Value::as_array))
+            .and_then(|nodes| {
+                nodes.iter().find(|n| {
+                    n.get("id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|nid| node_ids.contains(&nid))
+                })
+            });
+
+        thread.anchor.version = head;
+        if let (Some(idx), Some(page)) = (page_pos, found_page) {
+            let pname = page
+                .get("name")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            thread.anchor.page = Some(CommentPageRef {
+                number: (idx + 1) as i64,
+                name: pname,
+            });
+        }
+        if let Some(node) = first_node {
+            let text = node.get("text").and_then(Value::as_str).unwrap_or("");
+            thread.anchor.text = node_name(text, SNIPPET_CHARS);
+            thread.anchor.missing = false;
+        } else {
+            thread.anchor.missing = true;
+        }
+        moved.push((thread.id.clone(), thread.anchor.clone()));
+    }
+    moved
 }
 
 pub(crate) fn find_document_anchor(

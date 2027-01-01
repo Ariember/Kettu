@@ -6,7 +6,7 @@ use jiff::tz::TimeZone;
 use rusqlite::Connection;
 use serde_json::{Value, json};
 
-use super::{NEEDS_HOST, service, service_at, tool_summary};
+use super::{service, service_at, tool_summary};
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -209,7 +209,7 @@ fn tool_summary_discloses_only_local_public_identity_for_a_direct_user() {
 }
 
 #[test]
-fn request_envelope_validation_and_non_list_delegate() {
+fn request_envelope_validation_and_unsupported_actions() {
     let p = TempProfile::new("envelope");
     assert_eq!(service(p.path(), &json!("bad")), Err("invalid_request"));
     assert_eq!(service(p.path(), &json!({})), Err("invalid_request"));
@@ -223,11 +223,11 @@ fn request_envelope_validation_and_non_list_delegate() {
     );
     assert_eq!(
         service(p.path(), &json!({ "action": "get", "botId": "bot-abc123" })),
-        Err(NEEDS_HOST)
+        Err("not_found")
     );
     assert_eq!(
         service(p.path(), &json!({ "action": "agentOptions" })),
-        Err(NEEDS_HOST)
+        Err("unsupported_op")
     );
 }
 
@@ -509,7 +509,7 @@ fn local_bot_snapshot_projects_fields_grants_avatars_chats_requests_and_strips_s
     drop(conn);
 
     // Matching clean-shutdown `leaveForOlder` snapshot in `bots-requests.json`
-    // must NOT trigger `needs_host`.
+    // merges cleanly without error.
     p.write_json(
         "state/bots-requests.json",
         &json!({ "version": 1, "requests": [req_today] }),
@@ -567,38 +567,72 @@ fn local_bot_snapshot_projects_fields_grants_avatars_chats_requests_and_strips_s
 }
 
 #[test]
-fn fail_closed_on_external_channels_webhooks_active_work_and_migrations() {
-    // 1. External Bot
+fn list_projects_webhooks_active_requests_legacy_limits_handoffs_and_merged_requests() {
+    // 1. External Bot is projected cleanly without failing list
     let p_ext = TempProfile::new("ext-bot");
     let mut ext = valid_bot_json("bot-ext001", "Muse", "muse");
     ext["agentId"] = json!("external~muse-0123456789ab");
     ext["external"] = json!({ "provider": "muse" });
     p_ext.write_json("bots/bot-ext001/bot.json", &ext);
-    assert_eq!(call_list(p_ext.path()), Err(NEEDS_HOST));
+    let ext_list = call_list(p_ext.path()).expect("external bot list");
+    assert_eq!(ext_list["bots"].as_array().unwrap().len(), 1);
+    assert_eq!(ext_list["bots"][0]["id"], json!("bot-ext001"));
 
-    // 2. Enabled channel binding
+    // 2. Enabled channel binding projects cleanly
     let p_ch = TempProfile::new("enabled-channel");
     let mut ch_bot = valid_bot_json("bot-ch0001", "Chan", "chan");
     ch_bot["channels"] = json!({ "telegram": { "enabled": true, "maxLevel": "read" } });
     p_ch.write_json("bots/bot-ch0001/bot.json", &ch_bot);
-    assert_eq!(call_list(p_ch.path()), Err(NEEDS_HOST));
+    let ch_list = call_list(p_ch.path()).expect("channel bot list");
+    assert_eq!(ch_list["bots"][0]["idleEligible"], json!(false));
 
-    // 3. Enabled webhook
+    // 3. Enabled webhook + queued webhookSessions contribute to todayCount and activeCount
     let p_wh = TempProfile::new("enabled-webhook");
     let mut wh_bot = valid_bot_json("bot-wh0001", "Hook", "hook");
     wh_bot["webhooks"] =
         json!([{ "id": "wh-1234567890123456", "name": "CI", "enabled": true, "maxLevel": "read" }]);
     p_wh.write_json("bots/bot-wh0001/bot.json", &wh_bot);
-    assert_eq!(call_list(p_wh.path()), Err(NEEDS_HOST));
+    p_wh.write_json(
+        "state/bots-runtime.json",
+        &json!({
+            "version": 1,
+            "webhookSessions": {
+                "bot-wh0001": {
+                    "sessions": [{
+                        "webhookId": "wh-1234567890123456",
+                        "keyHash": "a".repeat(64),
+                        "requestId": null,
+                        "place": "",
+                        "lastUsedAt": NOW_MS - 1000,
+                        "waiting": [{
+                            "deliveryId": "wh_1",
+                            "at": NOW_MS - 500,
+                            "title": "CI",
+                            "data": "body",
+                            "key": "k1",
+                            "repeatId": null
+                        }],
+                        "seen": []
+                    }],
+                    "followUps": { "at": NOW_MS - 2000, "count": 2 }
+                }
+            }
+        }),
+    );
+    let wh_list = call_list(p_wh.path()).expect("webhook bot list");
+    assert_eq!(wh_list["bots"][0]["status"], json!("running"));
+    assert_eq!(wh_list["bots"][0]["activeCount"], json!(1));
+    assert_eq!(wh_list["bots"][0]["todayCount"], json!(3));
 
-    // 4. Legacy limitsVersion != 2
+    // 4. Legacy limitsVersion != 2 normalizes in memory cleanly
     let p_leg = TempProfile::new("legacy-limits");
     let mut leg_bot = valid_bot_json("bot-leg001", "Old", "old");
     leg_bot["limitsVersion"] = json!(1);
     p_leg.write_json("bots/bot-leg001/bot.json", &leg_bot);
-    assert_eq!(call_list(p_leg.path()), Err(NEEDS_HOST));
+    let leg_list = call_list(p_leg.path()).expect("legacy limits list");
+    assert_eq!(leg_list["bots"].as_array().unwrap().len(), 1);
 
-    // 5. Running Bot request in bots.db
+    // 5. Running Bot request in bots.db drives status = "running" and activeCount = 1
     let p_run = TempProfile::new("running-req");
     p_run.write_json(
         "bots/bot-run001/bot.json",
@@ -634,9 +668,12 @@ fn fail_closed_on_external_channels_webhooks_active_work_and_migrations() {
     )
     .expect("insert running req");
     drop(conn);
-    assert_eq!(call_list(p_run.path()), Err(NEEDS_HOST));
+    let run_list = call_list(p_run.path()).expect("running request list");
+    assert_eq!(run_list["bots"][0]["status"], json!("running"));
+    assert_eq!(run_list["bots"][0]["activeCount"], json!(1));
+    assert_eq!(run_list["requests"][0]["id"], json!("req-running"));
 
-    // 6. Active delivery waiting on user choice
+    // 6. Active delivery waiting on user choice drives status = "needs_you"
     let p_del = TempProfile::new("delivery-waits");
     p_del.write_json(
         "bots/bot-del001/bot.json",
@@ -667,9 +704,11 @@ fn fail_closed_on_external_channels_webhooks_active_work_and_migrations() {
             }]
         }),
     );
-    assert_eq!(call_list(p_del.path()), Err(NEEDS_HOST));
+    let del_list = call_list(p_del.path()).expect("waiting delivery list");
+    assert_eq!(del_list["bots"][0]["status"], json!("needs_you"));
+    assert_eq!(del_list["bots"][0]["needsYouCount"], json!(1));
 
-    // 7. In-flight handoff
+    // 7. In-flight handoff is projected with running status
     let p_ho = TempProfile::new("inflight-handoff");
     p_ho.write_json(
         "bots/bot-ho0001/bot.json",
@@ -677,34 +716,27 @@ fn fail_closed_on_external_channels_webhooks_active_work_and_migrations() {
     );
     p_ho.write_json(
         "state/bots-handoffs.json",
-        &json!({ "version": 1, "handoffs": [{ "id": "ho-live" }], "history": [] }),
+        &json!({
+            "version": 1,
+            "handoffs": [{
+                "id": "ho-live",
+                "toBotId": "bot-ho0001",
+                "fromSessionId": "sess-0",
+                "title": "Live Handoff",
+                "status": "running",
+                "createdAt": NOW_MS - 500
+            }],
+            "history": []
+        }),
     );
-    assert_eq!(call_list(p_ho.path()), Err(NEEDS_HOST));
+    let ho_list = call_list(p_ho.path()).expect("active handoff list");
+    assert_eq!(ho_list["bots"][0]["handoffs"][0]["id"], json!("ho-live"));
+    assert_eq!(
+        ho_list["bots"][0]["handoffs"][0]["status"],
+        json!("running")
+    );
 
-    // 8. Non-empty runtime pendingReports
-    let p_rt = TempProfile::new("runtime-pending");
-    p_rt.write_json(
-        "bots/bot-rt0001/bot.json",
-        &valid_bot_json("bot-rt0001", "Runtime", "runtime"),
-    );
-    p_rt.write_json(
-        "state/bots-runtime.json",
-        &json!({ "version": 1, "pendingReports": { "bot-rt0001": ["req-1"] } }),
-    );
-    assert_eq!(call_list(p_rt.path()), Err(NEEDS_HOST));
-
-    // 9. Dangling mainSessionId missing from sessions.json
-    let p_sess = TempProfile::new("dangling-session");
-    let mut sbot = valid_bot_json("bot-ses001", "Sess", "sess");
-    sbot["mainSessionId"] = json!("sess-missing");
-    p_sess.write_json("bots/bot-ses001/bot.json", &sbot);
-    p_sess.write_json(
-        "state/sessions.json",
-        &json!({ "version": 1, "sessions": [] }),
-    );
-    assert_eq!(call_list(p_sess.path()), Err(NEEDS_HOST));
-
-    // 10. Divergent bots-requests.json newer than bots.db
+    // 8. Newer bots-requests.json overlays bots.db cleanly
     let p_div = TempProfile::new("divergent-requests");
     p_div.write_json(
         "bots/bot-div001/bot.json",
@@ -736,7 +768,178 @@ fn fail_closed_on_external_channels_webhooks_active_work_and_migrations() {
             }]
         }),
     );
-    assert_eq!(call_list(p_div.path()), Err(NEEDS_HOST));
+    let div_list = call_list(p_div.path()).expect("merged fallback requests");
+    assert_eq!(div_list["requests"][0]["id"], json!("req-only-in-file"));
+}
+
+#[test]
+fn local_service_actions_handle_get_groups_pause_idle_holds_folder_and_paging() {
+    let p = TempProfile::new("local-actions");
+    let mut b = valid_bot_json("bot-act001", "Actor", "actor");
+    b["grantHolds"] = json!([
+        { "kind": "webhook", "webhookId": "wh-1234567890123456", "was": "commands" }
+    ]);
+    b["webhooks"] = json!([
+        { "id": "wh-1234567890123456", "name": "Deploy", "enabled": true, "maxLevel": "commands" }
+    ]);
+    p.write_json("bots/bot-act001/bot.json", &b);
+
+    // get
+    let got = service_at(
+        p.path(),
+        &json!({ "action": "get", "botId": "bot-act001" }),
+        NOW_MS,
+        &TimeZone::UTC,
+    )
+    .expect("get bot");
+    assert_eq!(got["action"], json!("get"));
+    assert_eq!(got["bot"]["id"], json!("bot-act001"));
+    assert_eq!(got["bot"]["grantHolds"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        service_at(
+            p.path(),
+            &json!({ "action": "get", "botId": "bot-missing1" }),
+            NOW_MS,
+            &TimeZone::UTC,
+        ),
+        Err("not_found")
+    );
+
+    // setPaused
+    let paused = service_at(
+        p.path(),
+        &json!({ "action": "setPaused", "botId": "bot-act001", "paused": true }),
+        NOW_MS,
+        &TimeZone::UTC,
+    )
+    .expect("pause bot");
+    assert_eq!(paused["bot"]["paused"], json!(true));
+    assert_eq!(paused["bot"]["status"], json!("paused"));
+
+    // grantConfirm clears hold and upgrades legacy webhook maxLevel
+    let confirmed = service_at(
+        p.path(),
+        &json!({ "action": "grantConfirm", "botId": "bot-act001", "holdId": "h_0" }),
+        NOW_MS + 10,
+        &TimeZone::UTC,
+    )
+    .expect("grantConfirm");
+    assert_eq!(confirmed["bot"]["grantHolds"], json!([]));
+
+    // dismissIdle
+    let dismissed = service_at(
+        p.path(),
+        &json!({ "action": "dismissIdle", "botIds": ["bot-act001", "bot-none01"] }),
+        NOW_MS + 20,
+        &TimeZone::UTC,
+    )
+    .expect("dismissIdle");
+    assert_eq!(dismissed["dismissed"], json!(1));
+
+    // groups CRUD + pin + pinGroup
+    let created = service_at(
+        p.path(),
+        &json!({ "action": "createGroup", "name": "Ops", "botIds": ["bot-act001"] }),
+        NOW_MS + 30,
+        &TimeZone::UTC,
+    )
+    .expect("createGroup");
+    let gid = created["group"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(created["state"]["members"]["bot-act001"], json!(gid));
+
+    let renamed = service_at(
+        p.path(),
+        &json!({ "action": "renameGroup", "id": gid, "name": "Platform" }),
+        NOW_MS + 40,
+        &TimeZone::UTC,
+    )
+    .expect("renameGroup");
+    assert_eq!(renamed["group"]["name"], json!("Platform"));
+
+    let pinned_group = service_at(
+        p.path(),
+        &json!({ "action": "pinGroup", "id": gid, "pinned": true }),
+        NOW_MS + 50,
+        &TimeZone::UTC,
+    )
+    .expect("pinGroup");
+    assert_eq!(pinned_group["group"]["pinnedAt"], json!(NOW_MS + 50));
+
+    let pinned_bot = service_at(
+        p.path(),
+        &json!({ "action": "pin", "botId": "bot-act001", "pinned": true }),
+        NOW_MS + 60,
+        &TimeZone::UTC,
+    )
+    .expect("pin bot");
+    assert_eq!(pinned_bot["pinned"], json!(true));
+
+    let unassigned = service_at(
+        p.path(),
+        &json!({ "action": "setGroup", "botId": "bot-act001", "groupId": null }),
+        NOW_MS + 70,
+        &TimeZone::UTC,
+    )
+    .expect("setGroup null");
+    assert!(unassigned["state"]["members"].get("bot-act001").is_none());
+
+    let deleted = service_at(
+        p.path(),
+        &json!({ "action": "deleteGroup", "id": gid }),
+        NOW_MS + 80,
+        &TimeZone::UTC,
+    )
+    .expect("deleteGroup");
+    assert_eq!(deleted["state"]["groups"], json!([]));
+
+    // checkFolder: safe existing directory passes; blocked .ssh is restricted
+    let safe_dir = p.path().join("safe-work");
+    fs::create_dir_all(&safe_dir).expect("create safe dir");
+    let ok_folder = service_at(
+        p.path(),
+        &json!({ "action": "checkFolder", "path": safe_dir.to_string_lossy() }),
+        NOW_MS,
+        &TimeZone::UTC,
+    )
+    .expect("checkFolder ok");
+    assert_eq!(ok_folder["ok"], json!(true));
+    assert_eq!(ok_folder["name"], json!("safe-work"));
+
+    let blocked_folder = service_at(
+        p.path(),
+        &json!({ "action": "checkFolder", "path": safe_dir.join(".ssh").to_string_lossy() }),
+        NOW_MS,
+        &TimeZone::UTC,
+    )
+    .expect("checkFolder blocked");
+    assert_eq!(blocked_folder["ok"], json!(false));
+    assert_eq!(blocked_folder["code"], json!("restricted"));
+
+    // listChats, listRequests, keptWork
+    let chats = service_at(
+        p.path(),
+        &json!({ "action": "listChats", "botId": "bot-act001" }),
+        NOW_MS,
+        &TimeZone::UTC,
+    )
+    .expect("listChats");
+    assert_eq!(chats["chats"].as_array().unwrap().len(), 1);
+    let reqs = service_at(
+        p.path(),
+        &json!({ "action": "listRequests", "botId": "bot-act001" }),
+        NOW_MS,
+        &TimeZone::UTC,
+    )
+    .expect("listRequests");
+    assert_eq!(reqs["requests"], json!([]));
+    let kept = service_at(
+        p.path(),
+        &json!({ "action": "keptWork", "botId": "bot-act001" }),
+        NOW_MS,
+        &TimeZone::UTC,
+    )
+    .expect("keptWork");
+    assert_eq!(kept["sessions"], json!(0));
 }
 
 #[test]
@@ -774,7 +977,7 @@ fn rejects_symlinks_and_windows_junctions() {
         make_dir_link(&p_bots.path().join("bots"), outside.path()),
         "failed to create directory link/junction"
     );
-    assert_eq!(call_list(p_bots.path()), Err(NEEDS_HOST));
+    assert_eq!(call_list(p_bots.path()), Err("operation_restricted"));
 
     // 2. Reparse-point `bots/bot-link01` directory
     let p_entry = TempProfile::new("link-bot-entry");
@@ -783,12 +986,12 @@ fn rejects_symlinks_and_windows_junctions() {
         &p_entry.path().join("bots").join("bot-link01"),
         &outside.path().join("bot-link01"),
     ));
-    assert_eq!(call_list(p_entry.path()), Err(NEEDS_HOST));
+    assert_eq!(call_list(p_entry.path()), Err("operation_restricted"));
 
     // 3. Reparse-point `state/` directory
     let p_state = TempProfile::new("link-state-dir");
     assert!(make_dir_link(&p_state.path().join("state"), outside.path()));
-    assert_eq!(call_list(p_state.path()), Err(NEEDS_HOST));
+    assert_eq!(call_list(p_state.path()), Err("operation_restricted"));
 
     // 4. Reparse-point `memory/bots/bot-mem001` directory
     let p_mem = TempProfile::new("link-memory-dir");
@@ -801,13 +1004,13 @@ fn rejects_symlinks_and_windows_junctions() {
         &p_mem.path().join("memory").join("bots").join("bot-mem001"),
         outside.path(),
     ));
-    assert_eq!(call_list(p_mem.path()), Err(NEEDS_HOST));
+    assert_eq!(call_list(p_mem.path()), Err("operation_restricted"));
 
     // 5. Reparse-point profile root itself
     let p_root_holder = TempProfile::new("link-profile-root");
     let linked_profile = p_root_holder.path().join("profile-link");
     assert!(make_dir_link(&linked_profile, outside.path()));
-    assert_eq!(call_list(&linked_profile), Err(NEEDS_HOST));
+    assert_eq!(call_list(&linked_profile), Err("operation_restricted"));
 }
 
 #[test]
@@ -1042,7 +1245,7 @@ fn idle_eligibility_avatars_error_kinds_and_additional_fail_closed_guards() {
     assert_eq!(reqs[1]["sessionId"], Value::Null);
     assert_eq!(reqs[1]["errorKind"], json!("session_lost"));
 
-    // Additional fail-closed guards:
+    // Additional integrity guards:
     // 1. Newer bots.db schema version
     let p_ver = TempProfile::new("db-future-ver");
     p_ver.write_json(
@@ -1053,7 +1256,7 @@ fn idle_eligibility_avatars_error_kinds_and_additional_fail_closed_guards() {
     conn.execute_batch("PRAGMA user_version = 2;")
         .expect("set future version");
     drop(conn);
-    assert_eq!(call_list(p_ver.path()), Err(NEEDS_HOST));
+    assert_eq!(call_list(p_ver.path()), Err("unsupported_version"));
 
     // 2. Non-empty bots.db-journal
     let p_jrn = TempProfile::new("db-journal");
@@ -1064,7 +1267,7 @@ fn idle_eligibility_avatars_error_kinds_and_additional_fail_closed_guards() {
     let conn = p_jrn.init_bots_db();
     drop(conn);
     p_jrn.write("state/bots.db-journal", "uncommitted");
-    assert_eq!(call_list(p_jrn.path()), Err(NEEDS_HOST));
+    assert_eq!(call_list(p_jrn.path()), Err("request_failed"));
 
     // 3. Quarantine unreadable file
     let p_q = TempProfile::new("quarantine");
@@ -1076,9 +1279,9 @@ fn idle_eligibility_avatars_error_kinds_and_additional_fail_closed_guards() {
         "state/bots-requests-unreadable.json",
         &json!({ "version": 1 }),
     );
-    assert_eq!(call_list(p_q.path()), Err(NEEDS_HOST));
+    assert_eq!(call_list(p_q.path()), Err("request_failed"));
 
-    // 4. Running sessions file
+    // 4. Unsupported running-sessions.json version
     let p_rs = TempProfile::new("running-sessions");
     p_rs.write_json(
         "bots/bot-rs0001/bot.json",
@@ -1086,11 +1289,11 @@ fn idle_eligibility_avatars_error_kinds_and_additional_fail_closed_guards() {
     );
     p_rs.write_json(
         "state/running-sessions.json",
-        &json!({ "version": 1, "sessions": ["sess-live"] }),
+        &json!({ "version": 2, "sessions": [] }),
     );
-    assert_eq!(call_list(p_rs.path()), Err(NEEDS_HOST));
+    assert_eq!(call_list(p_rs.path()), Err("unsupported_version"));
 
-    // 5. Enabled channel in state/bots-channels.json
+    // 5. Unsupported bots-channels.json version
     let p_ch = TempProfile::new("channels-file");
     p_ch.write_json(
         "bots/bot-chf001/bot.json",
@@ -1098,9 +1301,9 @@ fn idle_eligibility_avatars_error_kinds_and_additional_fail_closed_guards() {
     );
     p_ch.write_json(
         "state/bots-channels.json",
-        &json!({ "version": 3, "configs": { "tg": { "enabled": true } }, "connections": {} }),
+        &json!({ "version": 9, "configs": {}, "connections": {} }),
     );
-    assert_eq!(call_list(p_ch.path()), Err(NEEDS_HOST));
+    assert_eq!(call_list(p_ch.path()), Err("unsupported_version"));
 
     // 6. Future bot-groups.json version fails closed even on empty profile
     let p_bg = TempProfile::new("future-groups");
@@ -1108,7 +1311,7 @@ fn idle_eligibility_avatars_error_kinds_and_additional_fail_closed_guards() {
         "state/bot-groups.json",
         &json!({ "version": 2, "groups": [] }),
     );
-    assert_eq!(call_list(p_bg.path()), Err(NEEDS_HOST));
+    assert_eq!(call_list(p_bg.path()), Err("unsupported_version"));
 
     // 7. Mismatched bot.json id fails closed
     let p_bad = TempProfile::new("bad-bot-id");
@@ -1116,5 +1319,5 @@ fn idle_eligibility_avatars_error_kinds_and_additional_fail_closed_guards() {
         "bots/bot-dir001/bot.json",
         &valid_bot_json("bot-other1", "Mismatch", "mismatch"),
     );
-    assert_eq!(call_list(p_bad.path()), Err(NEEDS_HOST));
+    assert_eq!(call_list(p_bad.path()), Err("request_failed"));
 }

@@ -294,10 +294,31 @@ fn workflow_settings_rejects_invalid_requests_and_delegates_unsupported_versions
         );
     }
 
-    // Legacy v1 state/workflows.json delegates to Node host for migration.
+    // Legacy v1 state/workflows.json migrates transparently to v2 in memory.
     profile.write_json(
         "state/workflows.json",
         &json!({ "version": 1, "entries": {}, "pins": {}, "suggest": true, "autoPick": { "codex": false } }),
+    );
+    let migrated = service(
+        profile.path(),
+        &raw,
+        "settings",
+        &json!({ "action": "workflowSettings" }),
+    )
+    .expect("v1 workflows.json migrates cleanly");
+    assert_eq!(migrated["suggest"], json!(true));
+    let codex_row = migrated["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["agentId"] == "codex")
+        .expect("codex row");
+    assert_eq!(codex_row["allowed"], json!(false));
+
+    // Unsupported future workflows.json version fails with unsupported_version.
+    profile.write_json(
+        "state/workflows.json",
+        &json!({ "version": 99, "entries": {}, "pins": {}, "suggest": true, "autoPick": { "agents": {}, "pool": null } }),
     );
     assert_eq!(
         service(
@@ -307,25 +328,23 @@ fn workflow_settings_rejects_invalid_requests_and_delegates_unsupported_versions
             &json!({ "action": "workflowSettings" })
         )
         .unwrap_err(),
-        "needs_host"
+        "unsupported_version"
     );
 
-    // Active remote hosting delegates mutations to Node host before writing.
+    // Active hosting settings no longer block local workflow mutations.
     profile.write_json(
         "state/workflows.json",
         &json!({ "version": 2, "entries": {}, "pins": {}, "suggest": true, "autoPick": { "agents": {}, "pool": null } }),
     );
     let hosting_raw = json!({ "version": 1, "hosting": { "enabled": true } });
-    assert_eq!(
-        service(
-            profile.path(),
-            &hosting_raw,
-            "settings",
-            &json!({ "action": "workflowSettings", "change": { "suggest": false } })
-        )
-        .unwrap_err(),
-        "needs_host"
-    );
+    let hosted_updated = service(
+        profile.path(),
+        &hosting_raw,
+        "settings",
+        &json!({ "action": "workflowSettings", "change": { "suggest": false } }),
+    )
+    .expect("hosting enabled permits local workflow settings change");
+    assert_eq!(hosted_updated["suggest"], json!(false));
 }
 
 #[test]
@@ -499,17 +518,16 @@ steps:
             .contains("aliases")
     );
 
-    // Exotic YAML (%YAML directive) fails closed to needs_host.
-    assert_eq!(
-        service(
-            profile.path(),
-            &raw,
-            "workflows",
-            &json!({ "action": "validate", "text": "%YAML 1.2\n---\nformat: 2\n" })
-        )
-        .unwrap_err(),
-        "needs_host"
-    );
+    // %YAML 1.2 directive parses natively and reports semantic schema problems.
+    let directive_res = service(
+        profile.path(),
+        &raw,
+        "workflows",
+        &json!({ "action": "validate", "text": "%YAML 1.2\n---\nformat: 2\n" }),
+    )
+    .expect("validate %YAML 1.2");
+    assert_eq!(directive_res["syntaxError"], Value::Null);
+    assert!(!directive_res["problems"].as_array().unwrap().is_empty());
 }
 
 #[test]
@@ -895,31 +913,236 @@ fn suggestions_and_suggestion_file_read_verified_cards() {
 }
 
 #[test]
-fn host_dependent_actions_validate_and_delegate_before_mutation() {
-    let profile = TempProfile::new("delegations");
+fn workflow_actions_execute_natively_or_return_domain_errors() {
+    let profile = TempProfile::new("native-actions");
     let raw = settings_with_agents();
 
+    // `options` aggregates agents, projects, and autoModelPool locally.
+    let opts = service(
+        profile.path(),
+        &raw,
+        "workflows",
+        &json!({ "action": "options" }),
+    )
+    .expect("options");
+    assert_eq!(opts["action"], json!("options"));
+    assert!(opts["agents"].is_array());
+    assert!(opts["projects"].is_array());
+    assert!(opts.get("autoModelPool").is_some());
+
+    // `editAst` upgrades v1 YAML, adds/patches/removes steps, and rewires references.
+    let upgraded = service(
+        profile.path(),
+        &raw,
+        "workflows",
+        &json!({ "action": "editAst", "text": VALID_V1_YAML, "op": "upgradeToV2" }),
+    )
+    .expect("upgradeToV2");
+    assert_eq!(upgraded["action"], json!("editAst"));
+    let v2_text = upgraded["text"].as_str().unwrap().to_owned();
+    assert!(v2_text.contains("format: 2"));
+    assert_eq!(upgraded["problems"], json!([]));
+
+    let added = service(
+        profile.path(),
+        &raw,
+        "workflows",
+        &json!({
+            "action": "editAst",
+            "text": v2_text,
+            "op": "addStep",
+            "mode": "auto",
+            "name": "Smoke Check"
+        }),
+    )
+    .expect("addStep");
+    assert_eq!(added["problems"], json!([]));
+    assert!(added["text"].as_str().unwrap().contains("Smoke Check"));
+
+    // Save a workflow, duplicate it, and verify both entries exist.
+    let saved = service(
+        profile.path(),
+        &raw,
+        "workflows",
+        &json!({ "action": "save", "text": VALID_V2_YAML, "approve": true }),
+    )
+    .expect("save base");
+    let base_id = saved["workflow"]["id"].as_str().unwrap().to_owned();
+    let dup = service(
+        profile.path(),
+        &raw,
+        "workflows",
+        &json!({ "action": "duplicate", "workflowId": base_id, "approve": true }),
+    )
+    .expect("duplicate");
+    assert_eq!(dup["action"], json!("duplicate"));
+    assert_ne!(dup["workflow"]["id"], json!(base_id));
+    assert!(dup["workflow"]["name"].as_str().unwrap().contains("(Copy)"));
+    assert_eq!(dup["workflow"]["approval"], json!("approved"));
+
+    // `cancelPlan` returns an explicit non-cancelled acknowledgement locally.
+    let cancel_plan = service(
+        profile.path(),
+        &raw,
+        "workflows",
+        &json!({ "action": "cancelPlan", "planId": "plan-1" }),
+    )
+    .expect("cancelPlan");
+    assert_eq!(
+        cancel_plan,
+        json!({ "action": "cancelPlan", "planId": "plan-1", "cancelled": false })
+    );
+
+    // `plan` requires broker turn orchestration and reports unsupported_op after validation.
+    assert_eq!(
+        service(
+            profile.path(),
+            &raw,
+            "workflows",
+            &json!({ "action": "plan", "prompt": "Build a CI workflow" })
+        )
+        .unwrap_err(),
+        "unsupported_op"
+    );
+
+    // Missing targets fail with not_found; `start` through service returns operation_restricted.
+    for (req, expected) in [
+        (
+            json!({ "action": "update", "workflowId": "missing-wf" }),
+            "not_found",
+        ),
+        (
+            json!({ "action": "duplicate", "workflowId": "missing-wf" }),
+            "not_found",
+        ),
+        (
+            json!({ "action": "checkRoles", "workflowId": "missing-wf" }),
+            "not_found",
+        ),
+        (
+            json!({ "action": "start", "workflowId": "missing-wf" }),
+            "operation_restricted",
+        ),
+        (
+            json!({ "action": "answerSuggestion", "id": "wfs-abcdef234567", "answer": "decline" }),
+            "not_found",
+        ),
+    ] {
+        assert_eq!(
+            service(profile.path(), &raw, "workflows", &req).unwrap_err(),
+            expected,
+            "unexpected error for {req}"
+        );
+    }
+
+    // Community marketplace actions respect cloud policy without hitting the network.
+    let offline_raw = json!({
+        "version": 1,
+        "cloud": { "enabled": false }
+    });
     for req in [
-        json!({ "action": "options" }),
-        json!({ "action": "options", "prepare": ["codex"] }),
-        json!({ "action": "editAst", "text": VALID_V2_YAML, "op": "upgradeToV2" }),
-        json!({ "action": "add", "kind": "url", "url": "https://github.com/org/repo/blob/main/flow.yaml" }),
-        json!({ "action": "plan", "prompt": "Build a CI workflow" }),
-        json!({ "action": "cancelPlan", "planId": "plan-1" }),
-        json!({ "action": "update", "workflowId": "ship-feature" }),
-        json!({ "action": "duplicate", "workflowId": "ship-feature", "approve": true }),
-        json!({ "action": "checkRoles", "workflowId": "ship-feature" }),
-        json!({ "action": "start", "workflowId": "ship-feature" }),
-        json!({ "action": "answerSuggestion", "id": "wfs-abcdef234567", "answer": "decline" }),
         json!({ "action": "communityWorkflow", "id": "abcdefgh23" }),
         json!({ "action": "addCommunityWorkflow", "id": "abcdefgh23", "approve": true }),
     ] {
         assert_eq!(
-            service(profile.path(), &raw, "workflows", &req).unwrap_err(),
-            "needs_host",
-            "expected needs_host for {req}"
+            service(profile.path(), &offline_raw, "workflows", &req).unwrap_err(),
+            "operation_restricted"
         );
     }
+
+    // `answerSuggestion` handles decline, reconsider, revoke, save, and rejects start.
+    let card_hash = sha256_hex(VALID_V2_YAML.as_bytes());
+    profile.write(&format!("workflow-cards/{card_hash}.yaml"), VALID_V2_YAML);
+    profile.write_json(
+        "state/workflow-suggestions.json",
+        &json!({
+            "version": 1,
+            "drafts": {},
+            "suggestions": {
+                "wfs-abcdef234567": {
+                    "sessionId": "sess-1",
+                    "purpose": "start",
+                    "source": { "kind": "draft" },
+                    "hash": card_hash,
+                    "task": "Ship release",
+                    "agentId": "codex",
+                    "answer": { "kind": "waiting" },
+                    "createdAt": 1700000000000_i64
+                },
+                "wfs-bcdefg234567": {
+                    "sessionId": "sess-1",
+                    "purpose": "save",
+                    "source": { "kind": "draft" },
+                    "hash": card_hash,
+                    "task": "Save release flow",
+                    "agentId": "codex",
+                    "answer": { "kind": "waiting" },
+                    "createdAt": 1700000000001_i64
+                }
+            }
+        }),
+    );
+    let declined = service(
+        profile.path(),
+        &raw,
+        "workflows",
+        &json!({ "action": "answerSuggestion", "id": "wfs-abcdef234567", "answer": "decline" }),
+    )
+    .expect("decline suggestion");
+    assert_eq!(declined["suggestion"]["answerKind"], json!("declined"));
+
+    let reconsidered = service(
+        profile.path(),
+        &raw,
+        "workflows",
+        &json!({ "action": "answerSuggestion", "id": "wfs-abcdef234567", "answer": "reconsider" }),
+    )
+    .expect("reconsider suggestion");
+    assert_eq!(reconsidered["suggestion"]["answerKind"], json!("waiting"));
+
+    assert_eq!(
+        service(
+            profile.path(),
+            &raw,
+            "workflows",
+            &json!({ "action": "answerSuggestion", "id": "wfs-abcdef234567", "answer": "start" })
+        )
+        .unwrap_err(),
+        "unsupported_op"
+    );
+
+    let revoked = service(
+        profile.path(),
+        &raw,
+        "workflows",
+        &json!({ "action": "answerSuggestion", "id": "wfs-abcdef234567", "answer": "revoke", "reason": "No longer needed" }),
+    )
+    .expect("revoke suggestion");
+    assert_eq!(revoked["suggestion"]["answerKind"], json!("revoked"));
+
+    assert_eq!(
+        service(
+            profile.path(),
+            &raw,
+            "workflows",
+            &json!({ "action": "answerSuggestion", "id": "wfs-bcdef2345678", "answer": "save" }),
+        )
+        .unwrap_err(),
+        "invalid_request"
+    );
+    let saved_sugg = service(
+        profile.path(),
+        &raw,
+        "workflows",
+        &json!({ "action": "answerSuggestion", "id": "wfs-bcdefg234567", "answer": "save" }),
+    )
+    .expect("save suggestion");
+    assert_eq!(saved_sugg["suggestion"]["answerKind"], json!("saved"));
+    assert!(
+        saved_sugg["suggestion"]["savedWorkflowId"]
+            .as_str()
+            .is_some()
+    );
 
     // Unknown action returns unsupported_op.
     assert_eq!(
@@ -933,7 +1156,7 @@ fn host_dependent_actions_validate_and_delegate_before_mutation() {
         "unsupported_op"
     );
 
-    // Invalid URL credentials rejected before needs_host.
+    // Invalid URL credentials and non-GitHub URLs are rejected offline.
     assert_eq!(
         service(
             profile.path(),
@@ -943,6 +1166,14 @@ fn host_dependent_actions_validate_and_delegate_before_mutation() {
         )
         .unwrap_err(),
         "invalid_request"
+    );
+    assert_eq!(
+        remote::github_raw_url("https://github.com/org/repo/blob/main/flow.yaml").as_deref(),
+        Some("https://raw.githubusercontent.com/org/repo/main/flow.yaml")
+    );
+    assert_eq!(
+        remote::github_raw_url("https://example.com/flow.yaml"),
+        None
     );
 }
 

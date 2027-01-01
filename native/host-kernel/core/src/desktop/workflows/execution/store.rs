@@ -16,8 +16,8 @@ use serde_json::{Map, Value};
 
 use crate::desktop::workflows::format::is_valid_tool_name;
 use crate::desktop::workflows::state::{
-    NEEDS_HOST, REQUEST_FAILED, is_regular_single_link_file, is_symlink_or_reparse, probe_safe_dir,
-    utf16_len, validate_profile_root,
+    OPERATION_RESTRICTED, REQUEST_FAILED, UNSUPPORTED_VERSION, is_regular_single_link_file,
+    is_symlink_or_reparse, probe_safe_dir, utf16_len, validate_profile_root,
 };
 use crate::desktop::workflows::yaml::{YamlValue, parse_yaml_core};
 
@@ -84,7 +84,7 @@ fn resolve_safe_path(
     expect_dir: bool,
 ) -> Result<Option<PathBuf>, &'static str> {
     if parts.is_empty() {
-        return Err(NEEDS_HOST);
+        return Err("invalid_path");
     }
     if !validate_profile_root(profile)? {
         return Ok(None);
@@ -92,28 +92,28 @@ fn resolve_safe_path(
     let mut cur = profile.to_path_buf();
     for (idx, part) in parts.iter().enumerate() {
         if !is_safe_segment(part) {
-            return Err(NEEDS_HOST);
+            return Err("invalid_path");
         }
         cur.push(part);
         let is_last = idx + 1 == parts.len();
         match fs::symlink_metadata(&cur) {
             Ok(meta) => {
                 if is_symlink_or_reparse(&meta) {
-                    return Err(NEEDS_HOST);
+                    return Err(OPERATION_RESTRICTED);
                 }
                 if is_last {
                     if expect_dir && !meta.is_dir() {
-                        return Err(NEEDS_HOST);
+                        return Err(REQUEST_FAILED);
                     }
                     if !expect_dir && !meta.is_file() {
-                        return Err(NEEDS_HOST);
+                        return Err(REQUEST_FAILED);
                     }
                 } else if !meta.is_dir() {
-                    return Err(NEEDS_HOST);
+                    return Err(REQUEST_FAILED);
                 }
             }
             Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(_) => return Err(NEEDS_HOST),
+            Err(_) => return Err(REQUEST_FAILED),
         }
     }
     Ok(Some(cur))
@@ -150,7 +150,7 @@ pub(super) fn resolve_deliverable(project: &Path, file: &str) -> Option<String> 
 
 fn open_safe_regular_file(path: &Path, lstat_meta: &fs::Metadata) -> Result<File, &'static str> {
     if !is_regular_single_link_file(lstat_meta) {
-        return Err(NEEDS_HOST);
+        return Err(OPERATION_RESTRICTED);
     }
     let mut opts = OpenOptions::new();
     opts.read(true);
@@ -160,16 +160,16 @@ fn open_safe_regular_file(path: &Path, lstat_meta: &fs::Metadata) -> Result<File
         const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
         opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
-    let file = opts.open(path).map_err(|_| NEEDS_HOST)?;
-    let opened_meta = file.metadata().map_err(|_| NEEDS_HOST)?;
+    let file = opts.open(path).map_err(|_| REQUEST_FAILED)?;
+    let opened_meta = file.metadata().map_err(|_| REQUEST_FAILED)?;
     if !is_regular_single_link_file(&opened_meta) {
-        return Err(NEEDS_HOST);
+        return Err(OPERATION_RESTRICTED);
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         if opened_meta.dev() != lstat_meta.dev() || opened_meta.ino() != lstat_meta.ino() {
-            return Err(NEEDS_HOST);
+            return Err(OPERATION_RESTRICTED);
         }
     }
     Ok(file)
@@ -183,25 +183,28 @@ fn read_safe_json(
     let Some(path) = resolve_safe_path(profile, parts, false)? else {
         return Ok(None);
     };
-    let meta = fs::symlink_metadata(&path).map_err(|_| NEEDS_HOST)?;
-    if !is_regular_single_link_file(&meta) || meta.len() > max_bytes {
-        return Err(NEEDS_HOST);
+    let meta = fs::symlink_metadata(&path).map_err(|_| REQUEST_FAILED)?;
+    if !is_regular_single_link_file(&meta) {
+        return Err(OPERATION_RESTRICTED);
+    }
+    if meta.len() > max_bytes {
+        return Err(REQUEST_FAILED);
     }
     let file = open_safe_regular_file(&path, &meta)?;
     let mut buf = Vec::with_capacity(meta.len().min(65_536) as usize);
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut buf)
-        .map_err(|_| NEEDS_HOST)?;
+        .map_err(|_| REQUEST_FAILED)?;
     if buf.len() as u64 > max_bytes {
-        return Err(NEEDS_HOST);
+        return Err(REQUEST_FAILED);
     }
-    let text = String::from_utf8(buf).map_err(|_| NEEDS_HOST)?;
+    let text = String::from_utf8(buf).map_err(|_| REQUEST_FAILED)?;
     let trimmed = text.strip_prefix('\u{feff}').unwrap_or(&text);
-    let parsed: Value = serde_json::from_str(trimmed).map_err(|_| NEEDS_HOST)?;
+    let parsed: Value = serde_json::from_str(trimmed).map_err(|_| REQUEST_FAILED)?;
     Ok(Some(parsed))
 }
 
-/// Refuses symlinks and pending host-recovery markers before reading or writing.
+/// Refuses symlinks and pending profile recovery/move markers before reading or writing.
 pub(super) fn check_profile_ready(profile: &Path) -> Result<bool, &'static str> {
     if !validate_profile_root(profile)? {
         return Ok(false);
@@ -218,44 +221,48 @@ pub(super) fn check_profile_ready(profile: &Path) -> Result<bool, &'static str> 
             match fs::symlink_metadata(&cur) {
                 Ok(meta) => {
                     if is_symlink_or_reparse(&meta) {
-                        return Err(NEEDS_HOST);
+                        return Err(OPERATION_RESTRICTED);
                     }
                     if idx + 1 == marker.len() {
-                        return Err(NEEDS_HOST);
+                        return Err("conflict");
                     }
                     if !meta.is_dir() {
-                        return Err(NEEDS_HOST);
+                        return Err(REQUEST_FAILED);
                     }
                 }
                 Err(err) if err.kind() == ErrorKind::NotFound => {
                     missing = true;
                     break;
                 }
-                Err(_) => return Err(NEEDS_HOST),
+                Err(_) => return Err(REQUEST_FAILED),
             }
         }
         if !missing {
-            return Err(NEEDS_HOST);
+            return Err("conflict");
         }
     }
     Ok(true)
 }
 
-fn check_sqlite_sidecars(db_path: &Path) -> Result<(), &'static str> {
+fn check_sqlite_sidecars(db_path: &Path) -> Result<bool, &'static str> {
+    let mut has_active_log = false;
     for suffix in ["-wal", "-shm", "-journal"] {
         let mut sidecar = db_path.as_os_str().to_owned();
         sidecar.push(suffix);
         match fs::symlink_metadata(&sidecar) {
             Ok(meta) => {
                 if is_symlink_or_reparse(&meta) || !meta.is_file() {
-                    return Err(NEEDS_HOST);
+                    return Err(OPERATION_RESTRICTED);
+                }
+                if (suffix == "-wal" || suffix == "-journal") && meta.len() > 0 {
+                    has_active_log = true;
                 }
             }
             Err(err) if err.kind() == ErrorKind::NotFound => {}
-            Err(_) => return Err(NEEDS_HOST),
+            Err(_) => return Err(REQUEST_FAILED),
         }
     }
-    Ok(())
+    Ok(has_active_log)
 }
 
 fn sqlite_table_exists(conn: &Connection, table: &str) -> Result<bool, &'static str> {
@@ -266,7 +273,7 @@ fn sqlite_table_exists(conn: &Connection, table: &str) -> Result<bool, &'static 
             |row| row.get(0),
         )
         .optional()
-        .map_err(|_| NEEDS_HOST)?;
+        .map_err(|_| REQUEST_FAILED)?;
     Ok(found.is_some())
 }
 
@@ -275,43 +282,64 @@ pub(super) fn open_threads_ro(profile: &Path) -> Result<Option<Connection>, &'st
     let Some(path) = resolve_safe_path(profile, &["state", "threads.db"], false)? else {
         return Ok(None);
     };
-    let conn = crate::desktop::read_database(&path)?;
+    let has_active_log = check_sqlite_sidecars(&path)?;
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let conn = if has_active_log {
+        Connection::open_with_flags(&path, flags)
+    } else {
+        let escaped = path
+            .to_str()
+            .ok_or("invalid_path")?
+            .replace('%', "%25")
+            .replace('?', "%3f")
+            .replace('#', "%23");
+        #[cfg(windows)]
+        let escaped = escaped.replace('\\', "/");
+        let uri = format!("file:{escaped}?immutable=1");
+        Connection::open_with_flags(uri, flags | OpenFlags::SQLITE_OPEN_URI)
+    }
+    .map_err(|_| REQUEST_FAILED)?;
     conn.busy_timeout(Duration::from_millis(SQLITE_READ_BUSY_MS))
-        .map_err(|_| NEEDS_HOST)?;
+        .map_err(|_| REQUEST_FAILED)?;
+    conn.execute_batch("PRAGMA query_only = ON; PRAGMA trusted_schema = OFF;")
+        .map_err(|_| REQUEST_FAILED)?;
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
-        .map_err(|_| NEEDS_HOST)?;
+        .map_err(|_| REQUEST_FAILED)?;
     if version != EXPECTED_THREADS_DB_VERSION {
-        return Err(NEEDS_HOST);
+        return Err(UNSUPPORTED_VERSION);
     }
     if !sqlite_table_exists(&conn, "workflow_tasks")? {
-        return Err(NEEDS_HOST);
+        return Err(UNSUPPORTED_VERSION);
     }
     Ok(Some(conn))
 }
 
 /// Opens existing `<profile>/state/threads.db` read-write without creating or
-/// migrating it. Fails closed with `Err("needs_host")` before any write if
-/// missing, symlinked, wrong version, or lacking `workflow_tasks`.
+/// migrating it. Returns `"not_found"` if absent, `"operation_restricted"` on
+/// symlink/reparse entries, `"unsupported_version"` on schema mismatch, and
+/// `"request_failed"` on SQLite I/O failures.
 pub(super) fn open_threads_rw(profile: &Path) -> Result<Connection, &'static str> {
-    let path = resolve_safe_path(profile, &["state", "threads.db"], false)?.ok_or(NEEDS_HOST)?;
+    let path = resolve_safe_path(profile, &["state", "threads.db"], false)?.ok_or("not_found")?;
     check_sqlite_sidecars(&path)?;
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
         | OpenFlags::SQLITE_OPEN_NO_MUTEX
         | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-    let conn = Connection::open_with_flags(&path, flags).map_err(|_| NEEDS_HOST)?;
+    let conn = Connection::open_with_flags(&path, flags).map_err(|_| REQUEST_FAILED)?;
     conn.busy_timeout(Duration::from_millis(SQLITE_WRITE_BUSY_MS))
-        .map_err(|_| NEEDS_HOST)?;
+        .map_err(|_| REQUEST_FAILED)?;
     conn.execute_batch("PRAGMA trusted_schema = OFF;")
-        .map_err(|_| NEEDS_HOST)?;
+        .map_err(|_| REQUEST_FAILED)?;
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
-        .map_err(|_| NEEDS_HOST)?;
+        .map_err(|_| REQUEST_FAILED)?;
     if version != EXPECTED_THREADS_DB_VERSION {
-        return Err(NEEDS_HOST);
+        return Err(UNSUPPORTED_VERSION);
     }
     if !sqlite_table_exists(&conn, "workflow_tasks")? {
-        return Err(NEEDS_HOST);
+        return Err(UNSUPPORTED_VERSION);
     }
     Ok(conn)
 }
@@ -403,16 +431,16 @@ pub(super) fn load_task(
             |row| row.get(0),
         )
         .optional()
-        .map_err(|_| NEEDS_HOST)?;
+        .map_err(|_| REQUEST_FAILED)?;
     let Some(json_str) = raw_json else {
         return Ok(None);
     };
-    let parsed: Value = serde_json::from_str(&json_str).map_err(|_| NEEDS_HOST)?;
+    let parsed: Value = serde_json::from_str(&json_str).map_err(|_| REQUEST_FAILED)?;
     if !validate_stored_task_shape(&parsed) {
-        return Err(NEEDS_HOST);
+        return Err(REQUEST_FAILED);
     }
     let Value::Object(obj) = parsed else {
-        return Err(NEEDS_HOST);
+        return Err(REQUEST_FAILED);
     };
     Ok(Some(obj))
 }
@@ -422,14 +450,14 @@ pub(super) fn load_running_tasks(
 ) -> Result<Vec<Map<String, Value>>, &'static str> {
     let mut stmt = conn
         .prepare("SELECT json FROM workflow_tasks WHERE status = 'running' ORDER BY updated_at")
-        .map_err(|_| NEEDS_HOST)?;
-    let mut rows = stmt.query([]).map_err(|_| NEEDS_HOST)?;
+        .map_err(|_| REQUEST_FAILED)?;
+    let mut rows = stmt.query([]).map_err(|_| REQUEST_FAILED)?;
     let mut out = Vec::new();
-    while let Some(row) = rows.next().map_err(|_| NEEDS_HOST)? {
-        let raw_json: String = row.get(0).map_err(|_| NEEDS_HOST)?;
-        let parsed: Value = serde_json::from_str(&raw_json).map_err(|_| NEEDS_HOST)?;
+    while let Some(row) = rows.next().map_err(|_| REQUEST_FAILED)? {
+        let raw_json: String = row.get(0).map_err(|_| REQUEST_FAILED)?;
+        let parsed: Value = serde_json::from_str(&raw_json).map_err(|_| REQUEST_FAILED)?;
         if !validate_stored_task_shape(&parsed) {
-            return Err(NEEDS_HOST);
+            return Err(REQUEST_FAILED);
         }
         if let Value::Object(obj) = parsed {
             out.push(obj);
@@ -441,14 +469,14 @@ pub(super) fn load_running_tasks(
 pub(super) fn load_all_tasks(conn: &Connection) -> Result<Vec<Map<String, Value>>, &'static str> {
     let mut stmt = conn
         .prepare("SELECT json FROM workflow_tasks ORDER BY updated_at")
-        .map_err(|_| NEEDS_HOST)?;
-    let mut rows = stmt.query([]).map_err(|_| NEEDS_HOST)?;
+        .map_err(|_| REQUEST_FAILED)?;
+    let mut rows = stmt.query([]).map_err(|_| REQUEST_FAILED)?;
     let mut out = Vec::new();
-    while let Some(row) = rows.next().map_err(|_| NEEDS_HOST)? {
-        let raw_json: String = row.get(0).map_err(|_| NEEDS_HOST)?;
-        let parsed: Value = serde_json::from_str(&raw_json).map_err(|_| NEEDS_HOST)?;
+    while let Some(row) = rows.next().map_err(|_| REQUEST_FAILED)? {
+        let raw_json: String = row.get(0).map_err(|_| REQUEST_FAILED)?;
+        let parsed: Value = serde_json::from_str(&raw_json).map_err(|_| REQUEST_FAILED)?;
         if !validate_stored_task_shape(&parsed) {
-            return Err(NEEDS_HOST);
+            return Err(REQUEST_FAILED);
         }
         if let Value::Object(obj) = parsed {
             out.push(obj);
@@ -458,7 +486,6 @@ pub(super) fn load_all_tasks(conn: &Connection) -> Result<Vec<Map<String, Value>
 }
 
 /// Atomically persists a `TaskRecord` JSON object to `workflow_tasks`.
-/// Never returns `Err("needs_host")` so a committed or started write is never replayed.
 pub(super) fn save_task(
     conn: &mut Connection,
     task: &Map<String, Value>,
@@ -541,14 +568,14 @@ pub(super) fn resolve_authorized_project(
         match read_safe_json(profile, &["state", "projects.json"], MAX_JSON_BYTES)? {
             None => Vec::new(),
             Some(raw) => {
-                let obj = raw.as_object().ok_or(NEEDS_HOST)?;
+                let obj = raw.as_object().ok_or(REQUEST_FAILED)?;
                 if obj.get("version").and_then(Value::as_i64) != Some(1) {
-                    return Err(NEEDS_HOST);
+                    return Err(UNSUPPORTED_VERSION);
                 }
                 let arr = obj
                     .get("projects")
                     .and_then(Value::as_array)
-                    .ok_or(NEEDS_HOST)?;
+                    .ok_or(REQUEST_FAILED)?;
                 let mut out = Vec::new();
                 for entry in arr {
                     let Some(rec) = entry.as_object() else {
@@ -582,7 +609,7 @@ pub(super) fn resolve_authorized_project(
     Ok(matched)
 }
 
-/// Loads non-archived session IDs from `<profile>/state/sessions.json`.
+/// Loads non-archived task session sources from `<profile>/state/sessions.json`.
 pub(super) fn session_sources(
     profile: &Path,
 ) -> Result<std::collections::BTreeMap<String, Value>, &'static str> {
@@ -590,13 +617,23 @@ pub(super) fn session_sources(
     let Some(raw) = read_safe_json(profile, &["state", "sessions.json"], MAX_JSON_BYTES)? else {
         return Ok(out);
     };
-    for row in raw["sessions"].as_array().ok_or(NEEDS_HOST)? {
+    let obj = raw.as_object().ok_or(REQUEST_FAILED)?;
+    if let Some(ver) = obj.get("version")
+        && ver.as_i64() != Some(1)
+    {
+        return Err(UNSUPPORTED_VERSION);
+    }
+    for row in obj
+        .get("sessions")
+        .and_then(Value::as_array)
+        .ok_or(REQUEST_FAILED)?
+    {
         if row["origin"] != "task" || !row["archivedAt"].is_null() {
             continue;
         }
-        let id = row["id"].as_str().ok_or(NEEDS_HOST)?;
+        let id = row["id"].as_str().ok_or(REQUEST_FAILED)?;
         if out.insert(id.to_owned(), row["task"].clone()).is_some() {
-            return Err(NEEDS_HOST);
+            return Err(REQUEST_FAILED);
         }
     }
     Ok(out)
@@ -610,14 +647,14 @@ pub(super) fn load_known_session_ids(
     let Some(raw) = read_safe_json(profile, &["state", "sessions.json"], MAX_JSON_BYTES)? else {
         return Ok((active, archived));
     };
-    let obj = raw.as_object().ok_or(NEEDS_HOST)?;
+    let obj = raw.as_object().ok_or(REQUEST_FAILED)?;
     if obj.get("version").and_then(Value::as_i64) != Some(1) {
-        return Err(NEEDS_HOST);
+        return Err(UNSUPPORTED_VERSION);
     }
     let sessions = obj
         .get("sessions")
         .and_then(Value::as_array)
-        .ok_or(NEEDS_HOST)?;
+        .ok_or(REQUEST_FAILED)?;
     for entry in sessions {
         let Some(rec) = entry.as_object() else {
             continue;
@@ -789,14 +826,14 @@ pub(super) fn load_local_roles(profile: &Path) -> Result<Vec<LocalRole>, &'stati
     if !probe_safe_dir(&roles_dir)? {
         return Ok(Vec::new());
     }
-    let entries = fs::read_dir(&roles_dir).map_err(|_| NEEDS_HOST)?;
+    let entries = fs::read_dir(&roles_dir).map_err(|_| REQUEST_FAILED)?;
     let mut files = Vec::new();
     for entry in entries {
-        let entry = entry.map_err(|_| NEEDS_HOST)?;
+        let entry = entry.map_err(|_| REQUEST_FAILED)?;
         let path = entry.path();
-        let meta = fs::symlink_metadata(&path).map_err(|_| NEEDS_HOST)?;
+        let meta = fs::symlink_metadata(&path).map_err(|_| REQUEST_FAILED)?;
         if is_symlink_or_reparse(&meta) {
-            return Err(NEEDS_HOST);
+            return Err(OPERATION_RESTRICTED);
         }
         if !meta.is_file() {
             continue;

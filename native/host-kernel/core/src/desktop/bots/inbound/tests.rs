@@ -9,7 +9,6 @@ use sha2::{Digest, Sha256};
 
 use crate::desktop::account::vault::CredentialCipher;
 
-use super::super::NEEDS_HOST;
 use super::{
     Admission, AdmittedWebhook, DeliveryGate, DeliveryOutcome, GITHUB_WEBHOOK_SEEN_MS,
     InboundConfig, InboundGate, InboundPreflight, InboundRequest, MAX_BODY_BYTES,
@@ -469,27 +468,30 @@ fn inbound_config_routing_and_preflight_dormant_or_unsupported_states() {
         Ok(InboundPreflight::DormantNoWebhooks(cfg_missing))
     );
 
-    // Non-directory profile path fails closed with NEEDS_HOST.
+    // Non-directory profile path fails closed with operation_restricted.
     let p_file = TempProfile::new("not-a-dir");
     p_file.write("not-dir", "x");
     assert_eq!(
         InboundConfig::parse(&p_file.path().join("not-dir"), &default_settings()),
-        Err(NEEDS_HOST)
+        Err("operation_restricted")
     );
 
-    // Malformed settings fail closed with NEEDS_HOST.
+    // Malformed settings fail closed with invalid_request or unsupported_version.
     let p = TempProfile::new("config-matrix");
     write_signed_in_account(&p);
+    assert_eq!(
+        InboundConfig::parse(p.path(), &json!({ "version": 2 })),
+        Err("unsupported_version")
+    );
     for bad in [
         json!("bad"),
         json!({ "unread": true }),
-        json!({ "version": 2 }),
         json!({ "remote": "bad" }),
         json!({ "onboarding": { "done": "yes" } }),
         json!({ "remote": { "webhookRelayId": "BAD_UPPER" } }),
         json!({ "remote": { "ownRelays": ["not-an-object"] } }),
     ] {
-        assert_eq!(InboundConfig::parse(p.path(), &bad), Err(NEEDS_HOST));
+        assert_eq!(InboundConfig::parse(p.path(), &bad), Err("invalid_request"));
     }
 
     // Onboarding gating and cloud.enabled gating.
@@ -1292,11 +1294,11 @@ fn admission_precedence_grants_rate_limits_and_ack_wire_contract() {
     let ack_empty: Value = serde_json::from_str(&empty_rej.ack_frame("wh_ack-2")).unwrap();
     assert!(ack_empty.get("reason").is_none());
 
-    // Corrupting market-keys.json at admit time fails closed with NEEDS_HOST.
+    // Corrupting market-keys.json at admit time fails closed with request_failed.
     p.write("market-keys.json", "{corrupt");
     assert_eq!(
         gate.admit_with_cipher(p.path(), &signed, NOW_MS + 120_000, &cipher),
-        Err(NEEDS_HOST)
+        Err("request_failed")
     );
 }
 
@@ -2127,11 +2129,11 @@ fn gate_delivery_authenticates_before_charging_rate_budget_and_enforces_ttl_boun
         Ok(DeliveryGate::Execute { lease: Some(_), .. })
     ));
 
-    // Corrupting secret store fails closed with NEEDS_HOST before touching rate or dedup.
+    // Corrupting secret store fails closed with request_failed before touching rate or dedup.
     p.write("market-keys.json", "{broken");
     assert_eq!(
         gate.gate_delivery_with_cipher(p.path(), &req1, g_base + WEBHOOK_SEEN_MS + 60_000, &cipher),
-        Err(NEEDS_HOST)
+        Err("request_failed")
     );
 }
 

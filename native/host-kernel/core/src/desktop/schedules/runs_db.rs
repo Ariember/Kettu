@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::storage::{
-    NEEDS_HOST, SessionsIndex, cut_utf8_bytes, decode_entry_json, json_safe_nonneg_i64,
-    open_threads_readonly, sqlite_column_exists, sqlite_table_exists,
+    SessionsIndex, cut_utf8_bytes, decode_entry_json, json_safe_nonneg_i64, open_threads_readonly,
+    sqlite_column_exists, sqlite_table_exists,
 };
 
 pub const WORKING_RUNS: usize = 2;
@@ -362,11 +362,11 @@ pub(crate) fn get_run_by_id(
             |row| row.get(0),
         )
         .optional()
-        .map_err(|_| NEEDS_HOST)?;
+        .map_err(|_| "request_failed")?;
     let Some(text) = raw else {
         return Ok(None);
     };
-    let parsed: Value = serde_json::from_str(&text).map_err(|_| NEEDS_HOST)?;
+    let parsed: Value = serde_json::from_str(&text).map_err(|_| "request_failed")?;
     Ok(PersistedRun::from_value(&parsed))
 }
 
@@ -380,19 +380,22 @@ pub(crate) fn get_active_runs(conn: &Connection) -> Result<Vec<PersistedRun>, &'
              WHERE status IN ('queued', 'starting', 'running', 'waiting') \
              ORDER BY routine_id, seq",
         )
-        .map_err(|_| NEEDS_HOST)?;
-    let mut rows = stmt.query([]).map_err(|_| NEEDS_HOST)?;
+        .map_err(|_| "request_failed")?;
+    let mut rows = stmt.query([]).map_err(|_| "request_failed")?;
     let mut out = Vec::new();
-    while let Some(row) = rows.next().map_err(|_| NEEDS_HOST)? {
-        let raw: String = row.get(0).map_err(|_| NEEDS_HOST)?;
-        let val: Value = serde_json::from_str(&raw).map_err(|_| NEEDS_HOST)?;
-        let run = PersistedRun::from_value(&val).ok_or(NEEDS_HOST)?;
-        if run.id != row.get::<_, String>(1).map_err(|_| NEEDS_HOST)?
-            || run.routine_id != row.get::<_, String>(2).map_err(|_| NEEDS_HOST)?
-            || run.status != row.get::<_, String>(3).map_err(|_| NEEDS_HOST)?
-            || run.session_id != row.get::<_, Option<String>>(4).map_err(|_| NEEDS_HOST)?
+    while let Some(row) = rows.next().map_err(|_| "request_failed")? {
+        let raw: String = row.get(0).map_err(|_| "request_failed")?;
+        let val: Value = serde_json::from_str(&raw).map_err(|_| "request_failed")?;
+        let run = PersistedRun::from_value(&val).ok_or("request_failed")?;
+        if run.id != row.get::<_, String>(1).map_err(|_| "request_failed")?
+            || run.routine_id != row.get::<_, String>(2).map_err(|_| "request_failed")?
+            || run.status != row.get::<_, String>(3).map_err(|_| "request_failed")?
+            || run.session_id
+                != row
+                    .get::<_, Option<String>>(4)
+                    .map_err(|_| "request_failed")?
         {
-            return Err(NEEDS_HOST);
+            return Err("request_failed");
         }
         out.push(run);
     }
@@ -413,7 +416,7 @@ pub(crate) fn get_latest_run(
             |row| row.get(0),
         )
         .optional()
-        .map_err(|_| NEEDS_HOST)?;
+        .map_err(|_| "request_failed")?;
     let Some(text) = raw else {
         return Ok(None);
     };
@@ -439,15 +442,15 @@ pub(crate) fn beyond_run_sessions(
              WHERE routine_id = ?1 AND session_id IS NOT NULL \
              ORDER BY seq DESC LIMIT -1 OFFSET ?2",
         )
-        .map_err(|_| NEEDS_HOST)?;
+        .map_err(|_| "request_failed")?;
     let rows = stmt
         .query_map(params![routine_id, keep as i64], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })
-        .map_err(|_| NEEDS_HOST)?;
+        .map_err(|_| "request_failed")?;
     let mut out = Vec::new();
     for row in rows {
-        out.push(row.map_err(|_| NEEDS_HOST)?);
+        out.push(row.map_err(|_| "request_failed")?);
     }
     out.reverse();
     Ok(out)
@@ -465,13 +468,13 @@ pub(crate) fn clear_session_in_conn(
     let rows: Vec<String> = {
         let mut stmt = conn
             .prepare("SELECT json FROM routine_runs WHERE session_id = ?1")
-            .map_err(|_| NEEDS_HOST)?;
+            .map_err(|_| "request_failed")?;
         let iter = stmt
             .query_map([session_id], |row| row.get::<_, String>(0))
-            .map_err(|_| NEEDS_HOST)?;
+            .map_err(|_| "request_failed")?;
         let mut collected = Vec::new();
         for row in iter {
-            collected.push(row.map_err(|_| NEEDS_HOST)?);
+            collected.push(row.map_err(|_| "request_failed")?);
         }
         collected
     };
@@ -643,11 +646,12 @@ fn session_has_followup_user_entry(
         "SELECT json FROM entries WHERE session_id = ?1 AND kind = 'user' ORDER BY pos DESC"
     };
     for sid in family {
-        let mut stmt = conn.prepare(sql).map_err(|_| NEEDS_HOST)?;
-        let mut rows = stmt.query([sid]).map_err(|_| NEEDS_HOST)?;
+        let mut stmt = conn.prepare(sql).map_err(|_| "request_failed")?;
+        let mut rows = stmt.query([sid]).map_err(|_| "request_failed")?;
         let mut user_entries = Vec::new();
-        while let Some(row) = rows.next().map_err(|_| NEEDS_HOST)? {
-            let raw = super::super::entries::read_column(row, 0, has_zstd)?;
+        while let Some(row) = rows.next().map_err(|_| "request_failed")? {
+            let raw = super::super::entries::read_column(row, 0, has_zstd)
+                .map_err(|_| "request_failed")?;
             if let Some(parsed) = decode_entry_json(&raw)? {
                 user_entries.push(parsed);
             }

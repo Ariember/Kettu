@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 
 use super::content::has_kettu_diagram_refs;
 use super::db;
+use super::diagram::export_diagram_svg;
 use super::office::{OfficeError, export_docx_bytes, export_pptx_bytes, export_xlsx_bytes};
 use super::sheet_csv::export_sheet_csv;
 use super::state::{ProfileContext, read_content_bytes};
@@ -244,10 +245,7 @@ fn single_export_response(
 
 /// Handles `action: "export"` for local persisted artifacts.
 ///
-/// Serves `html` (single file or multi-file text/binary bundle), `md` (single file or bundle with
-/// `images/*` binary assets when no `kettu://` embedded diagrams exist), `csv`, and `mmd` locally.
-/// Validates ownership, version, type, format, and page/sheet indices before delegating binary
-/// OOXML (`docx`/`pptx`/`xlsx`) and SVG layout exports to `Err("needs_host")`.
+/// Serves `html`, `md`, `csv`, `mmd`, `svg`, `docx`, `pptx`, and `xlsx` exports natively in Rust.
 pub(crate) fn handle_export(
     profile: &Path,
     conn: &Connection,
@@ -257,7 +255,13 @@ pub(crate) fn handle_export(
     format: &str,
     sheet: Option<i64>,
 ) -> Result<Value, &'static str> {
-    let head_found = db::get_found_version(conn, id, None, ctx.account_id.as_deref())?;
+    let head_found = db::get_found_version(
+        conn,
+        id,
+        None,
+        ctx.account_id.as_deref(),
+        &ctx.legacy_owners,
+    )?;
     if head_found.artifact.deleted_at.is_some() {
         return Err("conflict");
     }
@@ -270,7 +274,13 @@ pub(crate) fn handle_export(
         return Err("operation_restricted");
     }
 
-    let found = db::get_found_version(conn, id, Some(version), ctx.account_id.as_deref())?;
+    let found = db::get_found_version(
+        conn,
+        id,
+        Some(version),
+        ctx.account_id.as_deref(),
+        &ctx.legacy_owners,
+    )?;
     if found.version.version != version {
         return Err("conflict");
     }
@@ -395,7 +405,7 @@ pub(crate) fn handle_export(
             };
             let doc_text = String::from_utf8_lossy(&doc_bytes);
             if has_kettu_diagram_refs(&doc_text) {
-                return Err(NEEDS_HOST);
+                return Err("operation_restricted");
             }
             let image_files: Vec<&StoredFile> = found
                 .files
@@ -492,10 +502,17 @@ pub(crate) fn handle_export(
             if page_idx >= pages.len() {
                 return Err("invalid_request");
             }
-            if format == "svg" {
-                return Err(NEEDS_HOST);
-            }
             let diagram = parse_diagram_validate(&text).map_err(|_| "request_failed")?;
+            if format == "svg" {
+                let svg = export_diagram_svg(&diagram, page_idx)?;
+                return Ok(single_export_response(
+                    id,
+                    version,
+                    "svg",
+                    title,
+                    svg.as_bytes(),
+                ));
+            }
             let mmd = write_mermaid_page(&diagram, page_idx)?;
             Ok(single_export_response(
                 id,
@@ -515,7 +532,7 @@ pub(crate) fn handle_export(
                 .map_err(|_| "request_failed")?;
             let doc_text = String::from_utf8_lossy(&doc_bytes);
             if has_kettu_diagram_refs(&doc_text) {
-                return Err(NEEDS_HOST);
+                return Err("operation_restricted");
             }
             let mut images = HashMap::new();
             for f in &found.files {
@@ -536,7 +553,7 @@ pub(crate) fn handle_export(
                     "size": MAX_EXPORT_BYTES + 1,
                     "maxBytes": MAX_EXPORT_BYTES,
                 })),
-                Err(OfficeError::NeedsHost) => Err(NEEDS_HOST),
+                Err(OfficeError::Unsupported) => Err("operation_restricted"),
                 Err(OfficeError::Invalid | OfficeError::TooMany) => Err("request_failed"),
             }
         }
@@ -575,7 +592,7 @@ pub(crate) fn handle_export(
                     "size": MAX_EXPORT_BYTES + 1,
                     "maxBytes": MAX_EXPORT_BYTES,
                 })),
-                Err(OfficeError::NeedsHost) => Err(NEEDS_HOST),
+                Err(OfficeError::Unsupported) => Err("operation_restricted"),
                 Err(OfficeError::Invalid | OfficeError::TooMany) => Err("request_failed"),
             }
         }
@@ -603,7 +620,7 @@ pub(crate) fn handle_export(
                     "size": MAX_EXPORT_BYTES + 1,
                     "maxBytes": MAX_EXPORT_BYTES,
                 })),
-                Err(OfficeError::NeedsHost) => Err(NEEDS_HOST),
+                Err(OfficeError::Unsupported) => Err("operation_restricted"),
                 Err(OfficeError::Invalid | OfficeError::TooMany) => Err("request_failed"),
             }
         }

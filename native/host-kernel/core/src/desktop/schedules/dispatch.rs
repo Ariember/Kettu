@@ -26,8 +26,8 @@ use super::routines::{
     handle_create_opts, handle_list_opts, handle_mark_all_seen_opts, handle_mark_seen_opts,
     handle_read_run_session, handle_runs, handle_toggle_opts, handle_update_opts, load_projects,
     load_routine_agents, load_routines_file, parse_entry_id, parse_kept_run_sessions_field,
-    parse_routine_id, parse_safe_identifier, post_commit_err, project_routine_with_pause,
-    project_run, query_run_stats, save_routines_file,
+    parse_routine_id, parse_safe_identifier, project_routine_with_pause, project_run,
+    query_run_stats, save_routines_file,
 };
 use super::runs_db::{
     OldRunCleanupPlan, PersistedRun, WORKING_RUNS, clear_session_in_conn, cut_run_output,
@@ -35,7 +35,7 @@ use super::runs_db::{
     plan_old_run_cleanup, put_run, reconcile_active_runs_in_conn, remaining_limit_ms,
 };
 use super::storage::{
-    NEEDS_HOST, SessionsIndex, canonical_profile_key, check_allowed_keys, new_run_id,
+    SessionsIndex, canonical_profile_key, check_allowed_keys, new_run_id,
     open_threads_for_runs_write, open_threads_readonly, open_threads_readwrite,
     sqlite_table_exists,
 };
@@ -256,10 +256,10 @@ pub(crate) fn reconcile_startup_with_tz(
     {
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(|_| NEEDS_HOST)?;
+            .map_err(|_| "request_failed")?;
         let interrupted = reconcile_active_runs_in_conn(&tx, now)?;
         if !interrupted.is_empty() {
-            tx.commit().map_err(|_| post_commit_err(NEEDS_HOST))?;
+            tx.commit().map_err(|_| "request_failed")?;
         }
         for run in interrupted {
             if let Some(proj) = project_run(&run.to_value(), None) {
@@ -380,7 +380,7 @@ pub(crate) fn dispatch_due_routines_with_tz(
     now: i64,
     tz: &TzResolver,
 ) -> Result<DispatchTickResult, &'static str> {
-    dispatch_tick(profile, now, tz, false)
+    dispatch_tick(profile, now, tz, true)
 }
 
 fn dispatch_tick(
@@ -600,7 +600,7 @@ fn dispatch_tick(
     )?;
 
     if routines_dirty {
-        save_routines_file(profile, &routines).map_err(post_commit_err)?;
+        save_routines_file(profile, &routines)?;
     }
     conn.commit().map_err(|_| "request_failed")?;
 
@@ -614,8 +614,7 @@ fn dispatch_tick(
         &mut out.notifications,
     );
     out.next_wake_at =
-        compute_next_deadline(profile, &routines, &active_runs, now, tz, &cached_limits)
-            .map_err(post_commit_err)?;
+        compute_next_deadline(profile, &routines, &active_runs, now, tz, &cached_limits)?;
     Ok(out)
 }
 
@@ -697,7 +696,7 @@ pub(crate) fn service_with_host_tz(
             })
         }
         "routines" => handle_routine_with_host(profile, data, now, tz),
-        _ => Err(NEEDS_HOST),
+        _ => Err("unsupported_op"),
     }
 }
 
@@ -716,7 +715,6 @@ fn handle_routine_with_host(
     let cached = CachedLimitsContext::load(profile)?;
     let pauses = with_runtime(profile, |rt| rt.pauses.clone());
     let opts = SnapshotOpts {
-        allow_active_runs: true,
         pauses: Some(&pauses),
         model_options: Some(&cached.model_options),
     };
@@ -992,12 +990,11 @@ pub(crate) fn run_now_with_tz(
     }
 
     if routines_dirty {
-        save_routines_file(profile, &routines).map_err(post_commit_err)?;
+        save_routines_file(profile, &routines)?;
     }
 
     conn.commit().map_err(|_| "request_failed")?;
-    let snap = snapshot_with_conn_and_runtime(profile, &db, &routines, now, tz)
-        .map_err(post_commit_err)?;
+    let snap = snapshot_with_conn_and_runtime(profile, &db, &routines, now, tz)?;
     let projected_run = project_run(&run.to_value(), None).ok_or("request_failed")?;
     let mut notifications = tick.notifications;
     if let Some(view) = snap
@@ -1056,7 +1053,12 @@ pub(crate) fn cancel_run_with_tz(
     let _ = load_routine_agents(profile)?;
     let _ = load_projects(profile)?;
     let cached = CachedLimitsContext::load(profile)?;
-    let conn = open_threads_for_runs_write(profile)?;
+    let Some(conn) = open_threads_readwrite(profile)? else {
+        return Err("not_found");
+    };
+    if !sqlite_table_exists(&conn, "routine_runs")? {
+        return Err("not_found");
+    }
     let Some(mut run) = get_run_by_id(&conn, run_id)? else {
         return Err("not_found");
     };
@@ -1088,10 +1090,9 @@ pub(crate) fn cancel_run_with_tz(
             &mut affected,
             now,
             tz,
-        )
-        .map_err(post_commit_err)?;
+        )?;
         let deleting = with_runtime(profile, |rt| rt.deleting.clone());
-        let mut active_runs = get_active_runs(&conn).map_err(post_commit_err)?;
+        let mut active_runs = get_active_runs(&conn)?;
         promote_queued_runs(
             profile,
             &conn,
@@ -1104,10 +1105,9 @@ pub(crate) fn cancel_run_with_tz(
             &mut tick,
             now,
             tz,
-        )
-        .map_err(post_commit_err)?;
+        )?;
         if routines_dirty {
-            save_routines_file(profile, &routines).map_err(post_commit_err)?;
+            save_routines_file(profile, &routines)?;
         }
     } else {
         let intent = with_runtime(profile, |rt| {
@@ -1128,8 +1128,7 @@ pub(crate) fn cancel_run_with_tz(
         }
     }
 
-    let snap = snapshot_with_conn_and_runtime(profile, &conn, &routines, now, tz)
-        .map_err(post_commit_err)?;
+    let snap = snapshot_with_conn_and_runtime(profile, &conn, &routines, now, tz)?;
     let mut notifications = tick.notifications;
     for r in &snap.routines {
         if r.get("id")
@@ -1239,7 +1238,7 @@ pub(crate) fn answer_routine_change_with_tz(
         return Err("invalid_request");
     }
 
-    // Build snapshot BEFORE mutating approval state so any `needs_host` fails with zero side effects.
+    // Build snapshot BEFORE mutating approval state so any error fails with zero side effects.
     let routines = load_routines_file(profile)?;
     let snap = snapshot_with_runtime(profile, &routines, now, tz)?;
 
@@ -1392,7 +1391,7 @@ pub(crate) fn delete_routine_with_host_tz(
                 delete_routine_after: true,
             });
         }
-        let snap = snapshot_with_runtime(profile, &routines, now, tz).map_err(post_commit_err)?;
+        let snap = snapshot_with_runtime(profile, &routines, now, tz)?;
         let notifications: Vec<Value> = snap
             .routines
             .iter()
@@ -1465,10 +1464,10 @@ pub(crate) fn complete_routine_delete_with_tz(
     {
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(|_| NEEDS_HOST)?;
+            .map_err(|_| "request_failed")?;
         delete_runs_for_routine(&tx, routine_id)?;
         save_routines_file(profile, &routines)?;
-        tx.commit().map_err(|_| post_commit_err(NEEDS_HOST))?;
+        tx.commit().map_err(|_| "request_failed")?;
 
         with_runtime(profile, |rt| {
             rt.deleting.remove(routine_id);
@@ -1476,7 +1475,7 @@ pub(crate) fn complete_routine_delete_with_tz(
 
         // Promote queued runs of other routines if deleting this routine freed a working slot.
         let deleting = with_runtime(profile, |rt| rt.deleting.clone());
-        let mut active_runs = get_active_runs(&conn).map_err(post_commit_err)?;
+        let mut active_runs = get_active_runs(&conn)?;
         let mut routines_dirty = false;
         let mut affected = HashSet::new();
         let mut tick = DispatchTickResult::default();
@@ -1492,10 +1491,9 @@ pub(crate) fn complete_routine_delete_with_tz(
             &mut tick,
             now,
             tz,
-        )
-        .map_err(post_commit_err)?;
+        )?;
         if routines_dirty {
-            save_routines_file(profile, &routines).map_err(post_commit_err)?;
+            save_routines_file(profile, &routines)?;
         }
         notifications.extend(tick.notifications);
         host_commands.extend(tick.host_commands);
@@ -1515,7 +1513,7 @@ pub(crate) fn complete_routine_delete_with_tz(
         });
     }
 
-    let snap = snapshot_with_runtime(profile, &routines, now, tz).map_err(post_commit_err)?;
+    let snap = snapshot_with_runtime(profile, &routines, now, tz)?;
     Ok(RoutineActionResult {
         response: json!({
             "action": "delete",
@@ -1593,7 +1591,7 @@ pub(crate) fn disable_routines_for_bot_with_tz(
     if let Some(conn) = maybe_conn
         && has_runs_table
     {
-        let mut active_runs = get_active_runs(&conn).map_err(post_commit_err)?;
+        let mut active_runs = get_active_runs(&conn)?;
         for run in &mut active_runs {
             if !bound_ids.contains(&run.routine_id) {
                 continue;
@@ -1611,7 +1609,7 @@ pub(crate) fn disable_routines_for_bot_with_tz(
                 }
             }
         }
-        let mut active_after = get_active_runs(&conn).map_err(post_commit_err)?;
+        let mut active_after = get_active_runs(&conn)?;
         let mut routines_dirty = false;
         promote_queued_runs(
             profile,
@@ -1625,10 +1623,9 @@ pub(crate) fn disable_routines_for_bot_with_tz(
             &mut out,
             now,
             tz,
-        )
-        .map_err(post_commit_err)?;
+        )?;
         if routines_dirty {
-            save_routines_file(profile, &routines).map_err(post_commit_err)?;
+            save_routines_file(profile, &routines)?;
         }
         emit_affected_routine_views(
             profile,
@@ -1640,8 +1637,7 @@ pub(crate) fn disable_routines_for_bot_with_tz(
             &mut out.notifications,
         );
         out.next_wake_at =
-            compute_next_deadline(profile, &routines, &active_after, now, tz, &cached)
-                .map_err(post_commit_err)?;
+            compute_next_deadline(profile, &routines, &active_after, now, tz, &cached)?;
         return Ok(out);
     }
 
@@ -1654,8 +1650,7 @@ pub(crate) fn disable_routines_for_bot_with_tz(
         tz,
         &mut out.notifications,
     );
-    out.next_wake_at = compute_next_deadline(profile, &routines, &[], now, tz, &cached)
-        .map_err(post_commit_err)?;
+    out.next_wake_at = compute_next_deadline(profile, &routines, &[], now, tz, &cached)?;
     Ok(out)
 }
 
@@ -1681,7 +1676,12 @@ pub(crate) fn record_run_session_created_with_tz(
     now: i64,
     tz: &TzResolver,
 ) -> Result<Vec<Value>, &'static str> {
-    let conn = open_threads_for_runs_write(profile)?;
+    let Some(conn) = open_threads_readwrite(profile)? else {
+        return Err("not_found");
+    };
+    if !sqlite_table_exists(&conn, "routine_runs")? {
+        return Err("not_found");
+    }
     let Some(mut run) = get_run_by_id(&conn, run_id)? else {
         return Err("not_found");
     };
@@ -1725,7 +1725,12 @@ pub(crate) fn record_run_turn_started_with_tz(
     now: i64,
     tz: &TzResolver,
 ) -> Result<Vec<Value>, &'static str> {
-    let conn = open_threads_for_runs_write(profile)?;
+    let Some(conn) = open_threads_readwrite(profile)? else {
+        return Err("not_found");
+    };
+    if !sqlite_table_exists(&conn, "routine_runs")? {
+        return Err("not_found");
+    }
     let Some(mut run) = get_run_by_id(&conn, run_id)? else {
         return Err("not_found");
     };
@@ -1781,7 +1786,12 @@ pub(crate) fn record_run_waiting_with_tz(
     now: i64,
     tz: &TzResolver,
 ) -> Result<Vec<Value>, &'static str> {
-    let conn = open_threads_for_runs_write(profile)?;
+    let Some(conn) = open_threads_readwrite(profile)? else {
+        return Err("not_found");
+    };
+    if !sqlite_table_exists(&conn, "routine_runs")? {
+        return Err("not_found");
+    }
     let Some(mut run) = get_run_by_id(&conn, run_id)? else {
         return Err("not_found");
     };
@@ -1846,7 +1856,12 @@ pub(crate) fn finish_run_with_tz(
     now: i64,
     tz: &TzResolver,
 ) -> Result<DispatchTickResult, &'static str> {
-    let conn = open_threads_for_runs_write(profile)?;
+    let Some(conn) = open_threads_readwrite(profile)? else {
+        return Err("not_found");
+    };
+    if !sqlite_table_exists(&conn, "routine_runs")? {
+        return Err("not_found");
+    }
     let Some(mut run) = get_run_by_id(&conn, run_id)? else {
         return Err("not_found");
     };
@@ -1986,8 +2001,7 @@ pub(crate) fn finish_run_with_tz(
         tz,
         &mut out.notifications,
     );
-    out.next_wake_at = compute_next_deadline(profile, &routines, &active_runs, now, tz, &cached)
-        .map_err(post_commit_err)?;
+    out.next_wake_at = compute_next_deadline(profile, &routines, &active_runs, now, tz, &cached)?;
     Ok(out)
 }
 
@@ -2142,10 +2156,9 @@ pub(crate) fn record_session_gone_with_tz(
         tz,
         &mut out.notifications,
     );
-    let cached = CachedLimitsContext::load(profile).map_err(post_commit_err)?;
-    let active_after = get_active_runs(&conn).map_err(post_commit_err)?;
-    out.next_wake_at = compute_next_deadline(profile, &routines, &active_after, now, tz, &cached)
-        .map_err(post_commit_err)?;
+    let cached = CachedLimitsContext::load(profile)?;
+    let active_after = get_active_runs(&conn)?;
+    out.next_wake_at = compute_next_deadline(profile, &routines, &active_after, now, tz, &cached)?;
     Ok(out)
 }
 
@@ -2156,7 +2169,12 @@ pub fn record_run_delivery(
     run_id: &str,
     delivery: Value,
 ) -> Result<Option<Value>, &'static str> {
-    let conn = open_threads_for_runs_write(profile)?;
+    let Some(conn) = open_threads_readwrite(profile)? else {
+        return Ok(None);
+    };
+    if !sqlite_table_exists(&conn, "routine_runs")? {
+        return Ok(None);
+    }
     let updated = deliver_in_conn(&conn, run_id, delivery)?;
     Ok(updated.and_then(|r| project_run(&r.to_value(), None)))
 }
@@ -2426,8 +2444,7 @@ pub(crate) fn update_agent_limits_with_tz(
         tz,
         &mut out.notifications,
     );
-    out.next_wake_at = compute_next_deadline(profile, &routines, &active_runs, now, tz, &cached)
-        .map_err(post_commit_err)?;
+    out.next_wake_at = compute_next_deadline(profile, &routines, &active_runs, now, tz, &cached)?;
     Ok(out)
 }
 
@@ -3471,7 +3488,6 @@ fn snapshot_with_runtime(
     let cached = CachedLimitsContext::load(profile)?;
     let pauses = with_runtime(profile, |rt| rt.pauses.clone());
     let opts = SnapshotOpts {
-        allow_active_runs: true,
         pauses: Some(&pauses),
         model_options: Some(&cached.model_options),
     };
@@ -3488,7 +3504,6 @@ fn snapshot_with_conn_and_runtime(
     let cached = CachedLimitsContext::load(profile)?;
     let pauses = with_runtime(profile, |rt| rt.pauses.clone());
     let opts = SnapshotOpts {
-        allow_active_runs: true,
         pauses: Some(&pauses),
         model_options: Some(&cached.model_options),
     };

@@ -2,10 +2,10 @@
 //!
 //! Supports the complete YAML surface used by Kettu `format: 1` and `format: 2`
 //! workflows (block/flow mappings & sequences, literal/folded block scalars,
-//! single/double-quoted strings, plain scalars, comments, unique string keys)
-//! while rejecting YAML aliases (matching `workflowFile.noAliases`) and failing
-//! closed with [`YamlError::NeedsHost`] on exotic YAML constructs (`%YAML`/`%TAG`
-//! directives, explicit tags, anchors, complex `?` keys, merge keys `<<`, or
+//! single/double-quoted strings, plain scalars, comments, unique string keys,
+//! and `%YAML` directives) while rejecting YAML aliases (matching
+//! `workflowFile.noAliases`) and reporting syntax errors on unsupported YAML
+//! constructs (explicit tags, anchors, complex `?` keys, merge keys `<<`, or
 //! multi-document streams).
 
 use std::collections::HashSet;
@@ -86,7 +86,6 @@ pub(super) struct YamlDoc {
 pub(super) enum YamlError {
     Syntax(String),
     AliasNotAllowed,
-    NeedsHost,
 }
 
 pub(super) fn parse_yaml_core(source: &str) -> Result<YamlDoc, YamlError> {
@@ -121,10 +120,34 @@ impl<'a> Parser<'a> {
             });
         }
 
-        let first = self.lines[self.idx];
-        if first.starts_with('%') {
-            return Err(YamlError::NeedsHost);
+        let mut saw_directive = false;
+        while self.idx < self.lines.len() && self.lines[self.idx].starts_with('%') {
+            let directive = self.lines[self.idx].trim();
+            let valid_yaml_directive = directive.strip_prefix("%YAML").is_some_and(|rest| {
+                let body = rest.split('#').next().unwrap_or("").trim();
+                matches!(body, "1.1" | "1.2")
+            });
+            if !valid_yaml_directive {
+                return Err(YamlError::Syntax(format!(
+                    "Unsupported YAML directive on line {}",
+                    self.idx + 1
+                )));
+            }
+            if directive.contains('#') {
+                self.has_comments = true;
+            }
+            saw_directive = true;
+            self.idx += 1;
+            self.skip_empty_and_comments(false)?;
         }
+        if self.idx >= self.lines.len() {
+            return Ok(YamlDoc {
+                value: YamlValue::Null,
+                has_comments: self.has_comments,
+            });
+        }
+
+        let first = self.lines[self.idx];
         if is_doc_start(first) {
             let after = first[3..].trim();
             if after.starts_with('#') {
@@ -133,10 +156,17 @@ impl<'a> Parser<'a> {
             } else if after.is_empty() {
                 self.idx += 1;
             } else {
-                // Inline content on `---` line.
-                return Err(YamlError::NeedsHost);
+                return Err(YamlError::Syntax(format!(
+                    "Unsupported inline content on document start marker at line {}",
+                    self.idx + 1
+                )));
             }
             self.skip_empty_and_comments(false)?;
+        } else if saw_directive {
+            return Err(YamlError::Syntax(format!(
+                "Expected document start marker `---` after directive at line {}",
+                self.idx + 1
+            )));
         }
 
         if self.idx >= self.lines.len() || is_doc_end(self.lines[self.idx]) {
@@ -157,7 +187,10 @@ impl<'a> Parser<'a> {
             if is_doc_end(self.lines[self.idx]) {
                 self.consume_doc_end()?;
             } else if is_doc_start(self.lines[self.idx]) {
-                return Err(YamlError::NeedsHost);
+                return Err(YamlError::Syntax(format!(
+                    "Multi-document YAML streams are not supported (line {})",
+                    self.idx + 1
+                )));
             } else {
                 return Err(YamlError::Syntax(format!(
                     "Unexpected trailing content on line {}",
@@ -186,7 +219,10 @@ impl<'a> Parser<'a> {
         self.idx += 1;
         self.skip_empty_and_comments(false)?;
         if self.idx < self.lines.len() {
-            return Err(YamlError::NeedsHost);
+            return Err(YamlError::Syntax(format!(
+                "Multi-document YAML streams are not supported (line {})",
+                self.idx + 1
+            )));
         }
         Ok(())
     }
@@ -205,7 +241,7 @@ impl<'a> Parser<'a> {
                 continue;
             }
             if check_directives && line.starts_with('%') {
-                return Err(YamlError::NeedsHost);
+                break;
             }
             break;
         }
@@ -245,7 +281,10 @@ impl<'a> Parser<'a> {
         }
         let rest = &line[indent..];
         if rest.starts_with("? ") || rest == "?" {
-            return Err(YamlError::NeedsHost);
+            return Err(YamlError::Syntax(format!(
+                "Complex mapping keys are not supported (line {})",
+                self.idx + 1
+            )));
         }
         if is_seq_item(rest) {
             return self.parse_block_seq(indent);
@@ -257,7 +296,10 @@ impl<'a> Parser<'a> {
             return Err(YamlError::AliasNotAllowed);
         }
         if rest.starts_with('&') || rest.starts_with('!') {
-            return Err(YamlError::NeedsHost);
+            return Err(YamlError::Syntax(format!(
+                "YAML anchors and explicit tags are not supported (line {})",
+                self.idx + 1
+            )));
         }
         if split_mapping_entry(rest)?.is_some() {
             return self.parse_block_map(indent, None);
@@ -296,11 +338,11 @@ impl<'a> Parser<'a> {
             }
 
             let after_dash = &rest[1..];
-            let spaces = after_dash.bytes().take_while(|&b| b == b' ').count();
+            let spaces = after_dash
+                .bytes()
+                .take_while(|&b| b == b' ' || b == b'\t')
+                .count();
             let content = &after_dash[spaces..];
-            if content.starts_with('\t') {
-                return Err(YamlError::NeedsHost);
-            }
 
             if content.is_empty() || content.starts_with('#') {
                 if content.starts_with('#') {
@@ -318,18 +360,26 @@ impl<'a> Parser<'a> {
 
             let content_col = indent + 1 + spaces;
             if content.starts_with("? ") || content == "?" {
-                return Err(YamlError::NeedsHost);
+                return Err(YamlError::Syntax(format!(
+                    "Complex mapping keys are not supported (line {})",
+                    self.idx + 1
+                )));
             }
             if content.starts_with('*') {
                 return Err(YamlError::AliasNotAllowed);
             }
             if content.starts_with('&') || content.starts_with('!') {
-                return Err(YamlError::NeedsHost);
+                return Err(YamlError::Syntax(format!(
+                    "YAML anchors and explicit tags are not supported (line {})",
+                    self.idx + 1
+                )));
             }
 
             if is_seq_item(content) {
-                // Compact nested sequence (`- - item`).
-                return Err(YamlError::NeedsHost);
+                return Err(YamlError::Syntax(format!(
+                    "Compact nested sequences are not supported (line {})",
+                    self.idx + 1
+                )));
             }
 
             if is_block_scalar_header(content) {
@@ -386,7 +436,10 @@ impl<'a> Parser<'a> {
                 }
                 let rest = &line[indent..];
                 if rest.starts_with("? ") || rest == "?" {
-                    return Err(YamlError::NeedsHost);
+                    return Err(YamlError::Syntax(format!(
+                        "Complex mapping keys are not supported (line {})",
+                        self.idx + 1
+                    )));
                 }
                 if is_seq_item(rest) {
                     break;
@@ -401,16 +454,15 @@ impl<'a> Parser<'a> {
             };
 
             if key == "<<" {
-                return Err(YamlError::NeedsHost);
+                return Err(YamlError::Syntax(
+                    "YAML merge keys (`<<`) are not supported".to_owned(),
+                ));
             }
             if !seen.insert(key.clone()) {
                 return Err(YamlError::Syntax(format!("Map keys must be unique: {key}")));
             }
 
-            let val_trimmed = val_str.trim_start_matches(' ');
-            if val_trimmed.starts_with('\t') {
-                return Err(YamlError::NeedsHost);
-            }
+            let val_trimmed = val_str.trim_start_matches([' ', '\t']);
 
             let value = if val_trimmed.is_empty() || val_trimmed.starts_with('#') {
                 if val_trimmed.starts_with('#') {
@@ -433,7 +485,10 @@ impl<'a> Parser<'a> {
             } else if val_trimmed.starts_with('*') {
                 return Err(YamlError::AliasNotAllowed);
             } else if val_trimmed.starts_with('&') || val_trimmed.starts_with('!') {
-                return Err(YamlError::NeedsHost);
+                return Err(YamlError::Syntax(format!(
+                    "YAML anchors and explicit tags are not supported (line {})",
+                    self.idx + 1
+                )));
             } else if is_block_scalar_header(val_trimmed) {
                 self.idx += 1;
                 self.parse_block_scalar(val_trimmed, map_indent)?
@@ -465,7 +520,10 @@ impl<'a> Parser<'a> {
             return Err(YamlError::AliasNotAllowed);
         }
         if raw.starts_with('&') || raw.starts_with('!') {
-            return Err(YamlError::NeedsHost);
+            return Err(YamlError::Syntax(format!(
+                "YAML anchors and explicit tags are not supported (line {})",
+                self.idx + 1
+            )));
         }
 
         let (first_part, had_comment) = strip_plain_comment(raw);
@@ -812,7 +870,6 @@ impl<'a> Parser<'a> {
                     self.idx += 1;
                 }
                 Err(FlowErr::Alias) => return Err(YamlError::AliasNotAllowed),
-                Err(FlowErr::NeedsHost) => return Err(YamlError::NeedsHost),
                 Err(FlowErr::Syntax(msg)) => return Err(YamlError::Syntax(msg)),
             }
         }
@@ -924,7 +981,9 @@ fn split_mapping_entry(rest: &str) -> Result<Option<(String, &str)>, YamlError> 
                         return Err(YamlError::AliasNotAllowed);
                     }
                     if key_raw.starts_with('&') || key_raw.starts_with('!') {
-                        return Err(YamlError::NeedsHost);
+                        return Err(YamlError::Syntax(
+                            "YAML anchors and explicit tags are not supported".to_owned(),
+                        ));
                     }
                     return Ok(Some((key_raw.to_owned(), &rest[i + 1..])));
                 }
@@ -1225,7 +1284,6 @@ fn is_yaml_float(s: &str) -> bool {
 enum FlowErr {
     Eof,
     Alias,
-    NeedsHost,
     Syntax(String),
 }
 
@@ -1275,7 +1333,9 @@ impl<'a> FlowCursor<'a> {
             b'"' => self.parse_double_quoted(),
             b'\'' => self.parse_single_quoted(),
             b'*' => Err(FlowErr::Alias),
-            b'&' | b'!' => Err(FlowErr::NeedsHost),
+            b'&' | b'!' => Err(FlowErr::Syntax(
+                "YAML anchors and explicit tags are not supported".to_owned(),
+            )),
             _ => self.parse_plain(false),
         }
     }
@@ -1326,7 +1386,9 @@ impl<'a> FlowCursor<'a> {
                 return Ok(YamlValue::Map(entries));
             }
             if b == b'?' {
-                return Err(FlowErr::NeedsHost);
+                return Err(FlowErr::Syntax(
+                    "Complex mapping keys are not supported".to_owned(),
+                ));
             }
             let key = match b {
                 b'"' => match self.parse_double_quoted()? {
@@ -1338,18 +1400,28 @@ impl<'a> FlowCursor<'a> {
                     _ => unreachable!(),
                 },
                 b'*' => return Err(FlowErr::Alias),
-                b'&' | b'!' => return Err(FlowErr::NeedsHost),
+                b'&' | b'!' => {
+                    return Err(FlowErr::Syntax(
+                        "YAML anchors and explicit tags are not supported".to_owned(),
+                    ));
+                }
                 _ => match self.parse_plain(true)? {
                     YamlValue::String(s) => s,
                     YamlValue::Int(n) => n.to_string(),
                     YamlValue::Float(f) => f.to_string(),
                     YamlValue::Bool(b) => b.to_string(),
                     YamlValue::Null => "null".to_owned(),
-                    _ => return Err(FlowErr::NeedsHost),
+                    _ => {
+                        return Err(FlowErr::Syntax(
+                            "Flow mapping keys must be scalar strings".to_owned(),
+                        ));
+                    }
                 },
             };
             if key == "<<" {
-                return Err(FlowErr::NeedsHost);
+                return Err(FlowErr::Syntax(
+                    "YAML merge keys (`<<`) are not supported".to_owned(),
+                ));
             }
             if !seen.insert(key.clone()) {
                 return Err(FlowErr::Syntax(format!("Map keys must be unique: {key}")));

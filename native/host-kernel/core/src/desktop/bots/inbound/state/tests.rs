@@ -18,7 +18,7 @@ use super::super::{
     InboundRequest, WEBHOOK_SEEN_MS, preflight_with_cipher,
 };
 use super::{
-    BOTS_DB_SCHEMA_VERSION, CommitDelivery, CommitOutcome, DeliveryStoreKind, HandoffReason,
+    BOTS_DB_SCHEMA_VERSION, CommitDelivery, CommitOutcome, DeliveryStoreKind,
     MAX_SESSION_REPEAT_SEEN, RUNTIME_SCHEMA_VERSION, StateError, commit_accepted_delivery_at,
     import_gate_signed_seen, persist_gate_signed_seen, read_runtime_revision, render_webhook_data,
     render_webhook_work_title, webhook_key_hash,
@@ -943,52 +943,11 @@ fn rejects_duplicate_repeat_id_delivery_id_and_signed_replay_and_allows_never_st
 }
 
 #[test]
-fn handoffs_before_effects_for_unkeyed_incompatible_db_running_sessions_and_legacy_migration() {
-    // 1. Unkeyed delivery requires live agent continuation before any effects.
-    let (p, cipher, mut gate) = setup_profile_with_gate("handoff-unkeyed");
-    let _conn = p.create_bots_db_v1();
-    let unkeyed_body = br#"{"action":"push"}"#;
-    let unkeyed_req = make_github_req(
-        "wh_unkeyed-1",
-        ENTRY_SIG,
-        &[("x-github-delivery", "gh-unkeyed-1")],
-        unkeyed_body,
-    );
-    let (wh, mut lease) = match gate
-        .gate_delivery_with_cipher(p.path(), &unkeyed_req, NOW_MS, &cipher)
-        .expect("gate unkeyed")
-    {
-        DeliveryGate::Execute { webhook, lease } => (webhook, lease),
-        other => panic!("expected Execute, got {other:?}"),
-    };
-    let out = commit_accepted_delivery_at(
-        p.path(),
-        &mut gate,
-        CommitDelivery {
-            webhook: &wh,
-            raw_body: unkeyed_req.body(),
-            expected_revision: None,
-        },
-        &mut lease,
-        NOW_MS,
-        &TimeZone::UTC,
-    )
-    .expect("handoff unkeyed");
-    assert_eq!(
-        out.handoff_reason(),
-        Some(HandoffReason::RequiresAgentContinuation)
-    );
-    assert!(lease.is_some());
-    assert_eq!(gate.in_flight_count(), 1);
-    assert_eq!(gate.signed_seen_count(), 0);
-    assert!(!p.path().join("state/bots-runtime.json").exists());
-    let conn = Connection::open(p.path().join("state/bots.db")).expect("db");
-    let calls: i64 = conn
-        .query_row("SELECT COUNT(*) FROM webhook_calls", [], |r| r.get(0))
-        .expect("count");
-    assert_eq!(calls, 0);
-
-    // Unkeyed duplicate repeatId matching a started request in bots.db returns DuplicateRepeat.
+fn unkeyed_commits_natively_and_preflight_errors_block_incompatible_db_running_sessions_and_legacy_migration()
+ {
+    // 1. Unkeyed delivery commits natively as a one-shot queue item and deduplicates repeats.
+    let (p, cipher, mut gate) = setup_profile_with_gate("native-unkeyed");
+    let conn = p.create_bots_db_v1();
     insert_db_request(
         &conn,
         "req_unkeyed_prev",
@@ -1000,34 +959,87 @@ fn handoffs_before_effects_for_unkeyed_incompatible_db_running_sessions_and_lega
             "id": "req_unkeyed_prev",
             "botId": BOT_ID,
             "status": "delivered",
-            "dedupKey": format!("webhook:{ENTRY_SIG}:gh-unkeyed-1"),
+            "dedupKey": format!("webhook:{ENTRY_SIG}:gh-unkeyed-dup"),
             "source": { "kind": "webhook", "webhookId": ENTRY_SIG }
         }),
     );
     drop(conn);
+
+    // Unkeyed duplicate repeatId matching a started request in bots.db returns DuplicateRepeat.
+    let dup_body = br#"{"action":"push"}"#;
+    let dup_req = make_github_req(
+        "wh_unkeyed-dup",
+        ENTRY_SIG,
+        &[("x-github-delivery", "gh-unkeyed-dup")],
+        dup_body,
+    );
+    let (wh_dup, mut lease_dup) = match gate
+        .gate_delivery_with_cipher(p.path(), &dup_req, NOW_MS, &cipher)
+        .expect("gate unkeyed dup")
+    {
+        DeliveryGate::Execute { webhook, lease } => (webhook, lease),
+        other => panic!("expected Execute, got {other:?}"),
+    };
     assert_eq!(
         commit_accepted_delivery_at(
             p.path(),
             &mut gate,
             CommitDelivery {
-                webhook: &wh,
-                raw_body: unkeyed_req.body(),
+                webhook: &wh_dup,
+                raw_body: dup_req.body(),
                 expected_revision: None,
             },
-            &mut lease,
+            &mut lease_dup,
             NOW_MS,
             &TimeZone::UTC,
         )
         .expect("unkeyed dup"),
         CommitOutcome::DuplicateRepeat {
-            repeat_id: "gh-unkeyed-1".to_owned(),
+            repeat_id: "gh-unkeyed-dup".to_owned(),
             existing_request_id: Some("req_unkeyed_prev".to_owned()),
         }
     );
-    assert!(lease.is_some());
+    assert!(lease_dup.is_some());
 
-    // 2. Incompatible DB user_version != 1 hands off before effects.
-    let (p_v2, cipher_v2, mut gate_v2) = setup_profile_with_gate("handoff-db-v2");
+    // Fresh unkeyed delivery commits natively without needing a live handoff.
+    let fresh_body = br#"{"action":"opened"}"#;
+    let fresh_req = make_github_req(
+        "wh_unkeyed-1",
+        ENTRY_SIG,
+        &[("x-github-delivery", "gh-unkeyed-1")],
+        fresh_body,
+    );
+    let (wh, mut lease) = match gate
+        .gate_delivery_with_cipher(p.path(), &fresh_req, NOW_MS + 10, &cipher)
+        .expect("gate unkeyed")
+    {
+        DeliveryGate::Execute { webhook, lease } => (webhook, lease),
+        other => panic!("expected Execute, got {other:?}"),
+    };
+    let out = commit_accepted_delivery_at(
+        p.path(),
+        &mut gate,
+        CommitDelivery {
+            webhook: &wh,
+            raw_body: fresh_req.body(),
+            expected_revision: None,
+        },
+        &mut lease,
+        NOW_MS + 10,
+        &TimeZone::UTC,
+    )
+    .expect("commit unkeyed");
+    assert!(out.is_committed());
+    assert!(lease.is_none());
+    let conn = Connection::open(p.path().join("state/bots.db")).expect("db");
+    let calls: i64 = conn
+        .query_row("SELECT COUNT(*) FROM webhook_calls", [], |r| r.get(0))
+        .expect("count");
+    assert_eq!(calls, 1);
+    drop(conn);
+
+    // 2. Incompatible DB user_version != 1 fails before effects with IncompatibleSchema.
+    let (p_v2, cipher_v2, mut gate_v2) = setup_profile_with_gate("preflight-db-v2");
     let conn_v2 = p_v2.create_bots_db_v1();
     conn_v2
         .execute_batch("PRAGMA user_version = 2;")
@@ -1054,15 +1066,14 @@ fn handoffs_before_effects_for_unkeyed_incompatible_db_running_sessions_and_lega
             &mut lease_v2,
             NOW_MS,
             &TimeZone::UTC,
-        )
-        .expect("db v2"),
-        CommitOutcome::Handoff(HandoffReason::IncompatibleDbSchema)
+        ),
+        Err(StateError::IncompatibleSchema)
     );
     assert!(lease_v2.is_some());
     assert!(!p_v2.path().join("state/bots-runtime.json").exists());
 
-    // 3. Corrupt non-SQLite bots.db hands off before effects.
-    let (p_bad, cipher_bad, mut gate_bad) = setup_profile_with_gate("handoff-db-corrupt");
+    // 3. Corrupt non-SQLite bots.db fails before effects with IncompatibleSchema.
+    let (p_bad, cipher_bad, mut gate_bad) = setup_profile_with_gate("preflight-db-corrupt");
     p_bad.write("state/bots.db", "definitely-not-a-sqlite-file");
     let (wh_bad, mut lease_bad) = match gate_bad
         .gate_delivery_with_cipher(p_bad.path(), &keyed_req, NOW_MS, &cipher_bad)
@@ -1083,14 +1094,13 @@ fn handoffs_before_effects_for_unkeyed_incompatible_db_running_sessions_and_lega
             &mut lease_bad,
             NOW_MS,
             &TimeZone::UTC,
-        )
-        .expect("corrupt db"),
-        CommitOutcome::Handoff(HandoffReason::IncompatibleDbSchema)
+        ),
+        Err(StateError::IncompatibleSchema)
     );
     assert!(lease_bad.is_some());
 
-    // 4. Active running-sessions.json hands off before effects.
-    let (p_run, cipher_run, mut gate_run) = setup_profile_with_gate("handoff-running");
+    // 4. Active running-sessions.json fails before effects with SessionBusy.
+    let (p_run, cipher_run, mut gate_run) = setup_profile_with_gate("preflight-running");
     p_run.write_json(
         "state/running-sessions.json",
         &json!({ "version": 1, "sessions": ["sess-live-1"] }),
@@ -1114,14 +1124,13 @@ fn handoffs_before_effects_for_unkeyed_incompatible_db_running_sessions_and_lega
             &mut lease_run,
             NOW_MS,
             &TimeZone::UTC,
-        )
-        .expect("running sessions"),
-        CommitOutcome::Handoff(HandoffReason::RequiresAgentContinuation)
+        ),
+        Err(StateError::SessionBusy)
     );
     assert!(lease_run.is_some());
 
-    // 5. Unmigrated legacy bots-requests.json hands off before effects.
-    let (p_leg, cipher_leg, mut gate_leg) = setup_profile_with_gate("handoff-legacy");
+    // 5. Unmigrated legacy bots-requests.json fails before effects with MigrationRequired.
+    let (p_leg, cipher_leg, mut gate_leg) = setup_profile_with_gate("preflight-legacy");
     p_leg.write_json(
         "state/bots-requests.json",
         &json!({
@@ -1148,9 +1157,8 @@ fn handoffs_before_effects_for_unkeyed_incompatible_db_running_sessions_and_lega
             &mut lease_leg,
             NOW_MS,
             &TimeZone::UTC,
-        )
-        .expect("legacy reqs"),
-        CommitOutcome::Handoff(HandoffReason::RequiresHostMigration)
+        ),
+        Err(StateError::MigrationRequired)
     );
     assert!(lease_leg.is_some());
 }

@@ -2,8 +2,7 @@
 //!
 //! Provides safe, strictly bounded ZIP and XML handling (`zip` 6 with `deflate-flate2` and
 //! `quick-xml` 0.41) for `officeSummary`, `openOfficeFile`, `import`, `export`, and `saveBack`,
-//! preserving exact API shapes, loss accounting, conflict guards, and fail-closed `needs_host`
-//! delegation before any writes for unsupported features.
+//! preserving exact API shapes, loss accounting, conflict guards, and domain error codes.
 
 mod archive;
 mod docx;
@@ -18,7 +17,7 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
-use super::types::{DOCUMENT_ENTRY, MAX_DISK_FILE_BYTES, NEEDS_HOST, SHEET_ENTRY, SLIDES_ENTRY};
+use super::types::{DOCUMENT_ENTRY, MAX_DISK_FILE_BYTES, SHEET_ENTRY, SLIDES_ENTRY};
 use super::validate::parse_workbook_validate;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,36 +25,33 @@ pub(crate) enum OfficeError {
     Invalid,
     TooLarge,
     TooMany,
-    NeedsHost,
+    Unsupported,
 }
 
 impl OfficeError {
     pub(crate) fn into_summary_err(self) -> &'static str {
         match self {
-            Self::NeedsHost => NEEDS_HOST,
-            Self::Invalid | Self::TooLarge | Self::TooMany => "invalid_request",
+            Self::Invalid | Self::TooLarge | Self::TooMany | Self::Unsupported => "invalid_request",
         }
     }
 
     pub(crate) fn into_open_err(self) -> &'static str {
         match self {
-            Self::NeedsHost => NEEDS_HOST,
-            Self::Invalid | Self::TooLarge | Self::TooMany => "invalid_request",
+            Self::Invalid | Self::TooLarge | Self::TooMany | Self::Unsupported => "invalid_request",
         }
     }
 
     pub(crate) fn into_import_err(self) -> &'static str {
         match self {
-            Self::NeedsHost => NEEDS_HOST,
             Self::TooLarge => "too_large",
             Self::TooMany => "too_many",
-            Self::Invalid => "unreadable",
+            Self::Invalid | Self::Unsupported => "unreadable",
         }
     }
 
     pub(crate) fn into_save_back_err(self) -> &'static str {
         match self {
-            Self::NeedsHost => NEEDS_HOST,
+            Self::Unsupported => "operation_restricted",
             Self::Invalid | Self::TooLarge | Self::TooMany => "invalid_request",
         }
     }

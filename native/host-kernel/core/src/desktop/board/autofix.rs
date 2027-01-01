@@ -17,6 +17,7 @@ use super::github::{PullRequestInfo, is_auto_fix_eligible};
 use super::{is_symlink_or_reparse, same_profile_path, sanitize_autofix_summary};
 
 const SQLITE_BUSY_TIMEOUT_MS: u64 = 250;
+const MAX_THREAD_DB_SCHEMA_VERSION: i64 = 20;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AutoFixWatch {
@@ -103,7 +104,10 @@ fn open_read(profile: &Path) -> Result<Option<Connection>, &'static str> {
     if !meta.is_file() {
         return Err("request_failed");
     }
-    let conn = super::super::read_database(&db_path).map_err(|_| "request_failed")?;
+    let conn = super::super::read_database(&db_path).map_err(|err| match err {
+        "operation_restricted" => "operation_restricted",
+        _ => "request_failed",
+    })?;
     let _ = conn.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS));
     if !table_exists(&conn, "autofix_watches")? {
         return Ok(None);
@@ -125,10 +129,7 @@ fn open_write(profile: &Path) -> Result<Connection, &'static str> {
         match fs::symlink_metadata(&side) {
             Ok(side_meta) => {
                 if is_symlink_or_reparse(&side_meta) || !side_meta.is_file() {
-                    return Err("request_failed");
-                }
-                if suffix == "-journal" && side_meta.len() > 0 {
-                    return Err("needs_host");
+                    return Err("operation_restricted");
                 }
             }
             Err(err) if err.kind() == ErrorKind::NotFound => {}
@@ -143,8 +144,14 @@ fn open_write(profile: &Path) -> Result<Connection, &'static str> {
         .map_err(|_| "request_failed")?;
     conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA trusted_schema = OFF;")
         .map_err(|_| "request_failed")?;
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(|_| "request_failed")?;
+    if !(0..=MAX_THREAD_DB_SCHEMA_VERSION).contains(&version) {
+        return Err("request_failed");
+    }
     if !table_exists(&conn, "autofix_watches")? {
-        return Err("needs_host");
+        return Err("request_failed");
     }
     Ok(conn)
 }
@@ -256,6 +263,28 @@ pub fn get_watch(profile: &Path, pr_url: &str) -> Result<Option<AutoFixWatch>, &
         return Ok(None);
     };
     get_watch_conn(&conn, pr_url)
+}
+
+pub fn disable_existing_watch(
+    profile: &Path,
+    pr_url: &str,
+    now_ms: i64,
+) -> Result<Option<AutoFixWatch>, &'static str> {
+    let conn = open_write(profile)?;
+    let Some(existing) = get_watch_conn(&conn, pr_url)? else {
+        return Ok(None);
+    };
+    let next = AutoFixWatch {
+        phase: "idle".to_owned(),
+        last_trigger_digest: None,
+        fail_count: 0,
+        halt_reason: None,
+        summary: None,
+        updated_at: now_ms.max(0) as u64,
+        ..existing
+    };
+    put_watch_conn(&conn, &next)?;
+    Ok(Some(next))
 }
 
 pub fn toggle_watch(

@@ -4,8 +4,8 @@
 //!
 //! Preserves exact on-disk schemas from `src/agent-host/workflow/library.ts`
 //! and `src/agent-host/workflow/replaced.ts` with atomic sibling-temp writes,
-//! symlink/reparse/hardlink guards, and fail-closed `Err("needs_host")` on
-//! unsupported versions or tampered filesystem entries.
+//! symlink/reparse/hardlink guards, automatic v1-to-v2 state migration, and
+//! explicit domain errors on unsupported versions or tampered filesystem entries.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, Metadata, OpenOptions};
@@ -20,8 +20,10 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::desktop::agents::catalog::is_agent_id;
 
-pub(super) const NEEDS_HOST: &str = "needs_host";
 pub(super) const REQUEST_FAILED: &str = "request_failed";
+pub(super) const OPERATION_RESTRICTED: &str = "operation_restricted";
+pub(super) const UNSUPPORTED_VERSION: &str = "unsupported_version";
+pub(super) const INVALID_REQUEST: &str = "invalid_request";
 
 pub(super) const WORKFLOWS_VERSION: u64 = 2;
 pub(super) const WORKFLOW_FILE_BYTES: usize = 256 * 1024;
@@ -88,39 +90,29 @@ pub(super) fn is_regular_single_link_file(meta: &Metadata) -> bool {
 
 pub(super) fn validate_profile_root(profile: &Path) -> Result<bool, &'static str> {
     if profile.as_os_str().is_empty() || profile.to_str().is_some_and(|s| s.contains('\0')) {
-        return Err(NEEDS_HOST);
+        return Err("invalid_path");
     }
     match fs::symlink_metadata(profile) {
         Ok(meta) => {
             if is_symlink_or_reparse(&meta) || !meta.is_dir() {
-                return Err(NEEDS_HOST);
+                return Err(OPERATION_RESTRICTED);
             }
             Ok(true)
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(_) => Err(NEEDS_HOST),
+        Err(_) => Err(REQUEST_FAILED),
     }
 }
 
 /// Checks `raw` settings.json metadata before local reads or writes.
-/// Active remote hosting delegates mutations to the live Node host.
-pub(super) fn validate_raw_settings(raw: &Value, is_mutation: bool) -> Result<(), &'static str> {
+pub(super) fn validate_raw_settings(raw: &Value, _is_mutation: bool) -> Result<(), &'static str> {
     let Some(obj) = raw.as_object() else {
-        return Err(NEEDS_HOST);
+        return Err(INVALID_REQUEST);
     };
     if let Some(ver) = obj.get("version")
         && ver.as_u64() != Some(1)
     {
-        return Err(NEEDS_HOST);
-    }
-    if is_mutation
-        && obj
-            .get("hosting")
-            .and_then(|h| h.get("enabled"))
-            .and_then(Value::as_bool)
-            == Some(true)
-    {
-        return Err(NEEDS_HOST);
+        return Err(UNSUPPORTED_VERSION);
     }
     Ok(())
 }
@@ -794,14 +786,16 @@ impl WorkflowsFile {
     }
 
     pub(super) fn parse_json(root: &Value) -> Result<Self, &'static str> {
-        let obj = root.as_object().ok_or(NEEDS_HOST)?;
-        if obj.get("version").and_then(Value::as_u64) != Some(WORKFLOWS_VERSION) {
-            return Err(NEEDS_HOST);
+        let obj = root.as_object().ok_or(REQUEST_FAILED)?;
+        // Automatically migrate v1 flat `autoPick` maps into v2 `{ agents, pool }`.
+        match obj.get("version").and_then(Value::as_u64) {
+            Some(1) | Some(WORKFLOWS_VERSION) => {}
+            _ => return Err(UNSUPPORTED_VERSION),
         }
         let raw_entries = obj
             .get("entries")
             .and_then(Value::as_object)
-            .ok_or(NEEDS_HOST)?;
+            .ok_or(REQUEST_FAILED)?;
         let mut entries = BTreeMap::new();
         for (id, raw) in raw_entries {
             if !is_valid_workflow_id(id) {
@@ -935,19 +929,25 @@ pub(super) fn read_checked_file_bytes(
     let lmeta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(NEEDS_HOST),
+        Err(_) => return Err(REQUEST_FAILED),
     };
-    if !is_regular_single_link_file(&lmeta) || lmeta.len() > max_bytes {
-        return Err(NEEDS_HOST);
+    if !is_regular_single_link_file(&lmeta) {
+        return Err(OPERATION_RESTRICTED);
+    }
+    if lmeta.len() > max_bytes {
+        return Err(REQUEST_FAILED);
     }
     let file = match File::open(path) {
         Ok(f) => f,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(NEEDS_HOST),
+        Err(_) => return Err(REQUEST_FAILED),
     };
-    let fmeta = file.metadata().map_err(|_| NEEDS_HOST)?;
-    if !is_regular_single_link_file(&fmeta) || fmeta.len() > max_bytes {
-        return Err(NEEDS_HOST);
+    let fmeta = file.metadata().map_err(|_| REQUEST_FAILED)?;
+    if !is_regular_single_link_file(&fmeta) {
+        return Err(OPERATION_RESTRICTED);
+    }
+    if fmeta.len() > max_bytes {
+        return Err(REQUEST_FAILED);
     }
     let mtime_ms = fmeta
         .modified()
@@ -957,9 +957,9 @@ pub(super) fn read_checked_file_bytes(
     let mut bytes = Vec::with_capacity(fmeta.len().min(65_536) as usize);
     file.take(max_bytes + 1)
         .read_to_end(&mut bytes)
-        .map_err(|_| NEEDS_HOST)?;
+        .map_err(|_| REQUEST_FAILED)?;
     if bytes.len() as u64 > max_bytes {
-        return Err(NEEDS_HOST);
+        return Err(REQUEST_FAILED);
     }
     Ok(Some((bytes, mtime_ms)))
 }
@@ -968,12 +968,12 @@ pub(super) fn probe_safe_dir(dir: &Path) -> Result<bool, &'static str> {
     match fs::symlink_metadata(dir) {
         Ok(meta) => {
             if is_symlink_or_reparse(&meta) || !meta.is_dir() {
-                return Err(NEEDS_HOST);
+                return Err(OPERATION_RESTRICTED);
             }
             Ok(true)
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(_) => Err(NEEDS_HOST),
+        Err(_) => Err(REQUEST_FAILED),
     }
 }
 
@@ -998,8 +998,9 @@ pub(super) fn ensure_safe_dir(dir: &Path) -> Result<(), &'static str> {
 }
 
 /// Loads `<profile>/state/workflows.json`. Missing file returns the empty v2
-/// default; unsupported version, symlink/reparse, or corrupt JSON fails closed
-/// with `Err("needs_host")`.
+/// default; v1 files migrate transparently to v2; unsupported versions return
+/// `Err("unsupported_version")`, symlink/reparse entries return
+/// `Err("operation_restricted")`, and corrupt JSON returns `Err("request_failed")`.
 pub(super) fn load_workflows_file(profile: &Path) -> Result<WorkflowsFile, &'static str> {
     if !validate_profile_root(profile)? {
         return Ok(WorkflowsFile::default());
@@ -1012,14 +1013,13 @@ pub(super) fn load_workflows_file(profile: &Path) -> Result<WorkflowsFile, &'sta
     let Some((bytes, _)) = read_checked_file_bytes(&path, MAX_WORKFLOWS_JSON_BYTES)? else {
         return Ok(WorkflowsFile::default());
     };
-    let text = String::from_utf8(bytes).map_err(|_| NEEDS_HOST)?;
+    let text = String::from_utf8(bytes).map_err(|_| REQUEST_FAILED)?;
     let trimmed = text.strip_prefix('\u{feff}').unwrap_or(&text);
-    let val: Value = serde_json::from_str(trimmed).map_err(|_| NEEDS_HOST)?;
+    let val: Value = serde_json::from_str(trimmed).map_err(|_| REQUEST_FAILED)?;
     WorkflowsFile::parse_json(&val)
 }
 
-/// Atomically persists `<profile>/state/workflows.json`. Never returns
-/// `Err("needs_host")` so failed writes are never replayed.
+/// Atomically persists `<profile>/state/workflows.json`.
 pub(super) fn save_workflows_file(
     profile: &Path,
     file: &WorkflowsFile,
@@ -1139,13 +1139,13 @@ pub(super) fn list_workflow_file_names(profile: &Path) -> Result<Vec<String>, &'
     if !probe_safe_dir(&dir)? {
         return Ok(Vec::new());
     }
-    let entries = fs::read_dir(&dir).map_err(|_| NEEDS_HOST)?;
+    let entries = fs::read_dir(&dir).map_err(|_| REQUEST_FAILED)?;
     let mut names = Vec::new();
     for entry in entries {
-        let entry = entry.map_err(|_| NEEDS_HOST)?;
-        let meta = fs::symlink_metadata(entry.path()).map_err(|_| NEEDS_HOST)?;
+        let entry = entry.map_err(|_| REQUEST_FAILED)?;
+        let meta = fs::symlink_metadata(entry.path()).map_err(|_| REQUEST_FAILED)?;
         if is_symlink_or_reparse(&meta) {
-            return Err(NEEDS_HOST);
+            return Err(OPERATION_RESTRICTED);
         }
         if meta.is_file()
             && let Some(name) = entry.file_name().to_str()

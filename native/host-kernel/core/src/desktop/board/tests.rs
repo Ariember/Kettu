@@ -379,3 +379,101 @@ fn maps_github_refs_checks_autofix_eligibility_and_persists_watches() {
         Err("not_found")
     );
 }
+
+#[test]
+fn builds_sanitized_default_cancel_prompts() {
+    let with_cmd = default_cancel_task_prompt(&json!({
+        "id": "sched-1",
+        "title": "\x1b[32mPoll CI\x1b[0m",
+        "command": format!("cron --token {SECRET}")
+    }));
+    assert_eq!(
+        with_cmd,
+        "Please cancel the scheduled background task \"Poll CI\" (cron --token [REDACTED])."
+    );
+    assert!(!with_cmd.contains(SECRET));
+    assert!(!with_cmd.contains('\x1b'));
+
+    let same_cmd = default_cancel_task_prompt(&json!({
+        "id": "sched-2",
+        "title": "Poll CI",
+        "command": "Poll CI"
+    }));
+    assert_eq!(
+        same_cmd,
+        "Please cancel the scheduled background task \"Poll CI\"."
+    );
+}
+
+#[test]
+fn autofix_handles_disable_existing_journal_recovery_and_schema_guards() {
+    let pr = github::map_pull_request_json(&json!({
+        "url": "https://github.com/Fox/Kettu/pull/55",
+        "number": 55,
+        "title": "Autofix DB checks",
+        "state": "OPEN",
+        "isDraft": false,
+        "isCrossRepository": false,
+        "headRefName": "feat/db",
+        "baseRefName": "main",
+        "headRefOid": "cafebabe",
+        "reviewDecision": "CHANGES_REQUESTED",
+        "mergeStateStatus": "CLEAN",
+        "statusCheckRollup": [],
+        "additions": 5,
+        "deletions": 1,
+        "updatedAt": "2026-01-02T00:00:00Z"
+    }))
+    .unwrap();
+
+    let profile = tempfile::tempdir().unwrap();
+    assert_eq!(
+        autofix::disable_existing_watch(profile.path(), &pr.url, 1000),
+        Ok(None)
+    );
+    autofix::toggle_watch(profile.path(), "/workspace/demo", &pr, true, 2000).unwrap();
+
+    // Non-file sidecar (directory) is denied with operation_restricted.
+    let journal_path = profile.path().join("state/threads.db-journal");
+    fs::create_dir(&journal_path).unwrap();
+    assert_eq!(
+        autofix::disable_existing_watch(profile.path(), &pr.url, 3000),
+        Err("operation_restricted")
+    );
+    fs::remove_dir(&journal_path).unwrap();
+
+    // Zeroed rollback journal header recovers cleanly on read-write open.
+    fs::write(&journal_path, vec![0u8; 512]).unwrap();
+    let disabled = autofix::disable_existing_watch(profile.path(), &pr.url, 4000)
+        .unwrap()
+        .expect("existing watch");
+    assert_eq!(disabled.phase, "idle");
+    assert_eq!(disabled.summary, None);
+    assert_eq!(disabled.project_path, "/workspace/demo");
+
+    // Legacy schema without autofix_watches fails closed with request_failed.
+    let legacy = tempfile::tempdir().unwrap();
+    fs::create_dir_all(legacy.path().join("state")).unwrap();
+    let conn = rusqlite::Connection::open(legacy.path().join("state/threads.db")).unwrap();
+    conn.execute_batch(
+        "PRAGMA user_version = 15; CREATE TABLE threads (session_id TEXT PRIMARY KEY);",
+    )
+    .unwrap();
+    drop(conn);
+    assert_eq!(autofix::get_watch(legacy.path(), &pr.url), Ok(None));
+    assert_eq!(
+        autofix::toggle_watch(legacy.path(), "/workspace/demo", &pr, true, 5000),
+        Err("request_failed")
+    );
+
+    // Future schema version fails closed with request_failed.
+    let future = tempfile::tempdir().unwrap();
+    fs::create_dir_all(future.path().join("state")).unwrap();
+    let conn = rusqlite::Connection::open(future.path().join("state/threads.db")).unwrap();
+    conn.execute_batch("PRAGMA user_version = 99;").unwrap();
+    drop(conn);
+    assert_eq!(
+        autofix::toggle_watch(future.path(), "/workspace/demo", &pr, true, 6000),
+        Err("request_failed")
+    );
+}

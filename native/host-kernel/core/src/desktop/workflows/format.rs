@@ -282,9 +282,7 @@ pub(super) fn market_tool_ref(kind: &str, reference: &str) -> bool {
     }
 }
 
-/// Parses and validates a workflow YAML source. Returns `Err("needs_host")` only
-/// when the YAML uses an unsupported exotic YAML construct so the caller can
-/// delegate cleanly before any mutation.
+/// Parses and validates a workflow YAML source.
 pub(super) fn parse_workflow(source: &str) -> Result<WorkflowRead, &'static str> {
     if source.len() > WORKFLOW_FILE_BYTES {
         return Ok(WorkflowRead {
@@ -297,7 +295,6 @@ pub(super) fn parse_workflow(source: &str) -> Result<WorkflowRead, &'static str>
     }
     let doc = match parse_yaml_core(source) {
         Ok(doc) => doc,
-        Err(YamlError::NeedsHost) => return Err("needs_host"),
         Err(YamlError::AliasNotAllowed) => {
             return Ok(WorkflowRead {
                 workflow: None,
@@ -355,7 +352,6 @@ pub(super) fn inspect_workflow_yaml(source: &str) -> Result<WorkflowAstInspectio
     }
     let doc = match parse_yaml_core(source) {
         Ok(doc) => doc,
-        Err(YamlError::NeedsHost) => return Err("needs_host"),
         Err(YamlError::AliasNotAllowed) => {
             return Ok(WorkflowAstInspection {
                 view: None,

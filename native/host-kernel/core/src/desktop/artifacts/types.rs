@@ -3,8 +3,6 @@ use std::collections::HashMap;
 use unicode_normalization::UnicodeNormalization;
 use unicode_segmentation::UnicodeSegmentation;
 
-pub(crate) const NEEDS_HOST: &str = "needs_host";
-
 pub(crate) const THREAD_DB_SCHEMA_VERSION: i64 = 20;
 pub(crate) const MAX_SAFE_INT: i64 = 9_007_199_254_740_991; // 2^53 - 1
 pub(crate) const MAX_ACCOUNT_VERSION: i64 = 1;

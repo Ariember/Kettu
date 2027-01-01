@@ -32,8 +32,9 @@ pub(crate) struct DocxImport {
 fn map_archive_err(e: ArchiveError) -> OfficeError {
     match e {
         ArchiveError::TooLarge => OfficeError::TooLarge,
-        ArchiveError::Unsupported => OfficeError::NeedsHost,
-        ArchiveError::Unsafe | ArchiveError::Invalid => OfficeError::Invalid,
+        ArchiveError::Unsupported | ArchiveError::Unsafe | ArchiveError::Invalid => {
+            OfficeError::Invalid
+        }
     }
 }
 
@@ -800,7 +801,7 @@ pub(crate) fn read_docx_document(bytes: &[u8]) -> Result<DocxImport, OfficeError
         .filter(|n| n.name == "document")
         .ok_or(OfficeError::Invalid)?;
     if doc_root.find("altChunk").is_some() {
-        return Err(OfficeError::NeedsHost);
+        return Err(OfficeError::Invalid);
     }
     let body = doc_root.child("body").ok_or(OfficeError::Invalid)?;
     let rels = archive
@@ -1765,7 +1766,7 @@ pub(crate) fn write_docx_document(
     max_bytes: usize,
 ) -> Result<Vec<u8>, OfficeError> {
     if has_kettu_diagram_refs(markdown) {
-        return Err(OfficeError::NeedsHost);
+        return Err(OfficeError::Unsupported);
     }
 
     let mut ctx = DocxWriteCtx::new(images);

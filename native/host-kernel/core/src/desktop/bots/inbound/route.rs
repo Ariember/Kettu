@@ -1,32 +1,24 @@
 //! Production broker adapter from validated `InboundRequest` deliveries to
-//! authoritative `webhook_ack` decisions, durable keyed commits, and single-use
-//! private-stdin handoffs for the live Node worker.
+//! authoritative `webhook_ack` decisions and durable webhook commits.
 //!
 //! Runs synchronously on the single background broker thread and delegates all
 //! auth, rate limiting, replay dedup, and storage transactions to `InboundGate`
-//! and `state::commit_accepted_delivery_at` without duplicating protocol logic.
+//! and `state::commit_delivery` without duplicating protocol logic.
 //! Main/broker retains ownership of `WebhookConnector`, account tokens,
-//! scheduling, and post-commit worker notifications.
+//! scheduling, and queue execution.
 
 #[cfg(test)]
 mod tests;
 
-use std::collections::BTreeMap;
 use std::fmt;
-use std::io;
 use std::path::Path;
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use jiff::tz::TimeZone;
-use serde::Serialize;
 
-use crate::desktop::account::vault::{
-    CredentialCipher, SecretBytes, SystemCredentialCipher, zero_string,
-};
+use crate::desktop::account::vault::{CredentialCipher, SystemCredentialCipher};
 
-use super::super::NEEDS_HOST;
 use super::state::{
-    self, CommitDelivery, CommitOutcome, CommittedDelivery, HandoffReason, ImportedSignedSeen,
+    self, CommitDelivery, CommitOutcome, CommittedDelivery, ImportedSignedSeen,
     PersistedSignedSeen, RuntimeRevision, StateError,
 };
 use super::{
@@ -73,7 +65,8 @@ impl RouteState {
         })
     }
 
-    /// Only the broker that owns a native queue consumer can accept one-shot calls.
+    /// Opens routing state for the native broker queue consumer, initializing
+    /// `<profile>/state/bots.db` on first commit when absent.
     pub fn open_native(profile: &Path, gate: InboundGate, now_ms: i64) -> Result<Self, StateError> {
         let mut route = Self::open(profile, gate, now_ms)?;
         route.native_dispatch = true;
@@ -152,58 +145,6 @@ impl RouteState {
     ) -> Result<RouteDecision, RouteError> {
         route_with_cipher_at(self, profile, req, now_ms, cipher, tz)
     }
-
-    /// Settles a handed-off delivery after the live worker reports its authoritative
-    /// `DeliveryOutcome` (or `DeliveryOutcome::Failed` on worker/pipe failure).
-    pub fn settle_handoff(
-        &mut self,
-        lease: HandoffLease,
-        outcome: DeliveryOutcome,
-        now_ms: i64,
-    ) -> SettledHandoff {
-        let HandoffLease { delivery_id, inner } = lease;
-        if let Some(signed_lease) = inner {
-            if let Some(settled) = self
-                .gate
-                .settle_delivery(signed_lease, outcome.clone(), now_ms)
-            {
-                let acks = acks_from_settled(&settled);
-                let persisted_changed = settled.persisted_changed;
-                return SettledHandoff {
-                    delivery_id,
-                    outcome,
-                    acks,
-                    settled: Some(settled),
-                    persisted_changed,
-                };
-            }
-            // Lease was already cleared or invalidated; never emit a stale ack.
-            return SettledHandoff {
-                delivery_id,
-                outcome,
-                acks: Vec::new(),
-                settled: None,
-                persisted_changed: false,
-            };
-        }
-        let acks = ack_from_outcome(&delivery_id, &outcome)
-            .into_iter()
-            .collect();
-        SettledHandoff {
-            delivery_id,
-            outcome,
-            acks,
-            settled: None,
-            persisted_changed: false,
-        }
-    }
-
-    /// Scrubs and drops an unsent `WorkerHandoff`, releasing any in-flight signed
-    /// lease with `DeliveryOutcome::Failed` without poisoning replay dedup.
-    pub fn cancel_handoff(&mut self, handoff: WorkerHandoff, now_ms: i64) -> SettledHandoff {
-        let lease = handoff.cancel();
-        self.settle_handoff(lease, DeliveryOutcome::Failed, now_ms)
-    }
 }
 
 /// Authoritative `webhook_ack` JSON frame bound to a connector `delivery_id`.
@@ -214,46 +155,11 @@ pub struct AckFrame {
     pub frame: String,
 }
 
-/// Why the broker should wake or notify the live Node agent worker.
+/// Why the broker should drain queued webhook work.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WakeReason {
-    /// A keyed delivery was durably committed to on-disk queues and needs the
-    /// live host to drain and execute its turn.
+    /// A delivery was durably committed to on-disk queues and is ready for execution.
     DrainQueuedWebhook,
-    /// An unsupported delivery could not be committed cold and requires an
-    /// explicit single-use private-stdin handoff to the live host.
-    LiveWebhookHandoff(NeedsHostReason),
-}
-
-/// Pure preflight reason a delivery requires the live Node service.
-/// Every variant occurs strictly before any disk side effect.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NeedsHostReason {
-    /// `market-keys.json` was unavailable, encrypted with an unavailable cipher,
-    /// or unreadable during cold auth preflight.
-    SecretStoreUnavailable,
-    /// `state/bots.db` has an incompatible schema, missing tables/columns,
-    /// active rollback journal, corruption, or unreadable quarantine state.
-    IncompatibleDbSchema,
-    /// Legacy `bots-requests.json` or `bot.json` requires host migration first.
-    RequiresHostMigration,
-    /// Unkeyed webhook delivery or active running sessions require live agent
-    /// continuation.
-    RequiresAgentContinuation,
-    /// On-disk runtime or bot JSON has a shape outside cold Rust's strict subset.
-    IncompatibleRuntimeState,
-    /// On-disk runtime state has a schema version newer than cold Rust supports.
-    UnsupportedStateVersion,
-}
-
-impl From<HandoffReason> for NeedsHostReason {
-    fn from(reason: HandoffReason) -> Self {
-        match reason {
-            HandoffReason::IncompatibleDbSchema => Self::IncompatibleDbSchema,
-            HandoffReason::RequiresHostMigration => Self::RequiresHostMigration,
-            HandoffReason::RequiresAgentContinuation => Self::RequiresAgentContinuation,
-        }
-    }
 }
 
 /// Which idempotency source matched an already accepted delivery.
@@ -283,240 +189,6 @@ pub enum DeniedOutcome {
     },
 }
 
-/// Non-cloneable settlement handle for a delivery handed off to the live worker.
-#[derive(Debug)]
-pub struct HandoffLease {
-    delivery_id: String,
-    inner: Option<SignedDeliveryLease>,
-}
-
-impl HandoffLease {
-    pub fn delivery_id(&self) -> &str {
-        &self.delivery_id
-    }
-
-    pub fn has_signed_lease(&self) -> bool {
-        self.inner.is_some()
-    }
-
-    pub fn dedup_key(&self) -> Option<&str> {
-        self.inner.as_ref().map(SignedDeliveryLease::dedup_key)
-    }
-}
-
-/// Error returned when writing a `WorkerHandoff` to private worker stdin fails.
-/// Retains the `HandoffLease` so the caller can release any in-flight entry while
-/// the raw payload has already been consumed and scrubbed.
-pub struct HandoffWriteError {
-    error: io::Error,
-    lease: HandoffLease,
-}
-
-impl HandoffWriteError {
-    pub fn io_error(&self) -> &io::Error {
-        &self.error
-    }
-
-    pub fn into_lease(self) -> HandoffLease {
-        self.lease
-    }
-
-    pub fn into_parts(self) -> (io::Error, HandoffLease) {
-        (self.error, self.lease)
-    }
-}
-
-impl fmt::Debug for HandoffWriteError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("HandoffWriteError")
-            .field("io_kind", &self.error.kind())
-            .field("delivery_id", &self.lease.delivery_id())
-            .field("has_signed_lease", &self.lease.has_signed_lease())
-            .finish()
-    }
-}
-
-impl fmt::Display for HandoffWriteError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "failed to write webhook handoff to worker stdin ({:?})",
-            self.error.kind()
-        )
-    }
-}
-
-impl std::error::Error for HandoffWriteError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.error)
-    }
-}
-
-/// Settlement result returned by `RouteState::settle_handoff` / `cancel_handoff`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SettledHandoff {
-    pub delivery_id: String,
-    pub outcome: DeliveryOutcome,
-    pub acks: Vec<AckFrame>,
-    pub settled: Option<SettledDelivery>,
-    pub persisted_changed: bool,
-}
-
-/// Single-use validated webhook payload preserved for explicit handoff over the
-/// private worker stdin pipe ONLY.
-///
-/// Security invariants:
-/// - Non-`Clone`, non-`Serialize`, non-`Display`.
-/// - `Debug` omits headers, query, body, and credentials.
-/// - Encoded frame is stored in `SecretBytes` and scrubbed with volatile zero
-///   writes on drop.
-/// - Consuming methods move `self`, preventing accidental replay/double handoff.
-pub struct WorkerHandoff {
-    delivery_id: String,
-    entry_id: String,
-    bot_id: Option<String>,
-    auth_kind: Option<&'static str>,
-    method: &'static str,
-    header_count: usize,
-    has_query: bool,
-    body_len: usize,
-    received_at: i64,
-    reason: NeedsHostReason,
-    payload: SecretBytes,
-    lease: HandoffLease,
-}
-
-impl fmt::Debug for WorkerHandoff {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("WorkerHandoff")
-            .field("delivery_id", &self.delivery_id)
-            .field("entry_id", &self.entry_id)
-            .field("bot_id", &self.bot_id)
-            .field("auth_kind", &self.auth_kind)
-            .field("method", &self.method)
-            .field("header_count", &self.header_count)
-            .field("has_query", &self.has_query)
-            .field("body_len", &self.body_len)
-            .field("received_at", &self.received_at)
-            .field("reason", &self.reason)
-            .field("has_signed_lease", &self.lease.has_signed_lease())
-            .finish()
-    }
-}
-
-impl WorkerHandoff {
-    fn from_encoded(
-        req: &InboundRequest,
-        bot_id: Option<String>,
-        auth_kind: Option<&'static str>,
-        reason: NeedsHostReason,
-        payload: SecretBytes,
-        signed_lease: Option<SignedDeliveryLease>,
-    ) -> Self {
-        Self {
-            delivery_id: req.delivery_id.clone(),
-            entry_id: req.entry_id.clone(),
-            bot_id,
-            auth_kind,
-            method: req.method,
-            header_count: req.headers.len(),
-            has_query: req.query.is_some(),
-            body_len: req.body.len(),
-            received_at: req.received_at,
-            reason,
-            payload,
-            lease: HandoffLease {
-                delivery_id: req.delivery_id.clone(),
-                inner: signed_lease,
-            },
-        }
-    }
-
-    pub fn delivery_id(&self) -> &str {
-        &self.delivery_id
-    }
-
-    pub fn entry_id(&self) -> &str {
-        &self.entry_id
-    }
-
-    pub fn bot_id(&self) -> Option<&str> {
-        self.bot_id.as_deref()
-    }
-
-    pub fn auth_kind(&self) -> Option<&'static str> {
-        self.auth_kind
-    }
-
-    pub fn method(&self) -> &'static str {
-        self.method
-    }
-
-    pub fn header_count(&self) -> usize {
-        self.header_count
-    }
-
-    pub fn has_query(&self) -> bool {
-        self.has_query
-    }
-
-    pub fn body_len(&self) -> usize {
-        self.body_len
-    }
-
-    pub fn received_at(&self) -> i64 {
-        self.received_at
-    }
-
-    pub fn reason(&self) -> NeedsHostReason {
-        self.reason
-    }
-
-    pub fn wake_reason(&self) -> WakeReason {
-        WakeReason::LiveWebhookHandoff(self.reason)
-    }
-
-    pub fn has_signed_lease(&self) -> bool {
-        self.lease.has_signed_lease()
-    }
-
-    pub fn dedup_key(&self) -> Option<&str> {
-        self.lease.dedup_key()
-    }
-
-    /// Writes the exact validated connector `"webhook"` frame as one NDJSON line
-    /// to a private worker stdin stream, immediately scrubbing the buffered frame.
-    pub fn write_private_stdin_line<W: io::Write>(
-        self,
-        writer: &mut W,
-    ) -> Result<HandoffLease, HandoffWriteError> {
-        let Self { payload, lease, .. } = self;
-        let res = writer
-            .write_all(payload.as_bytes())
-            .and_then(|()| writer.write_all(b"\n"))
-            .and_then(|()| writer.flush());
-        drop(payload);
-        match res {
-            Ok(()) => Ok(lease),
-            Err(error) => Err(HandoffWriteError { error, lease }),
-        }
-    }
-
-    /// Consumes this handoff once, returning the scrubbed single-line JSON frame
-    /// bytes for private worker stdin framing and its settlement lease.
-    pub fn into_private_stdin_payload(self) -> (SecretBytes, HandoffLease) {
-        (self.payload, self.lease)
-    }
-
-    /// Consumes and scrubs this handoff without writing it, returning its lease
-    /// for failure settlement via `RouteState::settle_handoff`.
-    pub fn cancel(self) -> HandoffLease {
-        let Self { payload, lease, .. } = self;
-        drop(payload);
-        lease
-    }
-}
-
 /// Authoritative broker routing decision for one validated `InboundRequest`.
 #[derive(Debug)]
 pub enum RouteDecision {
@@ -528,7 +200,7 @@ pub enum RouteDecision {
         wake_reason: Option<WakeReason>,
     },
     /// Already accepted delivery matched by signed replay, delivery ID, or
-    /// repeat ID. Zero disk writes occurred; no worker wake is needed.
+    /// repeat ID. Zero disk writes occurred; no drain wake is needed.
     RepeatAccepted {
         acks: Vec<AckFrame>,
         delivery_id: String,
@@ -539,7 +211,7 @@ pub enum RouteDecision {
         settled: Option<SettledDelivery>,
     },
     /// Authoritatively denied (`invalid_signature`, `rate_limited`, or `rejected`)
-    /// without mutating disk or waking the live host.
+    /// without mutating disk.
     Denied {
         acks: Vec<AckFrame>,
         delivery_id: String,
@@ -558,28 +230,23 @@ pub enum RouteDecision {
         auth_kind: &'static str,
         dedup_key: String,
     },
-    /// Pure preflight handoff: zero disk side effects occurred and NO `accepted`
-    /// ack frame may be sent until the live worker handles the delivery.
-    NeedsHost(WorkerHandoff),
 }
 
 impl RouteDecision {
-    /// Real `webhook_ack` frames ready to send immediately (empty for `InFlight`
-    /// and `NeedsHost`).
+    /// Real `webhook_ack` frames ready to send immediately (empty for `InFlight`).
     pub fn acks(&self) -> &[AckFrame] {
         match self {
             Self::Committed { acks, .. }
             | Self::RepeatAccepted { acks, .. }
             | Self::Denied { acks, .. } => acks,
-            Self::InFlight { .. } | Self::NeedsHost(_) => &[],
+            Self::InFlight { .. } => &[],
         }
     }
 
-    /// Worker wake reason when main should notify or start the live service.
+    /// Wake reason when the broker should drain newly committed webhook work.
     pub fn wake_reason(&self) -> Option<WakeReason> {
         match self {
             Self::Committed { wake_reason, .. } => *wake_reason,
-            Self::NeedsHost(handoff) => Some(handoff.wake_reason()),
             Self::RepeatAccepted { .. } | Self::Denied { .. } | Self::InFlight { .. } => None,
         }
     }
@@ -587,13 +254,9 @@ impl RouteDecision {
     pub fn is_committed(&self) -> bool {
         matches!(self, Self::Committed { .. })
     }
-
-    pub fn is_needs_host(&self) -> bool {
-        matches!(self, Self::NeedsHost(_))
-    }
 }
 
-/// Storage failure category isolated from pure preflight `needs_host`.
+/// Storage failure category when a commit error may have happened after a write.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StorageErrorKind {
     Io,
@@ -601,17 +264,20 @@ pub enum StorageErrorKind {
     ConcurrentCommit,
 }
 
-/// Ambiguous storage/I/O or validation errors strictly isolated from
-/// `RouteDecision::NeedsHost`.
+/// Validation, preflight unavailability, and storage errors returned by `route`.
 ///
-/// Callers MUST NOT convert `RouteError` into a `needs_host` fallback (because
-/// `AmbiguousStorage` can happen after `bots-runtime.json` was already written)
-/// and MUST NOT emit an `accepted` ack frame.
+/// Callers MUST NOT emit an `accepted` ack frame on any `RouteError`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RouteError {
     InvalidInput,
     InvalidLease,
     InvalidProfile,
+    SecretStoreUnavailable,
+    IncompatibleSchema,
+    MigrationRequired,
+    SessionBusy,
+    WrongShape,
+    UnsupportedVersion,
     GateError(&'static str),
     AmbiguousStorage {
         kind: StorageErrorKind,
@@ -626,6 +292,12 @@ impl RouteError {
             Self::InvalidInput => "invalid_input",
             Self::InvalidLease => "invalid_lease",
             Self::InvalidProfile => "invalid_profile",
+            Self::SecretStoreUnavailable => "secret_store_unavailable",
+            Self::IncompatibleSchema => "incompatible_schema",
+            Self::MigrationRequired => "migration_required",
+            Self::SessionBusy => "session_busy",
+            Self::WrongShape => "wrong_shape",
+            Self::UnsupportedVersion => "unsupported_version",
             Self::GateError(code) => code,
             Self::AmbiguousStorage {
                 kind: StorageErrorKind::Io,
@@ -692,17 +364,8 @@ pub fn route_with_cipher_at(
         Ok(gated) => gated,
         // `InboundGate::gate_delivery_with_cipher` only fails before mutating
         // traffic or acquiring leases (secret store unavailable/unreadable).
-        Err(err) if err == NEEDS_HOST => {
-            let mut no_lease = None;
-            return build_handoff(
-                &mut state.gate,
-                req,
-                None,
-                None,
-                NeedsHostReason::SecretStoreUnavailable,
-                &mut no_lease,
-                now_ms,
-            );
+        Err("operation_restricted" | "request_failed" | "unsupported_version") => {
+            return Err(RouteError::SecretStoreUnavailable);
         }
         Err(err) => return Err(RouteError::GateError(err)),
     };
@@ -798,19 +461,6 @@ pub fn route_with_cipher_at(
                 committed,
                 wake_reason,
             })
-        }
-        Ok(CommitOutcome::Handoff(reason)) => {
-            // Zero disk side effects occurred; keep any signed lease alive in
-            // `WorkerHandoff` so concurrent duplicates coalesce until settled.
-            build_handoff(
-                &mut state.gate,
-                req,
-                Some(webhook.bot_id),
-                Some(webhook.auth_kind),
-                reason.into(),
-                &mut lease,
-                now_ms,
-            )
         }
         Ok(CommitOutcome::DuplicateSignedReplay { dedup_key }) => {
             let settled = settle_opt(
@@ -951,29 +601,25 @@ pub fn route_with_cipher_at(
                 settled,
             })
         }
+        Err(StateError::IncompatibleSchema) => {
+            release_failed_lease(&mut state.gate, &mut lease, now_ms);
+            Err(RouteError::IncompatibleSchema)
+        }
+        Err(StateError::MigrationRequired) => {
+            release_failed_lease(&mut state.gate, &mut lease, now_ms);
+            Err(RouteError::MigrationRequired)
+        }
+        Err(StateError::SessionBusy) => {
+            release_failed_lease(&mut state.gate, &mut lease, now_ms);
+            Err(RouteError::SessionBusy)
+        }
         Err(StateError::WrongShape) => {
-            // `state.rs` only returns `WrongShape` strictly before any write.
-            build_handoff(
-                &mut state.gate,
-                req,
-                Some(webhook.bot_id),
-                Some(webhook.auth_kind),
-                NeedsHostReason::IncompatibleRuntimeState,
-                &mut lease,
-                now_ms,
-            )
+            release_failed_lease(&mut state.gate, &mut lease, now_ms);
+            Err(RouteError::WrongShape)
         }
         Err(StateError::UnsupportedVersion) => {
-            // `state.rs` only returns `UnsupportedVersion` strictly before any write.
-            build_handoff(
-                &mut state.gate,
-                req,
-                Some(webhook.bot_id),
-                Some(webhook.auth_kind),
-                NeedsHostReason::UnsupportedStateVersion,
-                &mut lease,
-                now_ms,
-            )
+            release_failed_lease(&mut state.gate, &mut lease, now_ms);
+            Err(RouteError::UnsupportedVersion)
         }
         Err(StateError::IoError) => {
             let settled = release_failed_lease(&mut state.gate, &mut lease, now_ms);
@@ -992,8 +638,6 @@ pub fn route_with_cipher_at(
             })
         }
         Err(StateError::ConcurrentUpdate) => {
-            // `Err(StateError::ConcurrentUpdate)` comes from SQLite write/COMMIT
-            // (possibly after `bots-runtime.json` was swapped): never hand off.
             let settled = release_failed_lease(&mut state.gate, &mut lease, now_ms);
             Err(RouteError::AmbiguousStorage {
                 kind: StorageErrorKind::ConcurrentCommit,
@@ -1014,69 +658,6 @@ pub fn route_with_cipher_at(
             Err(RouteError::InvalidLease)
         }
     }
-}
-
-#[derive(Serialize)]
-struct WireWebhookFrame<'a> {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    #[serde(rename = "deliveryId")]
-    delivery_id: &'a str,
-    #[serde(rename = "entryId")]
-    entry_id: &'a str,
-    method: &'static str,
-    headers: &'a BTreeMap<String, String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    query: Option<&'a str>,
-    #[serde(rename = "bodyBase64")]
-    body_base64: &'a str,
-    #[serde(rename = "receivedAt")]
-    received_at: i64,
-}
-
-fn build_handoff(
-    gate: &mut InboundGate,
-    req: &InboundRequest,
-    bot_id: Option<String>,
-    auth_kind: Option<&'static str>,
-    reason: NeedsHostReason,
-    lease: &mut Option<SignedDeliveryLease>,
-    now_ms: i64,
-) -> Result<RouteDecision, RouteError> {
-    let payload = match encode_validated_request_frame(req) {
-        Ok(payload) => payload,
-        Err(err) => {
-            release_failed_lease(gate, lease, now_ms);
-            return Err(err);
-        }
-    };
-    Ok(RouteDecision::NeedsHost(WorkerHandoff::from_encoded(
-        req,
-        bot_id,
-        auth_kind,
-        reason,
-        payload,
-        lease.take(),
-    )))
-}
-
-fn encode_validated_request_frame(req: &InboundRequest) -> Result<SecretBytes, RouteError> {
-    let mut body_base64 = STANDARD.encode(&req.body);
-    let wire = WireWebhookFrame {
-        kind: "webhook",
-        delivery_id: &req.delivery_id,
-        entry_id: &req.entry_id,
-        method: req.method,
-        headers: &req.headers,
-        query: req.query.as_deref(),
-        body_base64: &body_base64,
-        received_at: req.received_at,
-    };
-    let encoded = serde_json::to_vec(&wire);
-    zero_string(&mut body_base64);
-    encoded
-        .map(SecretBytes::new)
-        .map_err(|_| RouteError::InvalidInput)
 }
 
 fn settle_opt(

@@ -15,11 +15,12 @@ use super::inbox::{
     ensure_inbox_writable_for_task, remove_for_deleted_task, resolve_open_for_archived_task,
 };
 use super::storage::{
-    MAX_SMALL_JSON_BYTES, NEEDS_HOST, SessionsSnapshot, can_run_workflow_steps,
-    canonical_profile_key, check_allowed_keys, check_profile_ready, cut_text_utf16,
-    has_control_chars, has_forbidden_multiline_chars, is_fake_agent, is_workflow_permission_mode,
+    MAX_SMALL_JSON_BYTES, SessionsSnapshot, can_run_workflow_steps, canonical_profile_key,
+    check_allowed_keys, check_profile_ready, cut_text_utf16, has_control_chars,
+    has_forbidden_multiline_chars, is_fake_agent, is_workflow_permission_mode,
     json_safe_non_neg_i64, json_safe_pos_i64, load_authorized_projects, open_threads_readonly,
-    open_threads_readwrite, read_safe_json, sqlite_column_exists, sqlite_table_exists, utf16_len,
+    open_threads_readwrite, read_safe_json, sqlite_column_exists, sqlite_table_exists,
+    sync_task_title_in_sessions, utf16_len,
 };
 use super::tasks_project::{
     AUTO_MODEL_ID_CHARS, MAX_AUTO_MODEL_POOL, MAX_EFFORT_CHARS, MAX_ID_CHARS, MAX_OUTCOME_CHARS,
@@ -206,9 +207,8 @@ enum ParsedRequest {
         step_id: String,
         pick: Option<ParsedPinPick>,
     },
-    /// Validated action that requires live host execution, remote orchestration,
-    /// or workflow-library mutations.
-    DelegateToHost,
+    /// Validated workflow-execution action owned by `workflows::execution` rather than `jobs`.
+    UnsupportedLiveAction,
 }
 
 #[derive(Default)]
@@ -624,7 +624,7 @@ fn parse_request(data: &Value) -> Result<ParsedRequest, &'static str> {
             if obj.get("roundId") != Some(&Value::Null) {
                 let _ = parse_required_id(obj.get("roundId"), MAX_ID_CHARS)?;
             }
-            Ok(ParsedRequest::DelegateToHost)
+            Ok(ParsedRequest::UnsupportedLiveAction)
         }
         "review" => {
             check_allowed_keys(obj, REVIEW_KEYS)?;
@@ -639,7 +639,7 @@ fn parse_request(data: &Value) -> Result<ParsedRequest, &'static str> {
             let _ = parse_required_id(obj.get("taskId"), MAX_ID_CHARS)?;
             let _ = parse_required_id(obj.get("stepId"), MAX_ID_CHARS)?;
             let _ = parse_required_id(obj.get("roundId"), MAX_ID_CHARS)?;
-            Ok(ParsedRequest::DelegateToHost)
+            Ok(ParsedRequest::UnsupportedLiveAction)
         }
         "answer" => {
             check_allowed_keys(obj, ANSWER_KEYS)?;
@@ -648,7 +648,7 @@ fn parse_request(data: &Value) -> Result<ParsedRequest, &'static str> {
             let _ = parse_required_id(obj.get("taskId"), MAX_ID_CHARS)?;
             let _ = parse_required_id(obj.get("stepId"), MAX_ID_CHARS)?;
             let _ = parse_required_id(obj.get("roundId"), MAX_ID_CHARS)?;
-            Ok(ParsedRequest::DelegateToHost)
+            Ok(ParsedRequest::UnsupportedLiveAction)
         }
         "triggerInput" => {
             check_allowed_keys(obj, TRIGGER_INPUT_KEYS)?;
@@ -659,7 +659,7 @@ fn parse_request(data: &Value) -> Result<ParsedRequest, &'static str> {
             validate_optional_attachments(obj.get("attachments"))?;
             let _ = parse_required_id(obj.get("taskId"), MAX_ID_CHARS)?;
             let _ = parse_required_id(obj.get("stepId"), MAX_ID_CHARS)?;
-            Ok(ParsedRequest::DelegateToHost)
+            Ok(ParsedRequest::UnsupportedLiveAction)
         }
         "retry" => {
             check_allowed_keys(obj, RETRY_KEYS)?;
@@ -667,7 +667,7 @@ fn parse_request(data: &Value) -> Result<ParsedRequest, &'static str> {
             let _ = parse_optional_multiline(obj.get("note"), TASK_NOTE_CHARS)?;
             let _ = parse_required_id(obj.get("taskId"), MAX_ID_CHARS)?;
             let _ = parse_required_id(obj.get("stepId"), MAX_ID_CHARS)?;
-            Ok(ParsedRequest::DelegateToHost)
+            Ok(ParsedRequest::UnsupportedLiveAction)
         }
         "cancel" => {
             check_allowed_keys(obj, CANCEL_KEYS)?;
@@ -675,7 +675,7 @@ fn parse_request(data: &Value) -> Result<ParsedRequest, &'static str> {
                 return Err("invalid_request");
             }
             let _ = parse_required_id(obj.get("taskId"), MAX_ID_CHARS)?;
-            Ok(ParsedRequest::DelegateToHost)
+            Ok(ParsedRequest::UnsupportedLiveAction)
         }
         "note" => {
             check_allowed_keys(obj, NOTE_KEYS)?;
@@ -694,7 +694,7 @@ fn parse_request(data: &Value) -> Result<ParsedRequest, &'static str> {
                 return Err("text_too_long");
             }
             let _ = parse_required_id(obj.get("taskId"), MAX_ID_CHARS)?;
-            Ok(ParsedRequest::DelegateToHost)
+            Ok(ParsedRequest::UnsupportedLiveAction)
         }
         "completeStep" => {
             check_allowed_keys(obj, COMPLETE_STEP_KEYS)?;
@@ -709,7 +709,7 @@ fn parse_request(data: &Value) -> Result<ParsedRequest, &'static str> {
             let _ = parse_optional_multiline(obj.get("note"), TASK_NOTE_CHARS)?;
             let _ = parse_required_id(obj.get("taskId"), MAX_ID_CHARS)?;
             let _ = parse_required_id(obj.get("stepId"), MAX_ID_CHARS)?;
-            Ok(ParsedRequest::DelegateToHost)
+            Ok(ParsedRequest::UnsupportedLiveAction)
         }
         "retriggerStep" => {
             check_allowed_keys(obj, RETRIGGER_STEP_KEYS)?;
@@ -730,7 +730,7 @@ fn parse_request(data: &Value) -> Result<ParsedRequest, &'static str> {
             validate_optional_attachments(obj.get("attachments"))?;
             let _ = parse_required_id(obj.get("taskId"), MAX_ID_CHARS)?;
             let _ = parse_required_id(obj.get("stepId"), MAX_ID_CHARS)?;
-            Ok(ParsedRequest::DelegateToHost)
+            Ok(ParsedRequest::UnsupportedLiveAction)
         }
         "clearAsking" => {
             check_allowed_keys(obj, CLEAR_ASKING_KEYS)?;
@@ -743,7 +743,7 @@ fn parse_request(data: &Value) -> Result<ParsedRequest, &'static str> {
             let _ = parse_required_id(obj.get("taskId"), MAX_ID_CHARS)?;
             let _ = parse_required_id(obj.get("stepId"), MAX_ID_CHARS)?;
             let _ = parse_required_id(obj.get("roundId"), MAX_ID_CHARS)?;
-            Ok(ParsedRequest::DelegateToHost)
+            Ok(ParsedRequest::UnsupportedLiveAction)
         }
         "reopenRound" => {
             check_allowed_keys(obj, REOPEN_ROUND_KEYS)?;
@@ -757,19 +757,19 @@ fn parse_request(data: &Value) -> Result<ParsedRequest, &'static str> {
             let _ = parse_required_id(obj.get("taskId"), MAX_ID_CHARS)?;
             let _ = parse_required_id(obj.get("stepId"), MAX_ID_CHARS)?;
             let _ = parse_required_id(obj.get("roundId"), MAX_ID_CHARS)?;
-            Ok(ParsedRequest::DelegateToHost)
+            Ok(ParsedRequest::UnsupportedLiveAction)
         }
         "runLocal" => {
             check_allowed_keys(obj, RUN_LOCAL_KEYS)?;
             let _ = parse_required_id(obj.get("taskId"), MAX_ID_CHARS)?;
             let _ = parse_required_id(obj.get("stepId"), MAX_ID_CHARS)?;
-            Ok(ParsedRequest::DelegateToHost)
+            Ok(ParsedRequest::UnsupportedLiveAction)
         }
         "extendSendBackLimit" => {
             check_allowed_keys(obj, EXTEND_SEND_BACK_KEYS)?;
             let _ = parse_required_id(obj.get("taskId"), MAX_ID_CHARS)?;
             let _ = parse_required_id(obj.get("stepId"), MAX_ID_CHARS)?;
-            Ok(ParsedRequest::DelegateToHost)
+            Ok(ParsedRequest::UnsupportedLiveAction)
         }
         "extendCircuitBreaker" => {
             check_allowed_keys(obj, EXTEND_CIRCUIT_BREAKER_KEYS)?;
@@ -788,26 +788,26 @@ fn parse_request(data: &Value) -> Result<ParsedRequest, &'static str> {
                 return Err("invalid_request");
             }
             let _ = parse_required_id(obj.get("taskId"), MAX_ID_CHARS)?;
-            Ok(ParsedRequest::DelegateToHost)
+            Ok(ParsedRequest::UnsupportedLiveAction)
         }
         "ignorePlanLimits" => {
             check_allowed_keys(obj, IGNORE_PLAN_LIMITS_KEYS)?;
             let _ = parse_optional_id(obj.get("stepId"), MAX_ID_CHARS)?;
             let _ = parse_optional_multiline(obj.get("note"), TASK_NOTE_CHARS)?;
             let _ = parse_required_id(obj.get("taskId"), MAX_ID_CHARS)?;
-            Ok(ParsedRequest::DelegateToHost)
+            Ok(ParsedRequest::UnsupportedLiveAction)
         }
         "setAutoPool" => {
             check_allowed_keys(obj, SET_AUTO_POOL_KEYS)?;
             validate_auto_pool(obj.get("pool"))?;
             let _ = parse_required_id(obj.get("taskId"), MAX_ID_CHARS)?;
-            Ok(ParsedRequest::DelegateToHost)
+            Ok(ParsedRequest::UnsupportedLiveAction)
         }
         "allowSharedReview" => {
             check_allowed_keys(obj, ALLOW_SHARED_REVIEW_KEYS)?;
             let _ = parse_required_id(obj.get("taskId"), MAX_ID_CHARS)?;
             let _ = parse_required_id(obj.get("stepId"), MAX_ID_CHARS)?;
-            Ok(ParsedRequest::DelegateToHost)
+            Ok(ParsedRequest::UnsupportedLiveAction)
         }
         "promptStepSession" => {
             check_allowed_keys(obj, PROMPT_STEP_SESSION_KEYS)?;
@@ -817,13 +817,13 @@ fn parse_request(data: &Value) -> Result<ParsedRequest, &'static str> {
             }
             let _ = parse_required_id(obj.get("taskId"), MAX_ID_CHARS)?;
             let _ = parse_required_id(obj.get("sessionId"), MAX_ID_CHARS)?;
-            Ok(ParsedRequest::DelegateToHost)
+            Ok(ParsedRequest::UnsupportedLiveAction)
         }
         "cancelStepSession" => {
             check_allowed_keys(obj, CANCEL_STEP_SESSION_KEYS)?;
             let _ = parse_required_id(obj.get("taskId"), MAX_ID_CHARS)?;
             let _ = parse_required_id(obj.get("sessionId"), MAX_ID_CHARS)?;
-            Ok(ParsedRequest::DelegateToHost)
+            Ok(ParsedRequest::UnsupportedLiveAction)
         }
         "saveWorkflow" => {
             check_allowed_keys(obj, SAVE_WORKFLOW_KEYS)?;
@@ -840,12 +840,12 @@ fn parse_request(data: &Value) -> Result<ParsedRequest, &'static str> {
                 }
             }
             let _ = parse_required_id(obj.get("taskId"), MAX_ID_CHARS)?;
-            Ok(ParsedRequest::DelegateToHost)
+            Ok(ParsedRequest::UnsupportedLiveAction)
         }
         "publishWorkflow" => {
             check_allowed_keys(obj, PUBLISH_WORKFLOW_KEYS)?;
             let _ = parse_required_id(obj.get("taskId"), MAX_ID_CHARS)?;
-            Ok(ParsedRequest::DelegateToHost)
+            Ok(ParsedRequest::UnsupportedLiveAction)
         }
         "checkRoles" => {
             check_allowed_keys(obj, CHECK_ROLES_KEYS)?;
@@ -881,7 +881,7 @@ fn parse_request(data: &Value) -> Result<ParsedRequest, &'static str> {
             validate_step_picks_map(obj.get("pins"))?;
             validate_step_picks_map(obj.get("stepOverrides"))?;
             validate_step_roles_map(obj.get("stepRoles"))?;
-            Ok(ParsedRequest::DelegateToHost)
+            Ok(ParsedRequest::UnsupportedLiveAction)
         }
         _ => Err("unsupported_op"),
     }
@@ -891,50 +891,15 @@ fn parse_request(data: &Value) -> Result<ParsedRequest, &'static str> {
 // SQLite workflow_tasks helpers
 // ---------------------------------------------------------------------------
 
-fn ensure_no_running_tasks(conn: &Connection) -> Result<(), &'static str> {
-    ensure_owned_tasks(conn, &HashSet::new())
-}
-
-fn ensure_owned_tasks(conn: &Connection, owned: &HashSet<String>) -> Result<(), &'static str> {
-    let mut stmt = conn
-        .prepare("SELECT task_id FROM workflow_tasks WHERE status = 'running'")
-        .map_err(|_| NEEDS_HOST)?;
-    let mut rows = stmt.query([]).map_err(|_| NEEDS_HOST)?;
-    while let Some(row) = rows.next().map_err(|_| NEEDS_HOST)? {
-        if !owned.contains(&row.get::<_, String>(0).map_err(|_| NEEDS_HOST)?) {
-            return Err(NEEDS_HOST);
-        }
-    }
-    let mut stops_stmt = conn
-        .prepare(
-            "SELECT json FROM workflow_tasks \
-             WHERE status != 'running' AND json LIKE '%pendingRemoteStops%'",
-        )
-        .map_err(|_| NEEDS_HOST)?;
-    let mut rows = stops_stmt.query([]).map_err(|_| NEEDS_HOST)?;
-    while let Some(row) = rows.next().map_err(|_| NEEDS_HOST)? {
-        let raw_json: String = row.get(0).map_err(|_| NEEDS_HOST)?;
-        let parsed: Value = serde_json::from_str(&raw_json).map_err(|_| NEEDS_HOST)?;
-        if parsed.as_object().is_some_and(has_pending_remote_stops) {
-            return Err(NEEDS_HOST);
-        }
-    }
-    Ok(())
-}
-
-fn load_all_tasks(
-    conn: &Connection,
-    owned: &HashSet<String>,
-) -> Result<Vec<Map<String, Value>>, &'static str> {
-    ensure_owned_tasks(conn, owned)?;
+fn load_all_tasks(conn: &Connection) -> Result<Vec<Map<String, Value>>, &'static str> {
     let mut stmt = conn
         .prepare("SELECT task_id, json FROM workflow_tasks ORDER BY updated_at")
-        .map_err(|_| NEEDS_HOST)?;
-    let mut rows = stmt.query([]).map_err(|_| NEEDS_HOST)?;
+        .map_err(|_| "request_failed")?;
+    let mut rows = stmt.query([]).map_err(|_| "request_failed")?;
     let mut tasks = Vec::new();
-    while let Some(row) = rows.next().map_err(|_| NEEDS_HOST)? {
-        let task_id: String = row.get(0).map_err(|_| NEEDS_HOST)?;
-        let raw_json: String = row.get(1).map_err(|_| NEEDS_HOST)?;
+    while let Some(row) = rows.next().map_err(|_| "request_failed")? {
+        let task_id: String = row.get(0).map_err(|_| "request_failed")?;
+        let raw_json: String = row.get(1).map_err(|_| "request_failed")?;
         let Ok(parsed) = serde_json::from_str::<Value>(&raw_json) else {
             continue;
         };
@@ -944,12 +909,8 @@ fn load_all_tasks(
         let Value::Object(mut obj) = parsed else {
             continue;
         };
-        if obj.get("id").and_then(Value::as_str) != Some(&task_id)
-            || (obj.get("status").and_then(Value::as_str) == Some("running")
-                && !owned.contains(&task_id))
-            || has_pending_remote_stops(&obj)
-        {
-            return Err(NEEDS_HOST);
+        if obj.get("id").and_then(Value::as_str) != Some(&task_id) {
+            return Err("request_failed");
         }
         // Normalize pinScope matching taskRecordOf in workflow/model.ts.
         let keep_scope = obj.get("pinnedAt").is_some_and(|v| !v.is_null())
@@ -976,16 +937,16 @@ fn load_task_by_id(
             |row| row.get(0),
         )
         .optional()
-        .map_err(|_| NEEDS_HOST)?;
+        .map_err(|_| "request_failed")?;
     let Some(json_str) = raw_json else {
         return Ok(None);
     };
-    let parsed: Value = serde_json::from_str(&json_str).map_err(|_| NEEDS_HOST)?;
+    let parsed: Value = serde_json::from_str(&json_str).map_err(|_| "request_failed")?;
     if !validate_task_record(&parsed) {
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     }
     let Value::Object(mut obj) = parsed else {
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     };
     let keep_scope = obj.get("pinnedAt").is_some_and(|v| !v.is_null())
         && matches!(
@@ -998,19 +959,10 @@ fn load_task_by_id(
     Ok(Some(obj))
 }
 
-fn read_task(
-    conn: &Connection,
-    task_id: &str,
-    owned: &HashSet<String>,
-) -> Result<Map<String, Value>, &'static str> {
-    ensure_owned_tasks(conn, owned)?;
+fn read_task(conn: &Connection, task_id: &str) -> Result<Map<String, Value>, &'static str> {
     let task = load_task_by_id(conn, task_id)?.ok_or("not_found")?;
-    if task.get("id").and_then(Value::as_str) != Some(task_id)
-        || (task.get("status").and_then(Value::as_str) == Some("running")
-            && !owned.contains(task_id))
-        || has_pending_remote_stops(&task)
-    {
-        return Err(NEEDS_HOST);
+    if task.get("id").and_then(Value::as_str) != Some(task_id) {
+        return Err("request_failed");
     }
     Ok(task)
 }
@@ -1107,12 +1059,14 @@ fn read_thread_entries(conn: &Connection, session_id: &str) -> Result<Vec<Value>
     } else {
         "SELECT json FROM entries WHERE session_id = ?1 ORDER BY pos ASC"
     };
-    let mut stmt = conn.prepare(sql).map_err(|_| NEEDS_HOST)?;
-    let mut rows = stmt.query(params![session_id]).map_err(|_| NEEDS_HOST)?;
+    let mut stmt = conn.prepare(sql).map_err(|_| "request_failed")?;
+    let mut rows = stmt
+        .query(params![session_id])
+        .map_err(|_| "request_failed")?;
     let mut out = Vec::new();
-    while let Some(row) = rows.next().map_err(|_| NEEDS_HOST)? {
-        let decoded = read_column(row, 0, has_zstd)?;
-        let parsed: Value = serde_json::from_str(&decoded).map_err(|_| NEEDS_HOST)?;
+    while let Some(row) = rows.next().map_err(|_| "request_failed")? {
+        let decoded = read_column(row, 0, has_zstd).map_err(|_| "request_failed")?;
+        let parsed: Value = serde_json::from_str(&decoded).map_err(|_| "request_failed")?;
         out.push(parsed);
     }
     Ok(out)
@@ -1127,9 +1081,9 @@ fn workflow_has_step_pin(
     else {
         return Ok(false);
     };
-    let obj = raw.as_object().ok_or(NEEDS_HOST)?;
+    let obj = raw.as_object().ok_or("request_failed")?;
     if obj.get("version").and_then(Value::as_i64) != Some(2) {
-        return Err(NEEDS_HOST);
+        return Err("request_failed");
     }
     let has_pin = obj
         .get("pins")
@@ -1153,14 +1107,14 @@ pub(crate) fn handle(
     owned: &HashSet<String>,
 ) -> Result<(Value, Vec<(&'static str, Value)>), &'static str> {
     let req = parse_request(data)?;
-    if matches!(req, ParsedRequest::DelegateToHost) {
-        return Err(NEEDS_HOST);
+    if matches!(req, ParsedRequest::UnsupportedLiveAction) {
+        return Err("unsupported_op");
     }
     let profile_exists = check_profile_ready(profile)?;
     let profile_key = canonical_profile_key(profile);
 
     match req {
-        ParsedRequest::DelegateToHost => Err(NEEDS_HOST),
+        ParsedRequest::UnsupportedLiveAction => Err("unsupported_op"),
 
         ParsedRequest::List => {
             if !profile_exists {
@@ -1195,7 +1149,7 @@ pub(crate) fn handle(
                 ));
             }
 
-            let raw_tasks = load_all_tasks(&conn, owned)?;
+            let raw_tasks = load_all_tasks(&conn)?;
             let mut projected: Vec<Value> = raw_tasks
                 .iter()
                 .filter_map(|t| project_task_summary(t, &authorized, locale))
@@ -1242,7 +1196,18 @@ pub(crate) fn handle(
             if !sqlite_table_exists(&conn, "workflow_tasks")? {
                 return Err("not_found");
             }
-            let task = read_task(&conn, &task_id, owned)?;
+            let task = read_task(&conn, &task_id)?;
+            // A starting round has no stable session yet. Only its dispatching broker
+            // may project the in-flight round until it binds the step to a session.
+            if !owned.contains(&task_id)
+                && task.get("status").and_then(Value::as_str) == Some("running")
+                && task
+                    .get("rounds")
+                    .and_then(Value::as_array)
+                    .is_some_and(|rounds| rounds.iter().any(|round| round["state"] == "starting"))
+            {
+                return Err("conflict");
+            }
             let view = build_projected_task_view(profile, &task, &authorized, &sessions, locale)?;
 
             let mut guard = memory().lock().unwrap_or_else(|e| e.into_inner());
@@ -1277,7 +1242,7 @@ pub(crate) fn handle(
             if !sqlite_table_exists(&conn, "workflow_tasks")? {
                 return Err("not_found");
             }
-            let task_rec = read_task(&conn, &task_id, owned)?;
+            let task_rec = read_task(&conn, &task_id)?;
             let view =
                 build_projected_task_view(profile, &task_rec, &authorized, &sessions, locale)?;
             if view.get("archived").and_then(Value::as_bool) == Some(true) {
@@ -1396,16 +1361,13 @@ pub(crate) fn handle(
                 return Err("not_found");
             }
             let sessions = SessionsSnapshot::load(profile)?;
-            if !sessions.running_ids.is_empty() && !owned.contains(&task_id) {
-                return Err(NEEDS_HOST);
-            }
             let Some(conn) = open_threads_readonly(profile)? else {
                 return Err("not_found");
             };
             if !sqlite_table_exists(&conn, "workflow_tasks")? {
                 return Err("not_found");
             }
-            let task = read_task(&conn, &task_id, owned)?;
+            let task = read_task(&conn, &task_id)?;
             let mut step_by_session: HashMap<String, (String, String)> = HashMap::new();
             if let Some(rounds) = task.get("rounds").and_then(Value::as_array) {
                 for r in rounds {
@@ -1460,16 +1422,13 @@ pub(crate) fn handle(
                 return Err("not_found");
             }
             let sessions = SessionsSnapshot::load(profile)?;
-            if sessions.running_ids.contains(&session_id) && !owned.contains(&task_id) {
-                return Err(NEEDS_HOST);
-            }
             let Some(conn) = open_threads_readonly(profile)? else {
                 return Err("not_found");
             };
             if !sqlite_table_exists(&conn, "workflow_tasks")? {
                 return Err("not_found");
             }
-            let task = read_task(&conn, &task_id, owned)?;
+            let task = read_task(&conn, &task_id)?;
             // Enforce step-session ownership: sessionId must belong to a local round of task_id.
             let owns_session = local_step_session_ids(&task)
                 .iter()
@@ -1507,33 +1466,29 @@ pub(crate) fn handle(
             if !sqlite_table_exists(&conn, "workflow_tasks")? {
                 return Err("not_found");
             }
-            ensure_no_running_tasks(&conn)?;
             let mut task = load_task_by_id(&conn, &task_id)?.ok_or("not_found")?;
-            if task.get("status").and_then(Value::as_str) == Some("running")
-                || has_pending_remote_stops(&task)
+            if has_pending_remote_stops(&task) {
+                return Err("conflict");
+            }
+            if archived == Some(true)
+                && task.get("status").and_then(Value::as_str) == Some("running")
             {
-                return Err(NEEDS_HOST);
+                return Err("conflict");
             }
 
             let local_sessions = local_step_session_ids(&task);
-            // Renaming a task propagates `taskTitle` to local step sessions in SessionManager.
-            // Delegate before mutating if any local step session exists in sessions.json.
-            if title.is_some()
-                && local_sessions
-                    .iter()
-                    .any(|sid| sessions.by_id.contains_key(sid))
-            {
-                return Err(NEEDS_HOST);
-            }
             // Validate agent-inbox.json before committing SQLite write if archiving.
             if archived == Some(true) {
-                ensure_inbox_writable_for_task(profile)?;
+                ensure_inbox_writable_for_task(profile, now_ms)?;
             }
 
             // Apply mutations matching TaskEngine::update() + applyTaskPinAndArchive().
+            let mut propagated_title: Option<String> = None;
             if let Some(ref new_title) = title {
-                task.insert("title".into(), json!(cut_text_utf16(new_title.trim(), 120)));
+                let cut = cut_text_utf16(new_title.trim(), 120);
+                task.insert("title".into(), json!(cut));
                 task.insert("titleManuallySet".into(), json!(true));
+                propagated_title = Some(cut);
             }
             if pinned == Some(false) {
                 task.insert("pinnedAt".into(), Value::Null);
@@ -1585,6 +1540,14 @@ pub(crate) fn handle(
 
             write_task_record(&mut conn, &task)?;
 
+            if let Some(ref new_title) = propagated_title
+                && local_sessions
+                    .iter()
+                    .any(|sid| sessions.by_id.contains_key(sid))
+            {
+                sync_task_title_in_sessions(profile, &local_sessions, new_title)?;
+            }
+
             let mut events = Vec::new();
             if archived == Some(true)
                 && let Ok(inbox_events) =
@@ -1620,27 +1583,22 @@ pub(crate) fn handle(
             if !sqlite_table_exists(&conn, "workflow_tasks")? {
                 return Err("not_found");
             }
-            ensure_no_running_tasks(&conn)?;
             let task = load_task_by_id(&conn, &task_id)?.ok_or("not_found")?;
-            if task.get("status").and_then(Value::as_str) == Some("running") {
+            if task.get("status").and_then(Value::as_str) == Some("running")
+                || has_pending_remote_stops(&task)
+                || has_unremoved_branch_worktree(&task)
+                || local_step_session_ids(&task)
+                    .iter()
+                    .any(|sid| sessions.by_id.contains_key(sid))
+            {
                 return Err("conflict");
             }
-            if has_pending_remote_stops(&task) || has_unremoved_branch_worktree(&task) {
-                return Err(NEEDS_HOST);
-            }
-            // Deleting a task with local step sessions requires SessionManager::delete() cleanup.
-            if local_step_session_ids(&task)
-                .iter()
-                .any(|sid| sessions.by_id.contains_key(sid))
-            {
-                return Err(NEEDS_HOST);
-            }
-            ensure_inbox_writable_for_task(profile)?;
+            ensure_inbox_writable_for_task(profile, now_ms)?;
 
             delete_task_row(&mut conn, &task_id)?;
 
             let mut events = Vec::new();
-            if let Ok(inbox_events) = remove_for_deleted_task(profile, &task_id) {
+            if let Ok(inbox_events) = remove_for_deleted_task(profile, &task_id, now_ms) {
                 events.extend(inbox_events);
             }
 
@@ -1675,12 +1633,9 @@ pub(crate) fn handle(
             if !sqlite_table_exists(&conn, "workflow_tasks")? {
                 return Err("not_found");
             }
-            ensure_no_running_tasks(&conn)?;
             let mut task = load_task_by_id(&conn, &task_id)?.ok_or("not_found")?;
-            if task.get("status").and_then(Value::as_str) == Some("running")
-                || has_pending_remote_stops(&task)
-            {
-                return Err(NEEDS_HOST);
+            if has_pending_remote_stops(&task) {
+                return Err("conflict");
             }
             let step = task
                 .get("workflow")
