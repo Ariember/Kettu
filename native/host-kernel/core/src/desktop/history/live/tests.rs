@@ -192,6 +192,7 @@ fn roundtrip_full_native_turn_matches_history_projection_and_uses_utf8_appends()
     let base = prior.len();
     let mut replica = GpuiReplica::with_prior(3, 7, prior.clone(), true);
     let mut proj = Projection::new(session, 3, 7, base, true);
+    proj.set_model(Some("astra"), Some("high"));
 
     let user = json!({
         "kind": "user",
@@ -203,6 +204,8 @@ fn roundtrip_full_native_turn_matches_history_projection_and_uses_utf8_appends()
     assert_eq!(f1["from"], base);
     assert!(f1.get("append").is_none());
     assert_eq!(f1["info"]["status"], "running");
+    assert_eq!(f1["info"]["model"], "astra");
+    assert_eq!(f1["info"]["effort"], "high");
     assert_eq!(f1["more"], true);
     replica.apply_frame(&f1);
     assert!(replica.running);
@@ -221,6 +224,7 @@ fn roundtrip_full_native_turn_matches_history_projection_and_uses_utf8_appends()
         "streaming": true,
     });
     let f2 = proj.apply(vec![thought_1], true).unwrap().unwrap();
+    assert_eq!(f2["info"]["effort"], "high");
     assert_eq!(f2["from"], base + 1);
     assert!(f2.get("append").is_none());
     replica.apply_frame(&f2);
@@ -453,6 +457,7 @@ fn roundtrip_full_native_turn_matches_history_projection_and_uses_utf8_appends()
             "costUsd": 0.01
         }
     });
+    proj.set_model(Some("gpt-5.4"), Some("medium"));
     let f11 = proj
         .apply(vec![agent_done.clone(), turn_end.clone()], false)
         .unwrap()
@@ -461,6 +466,8 @@ fn roundtrip_full_native_turn_matches_history_projection_and_uses_utf8_appends()
     assert!(f11.get("append").is_none());
     assert_eq!(f11["running"], false);
     assert_eq!(f11["info"]["status"], "ready");
+    assert_eq!(f11["info"]["model"], "gpt-5.4");
+    assert_eq!(f11["info"]["effort"], "medium");
     assert_eq!(f11["messages"][0]["turnEnd"]["stopReason"], "end_turn");
     assert_eq!(f11["messages"][0]["turnEnd"]["durationMs"], 750.0);
     replica.apply_frame(&f11);

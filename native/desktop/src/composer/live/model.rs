@@ -600,6 +600,7 @@ pub(super) struct SessionSnapshot<'a> {
     pub host_model: Option<&'a str>,
     host_origin: Option<&'a ModelOrigin>,
     pub host_effort: Option<&'a str>,
+    default_effort: Option<&'a str>,
     pub live_agents: Option<&'a [Agent]>,
     pub live_error: Option<&'a str>,
     pub live_reason: Option<&'a str>,
@@ -647,7 +648,22 @@ impl<'a> SessionSnapshot<'a> {
     ) -> Self {
         let agent = live.agents().iter().find(|a| a.id == session.live.agent_id);
         let (host_model, host_origin) = session_model(session, agent);
+        let default_effort = if session.is_draft() {
+            session
+                .live
+                .checked
+                .as_deref()
+                .and_then(|a| a.models.iter().find(|m| Some(&m.id) == a.model.as_ref()))
+        } else {
+            agent.and_then(|a| {
+                a.models
+                    .iter()
+                    .find(|m| Some(&m.id) == session.host_info.model.as_ref())
+            })
+        }
+        .and_then(|m| m.default_effort.as_deref());
         Self {
+            default_effort,
             is_draft: session.is_draft(),
             running: session.running,
             agent_id: session.live.agent_id.as_str(),
@@ -712,7 +728,10 @@ impl<'a> SessionSnapshot<'a> {
         {
             return Some(choice.name.as_str());
         }
-        None
+        if matches!(self.options, OptionsView::Ready(_)) {
+            return None;
+        }
+        self.default_effort
     }
 
     pub(super) fn active_speed_badge(&self) -> Option<(&'a str, SpeedTone)> {
@@ -1641,11 +1660,41 @@ mod tests {
             host_model: None,
             host_origin: None,
             host_effort: None,
+            default_effort: None,
             live_agents: agents,
             live_error: None,
             live_reason: None,
             options: OptionsView::Missing,
         }
+    }
+
+    #[test]
+    fn cached_effort_matches_the_full_model_id_and_yields_to_session_info() {
+        let mut session = Session::new(String::new(), "Test", "CodexMark", vec![]);
+        session.live.bind_test_hierarchy("session", None, false);
+        session.live.agent_id = "codex".into();
+        let mut live = Live::default();
+        live.agents = Some(
+            serde_json::from_value(serde_json::json!([
+                {"id":"codex","name":"Codex","state":"unchecked","modes":[],
+                 "models":[{"id":"astra","name":"Astra","defaultEffort":"Medium"}]}
+            ]))
+            .unwrap(),
+        );
+        let effort = |s: &Session| {
+            build_trigger(
+                &SessionSnapshot::from_live(s, &live, None),
+                420.,
+                theme(false),
+            )
+            .effort
+        };
+        session.host_info.model = Some("kettu-provider:relay/astra".into());
+        assert_eq!(effort(&session), None);
+        session.host_info.model = Some("astra".into());
+        assert_eq!(effort(&session).as_deref(), Some("Medium"));
+        session.host_info.effort = Some("High".into());
+        assert_eq!(effort(&session).as_deref(), Some("High"));
     }
 
     #[test]
@@ -1688,6 +1737,7 @@ mod tests {
         let mut agy = make_agent("antigravity~work", "AGY", Availability::Available);
         agy.model = Some("opus".into());
         agy.models.push(Choice {
+            default_effort: None,
             id: "opus".into(),
             name: "Claude Opus".into(),
             full_access: false,
@@ -1912,6 +1962,7 @@ mod tests {
 
         let mut checked_agent = make_agent("claude-code", "Claude Code", Availability::Available);
         checked_agent.models.push(Choice {
+            default_effort: None,
             id: "opus".into(),
             name: "Claude Opus 4.6".into(),
             full_access: false,
@@ -2100,6 +2151,7 @@ mod tests {
         );
 
         let gateway = Choice {
+            default_effort: None,
             id: "kettu-provider:relay/codex/gpt-6.1-terra".into(),
             name: "Relay · GPT-6.1 Terra".into(),
             full_access: false,

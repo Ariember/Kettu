@@ -45,6 +45,7 @@ fn refresh_choices(agent: &mut Agent, models: &[String]) {
         let id = raw.trim();
         if custom_id_allowed(&agent.id, id) && !agent.models.iter().any(|m| m.id == id) {
             agent.models.push(Choice {
+                default_effort: None,
                 id: id.to_owned(),
                 name: format!("Custom/{id}"),
                 full_access: false,

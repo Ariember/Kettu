@@ -1035,6 +1035,50 @@ fn next_option_request(
 }
 
 #[test]
+fn model_picker_shows_the_session_model_default_before_open_and_during_load() {
+    use serde_json::json;
+    for (zh, dark, width, height) in CASES {
+        let mut h = Harness::new(zh, dark, width, height, vec![Message::User("Test".into())]);
+        let requests = connect_session_fixture(&mut h);
+        h.update(|app, window, cx| {
+            app.sessions[0].live.agent_id = "codex".into();
+            app.sessions[0].host_info.model = Some("gpt-6.3-astra".into());
+            app.fixture_update(
+                json!({"op":"agents","agents":[{
+                    "id":"codex","name":"Codex","state":"unchecked","modes":[],
+                    "models":[{"id":"gpt-6.3-astra","name":"Astra","defaultEffort":"Medium"}]
+                }]}),
+                window,
+                cx,
+            );
+        });
+        h.draw();
+        let target = bounds("composer-model-effort").unwrap().center();
+        h.window.simulate_mouse_move(target);
+        h.window.simulate_click(target, MouseButton::Left);
+        h.draw();
+        assert!(bounds("composer-model-effort").is_ok());
+        let (token, _) = next_option_request(&requests);
+        h.update(|app, window, cx| {
+            app.receive_options(
+                0,
+                token,
+                Ok(json!({"revision":"ready","groups":[
+                    {"kind":"effort","disabled":false,"choices":[
+                        {"name":"High","selected":true,"pending":false}
+                    ]}
+                ]})),
+                window,
+                cx,
+            );
+        });
+        h.draw();
+        assert!(bounds("composer-model-effort").is_ok());
+        assert!(bounds("live-effort-row").is_ok());
+    }
+}
+
+#[test]
 fn native_startup_shows_draft_effort_before_opening_the_model_picker() {
     use super::host::{Host, Request};
     use serde_json::json;
@@ -1106,6 +1150,46 @@ fn native_startup_shows_draft_effort_before_opening_the_model_picker() {
                 }
             ))
         );
+
+        h.update(|app, _, cx| app.preview_agent("antigravity".into(), cx));
+        let preview = std::iter::from_fn(|| requests.try_recv().ok())
+            .find_map(|line| match line.request {
+                Request::CheckAgent {
+                    preview: true,
+                    token,
+                    ..
+                } => Some(token),
+                _ => None,
+            })
+            .unwrap();
+        let mut agent = json!({"id":"antigravity","name":"Google Antigravity","state":"unchecked",
+            "modes":[],"model":"cached","models":[{"id":"cached","name":"Cached"}]});
+        for refreshed in [false, true] {
+            if refreshed {
+                agent["models"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"id":"fresh","name":"Fresh"}));
+            }
+            h.update(|app, window, cx| {
+                app.fixture_update(
+                    json!({"op":"agent","id":app.active,"token":preview,"agent":agent}),
+                    window,
+                    cx,
+                );
+                assert_eq!(app.sessions[app.active].draft_effort(), Some("High"));
+            });
+            h.draw();
+            assert!(bounds("picker-first").is_ok());
+            assert_eq!(bounds("picker-second").is_ok(), refreshed);
+        }
+        let second = bounds("picker-second").unwrap().center();
+        h.window.simulate_mouse_move(second);
+        h.window.simulate_click(second, MouseButton::Left);
+        assert!(std::iter::from_fn(|| requests.try_recv().ok()).any(|line| matches!(
+            line.request,
+            Request::CheckAgent {accept:Some(token),model:Some(model),..} if token == preview && model == "fresh"
+        )));
     }
 }
 

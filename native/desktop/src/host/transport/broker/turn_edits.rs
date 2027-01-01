@@ -4,11 +4,19 @@ use kettu_host_core::desktop::management::turn::{Writer, edits};
 
 mod options;
 mod queue;
+pub(super) use options::draft_effort;
 use queue::Held;
+
+#[derive(PartialEq, Eq, Hash)]
+enum MenuTarget {
+    Session,
+    Draft,
+    Preview,
+}
 
 #[derive(Default)]
 pub(super) struct State {
-    menus: HashMap<(usize, bool), (String, Value)>,
+    menus: HashMap<(usize, MenuTarget), (String, Value)>,
     pub(super) selections: HashMap<String, Value>,
     held: HashMap<String, Held>,
     previews: edits::undo::Previews,

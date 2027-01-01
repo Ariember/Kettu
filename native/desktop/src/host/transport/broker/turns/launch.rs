@@ -259,10 +259,7 @@ impl Local {
             model = Some(format!("kettu-provider:{id}/{name}"));
         }
         let mode = choice(selection, "mode", mode.as_deref())?;
-        let effort = selection["draftEffort"]
-            .as_str()
-            .filter(|_| selection["draftModel"] == json!(model))
-            .map(str::to_owned);
+        let effort = turn_edits::draft_effort(profile, selection, model.as_deref())?;
         let existing = match worktree {
             Some(CreateWorktree::Existing { path }) => {
                 if project.is_empty() {

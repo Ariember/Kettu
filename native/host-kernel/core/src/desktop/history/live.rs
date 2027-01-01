@@ -30,6 +30,8 @@ pub struct Projection {
     epoch: u32,
     base: usize,
     more: bool,
+    model: Option<String>,
+    effort: Option<String>,
     task_plan: Option<Value>,
     queue: Vec<Value>,
     index_by_id: HashMap<String, usize>,
@@ -143,6 +145,8 @@ impl Projection {
             epoch,
             base,
             more,
+            model: None,
+            effort: None,
             task_plan: None,
             queue: Vec::new(),
             index_by_id: HashMap::new(),
@@ -151,6 +155,15 @@ impl Projection {
             has_turn_end: false,
             last_running: None,
             last_status: None,
+        }
+    }
+
+    pub fn set_model(&mut self, model: Option<&str>, effort: Option<&str>) {
+        if self.model.as_deref() != model {
+            self.model = model.map(str::to_owned);
+        }
+        if self.effort.as_deref() != effort {
+            self.effort = effort.map(str::to_owned);
         }
     }
 
@@ -944,6 +957,12 @@ impl Projection {
             frame.insert("append".to_owned(), app);
         }
         let mut info = json!({ "status": status });
+        if let Some(model) = &self.model {
+            info["model"] = Value::String(model.clone());
+        }
+        if let Some(effort) = &self.effort {
+            info["effort"] = Value::String(effort.clone());
+        }
         if let Some(plan) = &self.task_plan {
             info["taskPlan"] = plan.clone();
         }

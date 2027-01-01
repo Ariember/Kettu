@@ -144,6 +144,9 @@ impl Active {
         resume: &Resume,
         responses: &Sender<Event>,
     ) -> ResultOf<()> {
+        // Usage events can resolve the model, and finish commits queued changes.
+        self.projection
+            .set_model(self.writer.model.as_deref(), self.writer.effort.as_deref());
         if let Some(frame) = self.projection.apply(entries, running).map_err(committed)? {
             self.length = frame["from"].as_u64().ok_or("snapshot_failed")? as usize
                 + frame["messages"].as_array().ok_or("snapshot_failed")?.len();

@@ -67,6 +67,7 @@ pub(crate) struct ConfigOption {
 pub(crate) struct CachedAgentOptions {
     pub(crate) config: Vec<ConfigOption>,
     pub(crate) levels: HashMap<String, ConfigOption>,
+    no_levels: HashSet<String>,
     pub(crate) remembered: HashMap<String, String>,
     pub(crate) defaults: Option<HashMap<String, HashMap<String, String>>>,
     pub(crate) provisional: bool,
@@ -632,6 +633,14 @@ fn parse_agent_options_file(root: &Value) -> Option<HashMap<String, CachedAgentO
                 }
             }
         }
+        let no_levels = entry
+            .get("noLevels")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
         let mut remembered = HashMap::new();
         if let Some(raw_rem) = entry.get("remembered").and_then(Value::as_object) {
             for (k, v) in raw_rem {
@@ -685,6 +694,7 @@ fn parse_agent_options_file(root: &Value) -> Option<HashMap<String, CachedAgentO
             CachedAgentOptions {
                 config,
                 levels,
+                no_levels,
                 remembered,
                 defaults,
                 provisional,
@@ -828,7 +838,7 @@ pub(crate) fn project_live_models_for_project(
             custom_model_start: None,
         };
     };
-    project_models_from_config(
+    let mut models = project_models_from_config(
         agent_id,
         &entry.config,
         Some(&entry.remembered),
@@ -837,7 +847,25 @@ pub(crate) fn project_live_models_for_project(
         official_disabled,
         custom_models,
         project_key,
-    )
+    );
+    // A saved thread can name a model without an explicit reasoning level.
+    // Only expose the model's own default, never a different session's pick.
+    if !entry.provisional {
+        for model in &mut models.choices {
+            let Some(id) = model["id"].as_str() else {
+                continue;
+            };
+            if !entry.no_levels.contains(id)
+                && let Some(level) = entry.levels.get(id)
+                && level.category == "thought_level"
+                && let Some(selected) = level.choices.iter().find(|c| c.value == level.value)
+                && let Some(name) = safe_text(&selected.name, 80)
+            {
+                model["defaultEffort"] = Value::String(name);
+            }
+        }
+    }
+    models
 }
 
 /// Projects model choices and selected value directly from a `ConfigOption` slice (live or cached).

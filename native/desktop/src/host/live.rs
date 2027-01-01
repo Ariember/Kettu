@@ -67,6 +67,7 @@ pub(crate) struct ModelOrigin {
 pub(crate) struct Choice {
     #[serde(default)]
     pub origin: Option<ModelOrigin>,
+    pub default_effort: Option<String>,
     pub id: String,
     pub name: String,
     #[serde(default)]

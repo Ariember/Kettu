@@ -194,6 +194,7 @@ struct Local {
     wake: background::Deadlines,
     last_zone_check: Instant,
     agents: Option<Value>,
+    agent_checks: HashMap<(String, String), Value>,
     preview: Option<selection::Preview>,
     draft_agents: HashMap<usize, Value>,
     lengths: HashMap<usize, usize>,
@@ -288,6 +289,7 @@ impl Local {
             wake,
             last_zone_check: Instant::now(),
             agents: None,
+            agent_checks: HashMap::new(),
             preview: None,
             draft_agents: HashMap::new(),
             lengths: HashMap::new(),
@@ -614,7 +616,8 @@ impl Local {
             }
             Request::CheckAgent { token, .. } => {
                 match self.select_agent(path, resume, workspace, command) {
-                    Ok(agent) => agent,
+                    Ok(Some(agent)) => agent,
+                    Ok(None) => return Ok(Vec::new()),
                     Err(error) => {
                         json!({"v":VERSION,"op":"failure","action":"checkagent","id":id,"token":token,"error":error})
                     }
@@ -643,6 +646,7 @@ enum Next {
     McpLogin(Box<mcp_oauth::Progress>),
     McpWorker(usize, u32, Box<ResultOf<services::McpCompletion>>),
     Scan(usize, u32, ResultOf<Value>),
+    AgentCheck((String, String), ResultOf<Value>),
     Tool(tools::Call),
     Cli(listeners::cli::Call),
     Webhook(webhooks::Call),
@@ -959,6 +963,7 @@ fn serve_profile(
                         && !services.turns.busy()
                         && !services.cli.busy()
                         && services.ssh_check.is_none()
+                        && services.agent_checks.is_empty()
                         && !services.hosts.as_ref().is_some_and(|hosts| hosts.checking)
                         && !services.cloud.busy()
                         && !services.board.busy()
@@ -1061,6 +1066,10 @@ fn serve_profile(
                         }
                         Next::Scan(id, token, result) => {
                             services.finish_scan(id, token, result, responses)?;
+                            continue;
+                        }
+                        Next::AgentCheck(key, result) => {
+                            services.finish_agent_check(&mut resume, key, result, responses)?;
                             continue;
                         }
                         Next::Preview(done) => {

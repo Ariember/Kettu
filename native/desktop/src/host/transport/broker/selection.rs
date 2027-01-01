@@ -31,13 +31,98 @@ impl Preview {
 }
 
 impl Local {
+    // A preview may be revisited while its CLI is still starting. Share the
+    // read for that exact agent and project, but only answer the latest token.
+    fn start_agent_check(
+        &mut self,
+        path: &Path,
+        agent: &str,
+        project: &str,
+        request: &Value,
+    ) -> ResultOf<()> {
+        let key = (agent.to_owned(), project.to_owned());
+        if let Some(waiting) = self.agent_checks.get_mut(&key) {
+            waiting.clone_from(request);
+            return Ok(());
+        }
+        // Limit concurrent CLI startups when moving quickly across the rail.
+        if self.agent_checks.len() >= 4 {
+            return Err("session_busy");
+        }
+        let profile = path.to_owned();
+        let settings = self.registered_agents();
+        let wake = self.turns.wake.clone();
+        let target = key.clone();
+        thread::Builder::new()
+            .name("agent-models".into())
+            .spawn(move || {
+                let result = std::panic::catch_unwind(|| {
+                    agents::refresh(
+                        &profile,
+                        &settings,
+                        &target.0,
+                        (!target.1.is_empty()).then(|| Path::new(&target.1)),
+                    )
+                })
+                .unwrap_or(Err("request_failed"));
+                let _ = wake.send_blocking(Next::AgentCheck(target, result));
+            })
+            .map_err(|_| "request_failed")?;
+        self.agent_checks.insert(key, request.clone());
+        Ok(())
+    }
+
+    pub(super) fn finish_agent_check(
+        &mut self,
+        resume: &mut Resume,
+        key: (String, String),
+        result: ResultOf<Value>,
+        responses: &Sender<Event>,
+    ) -> ResultOf<()> {
+        let Some(request) = self.agent_checks.remove(&key) else {
+            return Ok(());
+        };
+        let Some(preview) = self
+            .preview
+            .as_mut()
+            .filter(|p| p.request == request && resume.preview.as_ref() == Some(&request))
+        else {
+            return Ok(());
+        };
+        let id = &request["id"];
+        let token = &request["token"];
+        let frame = match result {
+            Ok(mut agent) => {
+                for field in ["draftModel", "draftEffort"] {
+                    if let Some(value) = preview.agent.get(field) {
+                        agent[field] = value.clone();
+                    }
+                }
+                if agent == preview.agent {
+                    return Ok(());
+                }
+                preview.agent = agent;
+                json!({"v":VERSION,"op":"agent","id":id,"token":token,"agent":preview.agent})
+            }
+            Err(error) => {
+                self.preview = None;
+                resume.preview = None;
+                json!({"v":VERSION,"op":"failure","action":"checkagent","id":id,"token":token,"error":error})
+            }
+        };
+        emit(
+            responses,
+            serde_json::from_value(frame).map_err(|_| "snapshot_failed")?,
+        )
+    }
+
     pub(super) fn select_agent(
         &mut self,
         path: &Path,
         resume: &mut Resume,
         workspace: &mut Workspace,
         command: &CommandLine,
-    ) -> ResultOf<Value> {
+    ) -> ResultOf<Option<Value>> {
         let Request::CheckAgent {
             agent,
             token,
@@ -73,6 +158,9 @@ impl Local {
             .and_then(|agents| agents.iter().find(|a| a["id"] == *agent))
             .ok_or("agent_unavailable")?;
         let mut request = serde_json::to_value(command).map_err(|_| "invalid_request")?;
+        let refresh = *preview
+            && (matches!(agent.split('~').next(), Some("codex" | "antigravity"))
+                || cached["models"].as_array().is_none_or(Vec::is_empty));
         let selection = if let Some(accepted) = accept {
             let restored;
             let choice = if let Some(choice) = self.preview.as_ref() {
@@ -93,28 +181,35 @@ impl Local {
             object.remove("accept");
             object.remove("model");
             chosen
-        } else if *preview
-            && (matches!(agent.split('~').next(), Some("codex" | "antigravity"))
-                || cached["models"].as_array().is_none_or(Vec::is_empty))
-        {
-            agents::refresh(
-                path,
-                &self.registered_agents(),
-                agent,
-                (!project.is_empty()).then(|| Path::new(project)),
-            )?
         } else if cached["state"] == "available" || cached["state"] == "unchecked" {
             cached.clone()
+        } else if refresh {
+            // Retry a failed installation or login check without exposing stale choices.
+            Value::Null
         } else {
             return Err("agent_unavailable");
         };
 
         if *preview {
+            let empty = selection["models"].as_array().is_none_or(Vec::is_empty);
+            if refresh && let Err(error) = self.start_agent_check(path, agent, project, &request) {
+                if empty {
+                    return Err(error);
+                }
+                eprintln!("Could not start a model refresh ({error}). Keeping cached choices.");
+            }
             resume.preview = Some(request.clone());
             self.preview = Some(Preview {
                 request,
-                agent: selection.clone(),
+                agent: if empty {
+                    Value::Null
+                } else {
+                    selection.clone()
+                },
             });
+            if empty {
+                return Ok(None);
+            }
         } else {
             if resume
                 .preview
@@ -129,13 +224,136 @@ impl Local {
             workspace.bind(id, None);
             resume.rows.insert(id.to_string(), request);
         }
-        Ok(json!({"v":VERSION,"op":"agent","id":id,"token":token,"agent":selection}))
+        Ok(Some(
+            json!({"v":VERSION,"op":"agent","id":id,"token":token,"agent":selection}),
+        ))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_preview_is_selectable_while_the_project_check_is_pending() {
+        let root = tempfile::tempdir().unwrap();
+        let path = resolve_profile(Some(root.path()), false).unwrap();
+        let _lock = ProfileLock::acquire(&path).unwrap();
+        let mut local = Local::load(Target::Live { zh: false }, &path).unwrap();
+        let mut resume = Resume::new(None);
+        let (responses, events) = async_channel::unbounded();
+        let mut workspace = Workspace::new(&responses, Workspace::terminals(&responses));
+        let cached = json!({"id":"antigravity","name":"Antigravity","state":"unchecked",
+            "models":[{"id":"one","name":"One"}],"model":"one","modes":[]});
+        local.agents = Some(json!({"agents":[cached]}));
+        let key = ("antigravity".to_owned(), String::new());
+        let request = |token, accept: Option<u32>, model: Option<&str>| CommandLine {
+            v: VERSION,
+            id: 1,
+            request: Request::CheckAgent {
+                token,
+                project: String::new(),
+                agent: key.0.clone(),
+                preview: accept.is_none(),
+                accept,
+                model: model.map(str::to_owned),
+            },
+        };
+        // Hold the worker result until after the cached reply. No CLI runs in this test.
+        local.agent_checks.insert(key.clone(), Value::Null);
+        for token in [2, 3] {
+            let start = Instant::now();
+            let reply = local
+                .select_agent(
+                    &path,
+                    &mut resume,
+                    &mut workspace,
+                    &request(token, None, None),
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(reply["agent"], cached);
+            assert_eq!(reply["token"], token);
+            assert_eq!(local.agent_checks.len(), 1);
+            eprintln!(
+                "Cached preview before CLI completion: {:?}",
+                start.elapsed()
+            );
+        }
+        let mut refreshed = cached.clone();
+        refreshed["models"][0] = json!({"id":"two","name":"Two"});
+        refreshed["model"] = json!("two");
+        local
+            .finish_agent_check(&mut resume, key.clone(), Ok(refreshed), &responses)
+            .unwrap();
+        let Update::Agent { token, agent, .. } = events.try_recv().unwrap().unwrap().update else {
+            panic!("missing refresh")
+        };
+        assert_eq!(token, 3);
+        assert_eq!(agent.model.as_deref(), Some("two"));
+        assert_eq!(
+            local.select_agent(
+                &path,
+                &mut resume,
+                &mut workspace,
+                &request(4, Some(3), Some("one"))
+            ),
+            Err("agent_unavailable")
+        );
+
+        // A removed CLI must still report its failure asynchronously. Accepting
+        // a visible choice first makes that reply stale for the preview.
+        local.raw["agentOverrides"]["antigravity"]["uninstalled"] = json!(true);
+        local
+            .select_agent(&path, &mut resume, &mut workspace, &request(5, None, None))
+            .unwrap();
+        let accepted = local
+            .select_agent(
+                &path,
+                &mut resume,
+                &mut workspace,
+                &request(6, Some(5), Some("one")),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(accepted["agent"]["model"], "one");
+        let (_tx, requests) = bounded(1);
+        let Next::AgentCheck(target, result) = next_command(
+            &requests,
+            &local.turns.pending,
+            None,
+            Some(now_ms() + 5000),
+            None,
+            None,
+        )
+        .unwrap() else {
+            panic!("missing agent check")
+        };
+        assert_eq!(target, key);
+        assert_eq!(result, Err("agent_unavailable"));
+        local
+            .finish_agent_check(&mut resume, target, result, &responses)
+            .unwrap();
+        assert!(events.is_empty());
+        assert_eq!(local.draft_agents[&1]["model"], "one");
+
+        local.agents.as_mut().unwrap()["agents"][0]["models"] = json!([]);
+        local.agent_checks.insert(key.clone(), Value::Null);
+        assert!(
+            local
+                .select_agent(&path, &mut resume, &mut workspace, &request(7, None, None))
+                .unwrap()
+                .is_none()
+        );
+        local
+            .finish_agent_check(&mut resume, key.clone(), Err("auth_required"), &responses)
+            .unwrap();
+        let Update::Failure(failure) = events.try_recv().unwrap().unwrap().update else {
+            panic!("missing preview failure")
+        };
+        assert_eq!(failure.code(), "auth_required");
+        assert!(resume.preview.is_none());
+    }
 
     #[test]
     fn accepting_a_preview_requires_the_original_model_and_row() {

@@ -853,6 +853,19 @@ mod tests {
                             }
                         ],
                         "remembered": { "model": "gpt-6-sol" },
+                        "levels": {
+                            "gpt-6-sol": {
+                                "id":"effort","category":"thought_level","name":"Effort",
+                                "type":"select","value":"medium",
+                                "choices":[{"value":"medium","name":"Medium"}]
+                            },
+                            "my-relay-model": {
+                                "id":"effort","category":"thought_level","name":"Effort",
+                                "type":"select","value":"high",
+                                "choices":[{"value":"high","name":"High"}]
+                            }
+                        },
+                        "noLevels": ["my-relay-model"],
                         "pinned": ["gpt-6-sol"]
                     },
                     "antigravity": {
@@ -902,6 +915,8 @@ mod tests {
         let codex_models = codex["models"].as_array().unwrap();
         assert_eq!(codex_models.len(), 2);
         assert_eq!(codex_models[0]["id"], "gpt-6-sol");
+        assert_eq!(codex_models[0]["defaultEffort"], "Medium");
+        assert!(codex_models[1].get("defaultEffort").is_none());
         assert_eq!(codex_models[1]["id"], "my-relay-model");
         assert_eq!(codex_models[1]["name"], "Custom/my-relay-model");
         assert_eq!(codex["mode"], "workspace-write");

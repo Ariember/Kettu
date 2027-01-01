@@ -37,9 +37,26 @@ fn groups(selection: &Value, controls: &Value, cache: &Value, draft: bool) -> Re
         let stored = option(&controls["config"])?;
         let cached = option(&cache["config"])?;
         let level = if kind == "effort" {
-            selection["levels"]
-                .get(model)
-                .or_else(|| cache["levels"].get(model))
+            let live = selection["levels"].get(model);
+            if live.is_none()
+                && cache["noLevels"]
+                    .as_array()
+                    .is_some_and(|ids| ids.iter().any(|id| id == model))
+            {
+                continue;
+            }
+            let level = live.or_else(|| cache["levels"].get(model));
+            if draft
+                && level.is_none()
+                && cache["config"].as_array().is_some_and(|options| {
+                    options.iter().any(|o| {
+                        o["category"] == "model" && o["type"] == "select" && o["value"] != model
+                    })
+                })
+            {
+                continue;
+            }
+            level
         } else {
             None
         };
@@ -53,11 +70,36 @@ fn groups(selection: &Value, controls: &Value, cache: &Value, draft: bool) -> Re
             .unwrap_or(&stored["choices"]);
         let choices = source.as_array().or_else(|| source["choices"].as_array());
         let Some(choices) = choices else { continue };
-        let value = controls[kind]
-            .as_str()
-            .or_else(|| selection[kind].as_str())
-            .or_else(|| level.and_then(|v| v["value"].as_str()))
-            .or_else(|| cached["value"].as_str());
+        let locked = stored["locked"] == true
+            || cached["locked"] == true
+            || level.is_some_and(|v| v["locked"] == true);
+        let value = if draft {
+            // A per-model map, even an empty one, supersedes the old global pick.
+            let remembered = if let Some(saved) = cache.get("rememberedEfforts") {
+                saved[model].as_str()
+            } else {
+                level
+                    .and_then(|v| v["id"].as_str())
+                    .or_else(|| cached["id"].as_str())
+                    .and_then(|id| cache["remembered"][id].as_str())
+            };
+            let offered = |v: &&str| choices.iter().any(|c| c["value"] == *v || c["id"] == *v);
+            let initial = level.unwrap_or(&cached)["value"].as_str().filter(|_| {
+                cache["provisional"] != true || selection["levels"].get(model).is_some()
+            });
+            controls["effort"]
+                .as_str()
+                .filter(|_| !locked)
+                .filter(offered)
+                .or_else(|| remembered.filter(|_| !locked).filter(offered))
+                .or(initial)
+        } else {
+            controls[kind]
+                .as_str()
+                .or_else(|| selection[kind].as_str())
+                .or_else(|| level.and_then(|v| v["value"].as_str()))
+                .or_else(|| cached["value"].as_str())
+        };
         let pending = controls["pending"][kind].as_str();
         let mut seen = HashSet::new();
         let mut items = Vec::new();
@@ -95,7 +137,6 @@ fn groups(selection: &Value, controls: &Value, cache: &Value, draft: bool) -> Re
         if items.is_empty() {
             continue;
         }
-        let locked = stored["locked"] == true || cached["locked"] == true;
         let disabled = locked
             || (controls["running"] == true
                 && (stored["idleOnly"] == true || cached["idleOnly"] == true))
@@ -103,6 +144,39 @@ fn groups(selection: &Value, controls: &Value, cache: &Value, draft: bool) -> Re
         out.push(json!({"kind":kind,"disabled":disabled,"locked":locked,"choices":items}));
     }
     Ok(out)
+}
+
+fn draft_controls(selection: &Value, model: &Value) -> Value {
+    let mut state = json!({"agent":selection["id"],"model":model});
+    if selection["draftModel"] == *model {
+        state["effort"] = selection["draftEffort"].clone();
+    }
+    state
+}
+
+pub(in super::super) fn draft_effort(
+    profile: &Path,
+    selection: &Value,
+    model: Option<&str>,
+) -> ResultOf<Option<String>> {
+    let cache = edits::cached_options(
+        profile,
+        selection["id"].as_str().ok_or("agent_unavailable")?,
+    )?;
+    let controls = draft_controls(selection, &json!(model));
+    let groups = groups(selection, &controls, &cache, true)?;
+    let selected = groups
+        .iter()
+        .find(|g| g["kind"] == "effort")
+        .and_then(|g| g["choices"].as_array())
+        .and_then(|items| items.iter().find(|item| item["selected"] == true))
+        .and_then(|item| item["id"].as_str());
+    if let Some(picked) = controls["effort"].as_str()
+        && selected != Some(picked)
+    {
+        return Err("conflict");
+    }
+    Ok(selected.map(str::to_owned))
 }
 
 fn menu(groups: &[Value], revision: &str) -> Value {
@@ -157,11 +231,7 @@ impl Local {
             if data.get("model").is_some() && !model.as_str().is_some_and(safe) {
                 return Err("invalid_request");
             }
-            let mut state = json!({"agent":selection["id"],"model":model});
-            if selection["draftModel"] == *model {
-                state["effort"] = selection["draftEffort"].clone();
-            }
-            (selection.clone(), state)
+            (selection.clone(), draft_controls(selection, model))
         } else {
             let session = resume.bound(id).ok_or("invalid_session_id")?;
             let epoch = uint(&data["epoch"])?;
@@ -195,6 +265,17 @@ impl Local {
         let cache =
             edits::cached_options(path, controls["agent"].as_str().ok_or("agent_unavailable")?)?;
         let current = groups(&selection, &controls, &cache, draft)?;
+        // Reading a preview must not invalidate the composer's draft menu.
+        let menu_key = (
+            id,
+            if !draft {
+                MenuTarget::Session
+            } else if data.get("preview").is_some() {
+                MenuTarget::Preview
+            } else {
+                MenuTarget::Draft
+            },
+        );
         let scope = json!([
             row,
             data["preview"],
@@ -207,7 +288,7 @@ impl Local {
             let revision = handle()?;
             self.turn_edits
                 .menus
-                .insert((id, draft), (revision.clone(), scope));
+                .insert(menu_key, (revision.clone(), scope));
             return Ok(menu(&current, &revision));
         }
         let kind = match data.get("kind") {
@@ -232,7 +313,7 @@ impl Local {
         if !self
             .turn_edits
             .menus
-            .get(&(id, draft))
+            .get(&menu_key)
             .is_some_and(|(rev, key)| rev == revision && *key == scope)
         {
             return Err("conflict");
@@ -254,7 +335,7 @@ impl Local {
         {
             return Err("conflict");
         }
-        self.turn_edits.menus.remove(&(id, draft));
+        self.turn_edits.menus.remove(&menu_key);
         if draft {
             let target = if data.get("preview").is_some() {
                 &mut self.preview.as_mut().ok_or("agent_unavailable")?.agent
@@ -267,7 +348,7 @@ impl Local {
             let updated = groups(&selection, &controls, &cache, true)?;
             let revision = handle()?;
             self.turn_edits.menus.insert(
-                (id, draft),
+                menu_key,
                 (
                     revision.clone(),
                     json!([row, data["preview"], controls["model"], null, null, updated]),
@@ -291,6 +372,117 @@ impl Local {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn draft_effort_matches_the_menu_on_first_send_without_a_manual_pick() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("state")).unwrap();
+        let file = root.path().join("state/agent-options.json");
+        let mut selection = json!({"id":"codex","model":"astra"});
+        let mut cache = json!({
+            "config":[{"category":"model","type":"select","value":"other"}],
+            "levels":{"astra":{"id":"effort","value":"medium","choices":[
+                {"value":"medium","name":"Medium"},{"value":"high","name":"High"}
+            ]}},
+            "remembered":{"effort":"high"}
+        });
+        let check = |selection: &Value, cache: &Value, expected: Option<&str>| {
+            std::fs::write(
+                &file,
+                json!({"version":1,"agents":{"codex":cache}}).to_string(),
+            )
+            .unwrap();
+            let controls = draft_controls(selection, &json!("astra"));
+            let menu = groups(selection, &controls, cache, true).unwrap();
+            let chosen = menu
+                .iter()
+                .flat_map(|group| group["choices"].as_array().unwrap())
+                .find(|item| item["selected"] == true);
+            assert_eq!(chosen.and_then(|item| item["id"].as_str()), expected);
+            assert_eq!(
+                draft_effort(root.path(), selection, Some("astra"))
+                    .unwrap()
+                    .as_deref(),
+                expected
+            );
+        };
+        check(&selection, &cache, Some("high"));
+        cache["rememberedEfforts"] = json!({"other":"high"});
+        check(&selection, &cache, Some("medium"));
+        cache["rememberedEfforts"]["astra"] = json!("unsupported");
+        check(&selection, &cache, Some("medium"));
+        cache["rememberedEfforts"]["astra"] = json!("high");
+        check(&selection, &cache, Some("high"));
+        selection["draftModel"] = json!("astra");
+        selection["draftEffort"] = json!("medium");
+        check(&selection, &cache, Some("medium"));
+        selection["draftModel"] = json!("other");
+        check(&selection, &cache, Some("high"));
+        cache["noLevels"] = json!(["astra"]);
+        check(&selection, &cache, None);
+        selection["draftModel"] = json!("astra");
+        assert_eq!(
+            draft_effort(root.path(), &selection, Some("astra")),
+            Err("conflict")
+        );
+    }
+
+    #[test]
+    fn previewing_another_agent_keeps_the_draft_effort_editable() {
+        let root = tempfile::tempdir().unwrap();
+        let path = resolve_profile(Some(root.path()), false).unwrap();
+        let _lock = ProfileLock::acquire(&path).unwrap();
+        let mut local = Local::load(Target::Live { zh: false }, &path).unwrap();
+        let mut resume = Resume::new(None);
+        let (responses, _events) = async_channel::unbounded();
+        resume
+            .rows
+            .insert("0".into(), json!({"op":"checkagent","agent":"codex"}));
+        local.draft_agents.insert(
+            0,
+            json!({
+                "id":"codex","model":"astra","levels":{"astra":{"value":"medium","choices":[
+                    {"value":"medium","name":"Medium"},{"value":"high","name":"High"}
+                ]}}
+            }),
+        );
+        let draft = local
+            .options(&path, &resume, 0, &json!({"action":"draft"}), &responses)
+            .unwrap();
+        assert_eq!(draft["groups"][0]["choices"][0]["selected"], true);
+        local.preview = Some(selection::Preview {
+            request: json!({"id":0,"token":2}),
+            agent: json!({"id":"antigravity"}),
+        });
+        local
+            .options(
+                &path,
+                &resume,
+                0,
+                &json!({"action":"draft","preview":2}),
+                &responses,
+            )
+            .unwrap();
+        let updated = local
+            .options(
+                &path,
+                &resume,
+                0,
+                &json!({
+                    "action":"setDraft","kind":"effort","revision":draft["revision"],"index":1
+                }),
+                &responses,
+            )
+            .unwrap();
+        assert_eq!(updated["groups"][0]["choices"][1]["selected"], true);
+        assert_eq!(
+            draft_effort(&path, &local.draft_agents[&0], Some("astra"))
+                .unwrap()
+                .as_deref(),
+            Some("high")
+        );
+    }
+
     #[test]
     fn menu_omits_option_ids_and_marks_pending_and_locked() {
         let selection = json!({"models":[{"id":"hidden-id","name":"Name"}],"levels":{"hidden-id":{"choices":[{"value":"high","name":"High"}]}}});
