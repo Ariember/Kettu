@@ -639,8 +639,12 @@ export class SessionLifecycle {
       parentId: parent?.id ?? null,
       parentHandle: parent?.handle ?? null,
       openedAt: value.openedAt,
-      provider, projectPath, options,
-      commandCount: 0, commands: null, notices: [],
+      provider,
+      projectPath,
+      options,
+      commandCount: 0,
+      commands: null,
+      notices: [],
     }
   }
 
@@ -650,9 +654,16 @@ export class SessionLifecycle {
 
   nativeOptions(target: PreparedCreateMatch): NativePreparation | undefined {
     const held = this.held
-    if (!held?.native || target.worktree || target.role || target.provider !== undefined ||
-        target.agentId !== held.agentId || target.projectPath !== held.projectPath ||
-        (target.parentId ?? null) !== held.parentId) return
+    if (
+      !held?.native ||
+      target.worktree ||
+      target.role ||
+      target.provider !== undefined ||
+      target.agentId !== held.agentId ||
+      target.projectPath !== held.projectPath ||
+      (target.parentId ?? null) !== held.parentId
+    )
+      return
     return held.native
   }
 
@@ -896,7 +907,9 @@ export class SessionLifecycle {
           )
             throw new PreviewError('conflict')
           const previousDifferent =
-            this.held && !this.held.native && this.held.sessionId !== summary.id ? this.held.sessionId : null
+            this.held && !this.held.native && this.held.sessionId !== summary.id
+              ? this.held.sessionId
+              : null
           const next = this.buildHeld(summary, validatedProject, parentId, parentHandle)
           this.held = next
           if (previousDifferent) {

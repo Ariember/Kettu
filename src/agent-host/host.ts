@@ -315,10 +315,7 @@ import { extractUsedSkillNamesFromEntry } from '@shared/skill-usage'
 import { CommandsService } from './commands/service'
 import { RolesService } from './roles/service'
 import { PublishDrafts } from './marketplace/publish-drafts'
-import {
-  inspectGithubToAdd,
-  inspectLocalPath,
-} from './marketplace/inspect'
+import { inspectGithubToAdd, inspectLocalPath } from './marketplace/inspect'
 import { GithubPublish } from './marketplace/github-publish'
 import { PublishStaging } from './marketplace/publish-staging'
 import { MarketCallError, MarketTools } from './marketplace/publish-tools'

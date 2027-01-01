@@ -572,7 +572,7 @@ export class MarketNativeExtensions {
     return this.native
   }
 
-  private projectSettings(_platform: Platform): WireNativeExtSettings | null {
+  private projectSettings(): WireNativeExtSettings | null {
     if (!this.settings) return null
     try {
       const snap = this.settings.snapshot()
@@ -621,15 +621,13 @@ export class MarketNativeExtensions {
       arch,
       nativePlugins,
       nativePluginsError,
-      settings: this.projectSettings(platform),
+      settings: this.projectSettings(),
     }
   }
 
   private async loadDetail(pluginId: NativePluginId) {
     const native = this.requireNative()
     const locale = this.ctx.locale()
-    const info = native.nativeHostInfo()
-    const platform = toPlatform(info.platform)
     const raw = await native.getNativePlugin(pluginId)
     if (!raw) {
       return {
@@ -637,7 +635,7 @@ export class MarketNativeExtensions {
         pluginId,
         missing: true,
         plugin: null,
-        settings: this.projectSettings(platform),
+        settings: this.projectSettings(),
       }
     }
     const plugin = projectNativePlugin(raw, locale)
@@ -646,7 +644,7 @@ export class MarketNativeExtensions {
       pluginId,
       missing: false,
       plugin,
-      settings: this.projectSettings(platform),
+      settings: this.projectSettings(),
     }
   }
 
@@ -786,11 +784,10 @@ export class MarketNativeExtensions {
           if (req.islandStyle !== undefined) notificationsPatch.islandStyle = req.islandStyle
           await this.settings.applyExternalPatch({ notifications: notificationsPatch })
           native.notifyIslandSettingsChanged()
-          const platform = toPlatform(native.nativeHostInfo().platform)
           return {
             action: 'nativeext.updateSettings',
             pluginId: req.pluginId,
-            settings: this.projectSettings(platform),
+            settings: this.projectSettings(),
           }
         }
       }

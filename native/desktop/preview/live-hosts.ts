@@ -1256,11 +1256,7 @@ export class HostsService {
     if (this.closed || this.starting !== null || this.inFlightOps > 0) {
       return false
     }
-    if (
-      this.activePairing !== null ||
-      this.redeeming !== null ||
-      this.activeConnectAll !== null
-    ) {
+    if (this.activePairing !== null || this.redeeming !== null || this.activeConnectAll !== null) {
       return false
     }
     if (this.wsl.snapshotAdds().length > 0) {

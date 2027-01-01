@@ -1,13 +1,7 @@
 // The pages of the sidebar and the order the user gave them.
 
 /** The pages with a place of their own in the default order, top to bottom. */
-export const SIDEBAR_PAGES = [
-  'overview',
-  'artifacts',
-  'routines',
-  'marketplace',
-  'usage',
-] as const
+export const SIDEBAR_PAGES = ['overview', 'artifacts', 'routines', 'marketplace', 'usage'] as const
 export type OwnSidebarPage = (typeof SIDEBAR_PAGES)[number]
 export type SidebarPage = OwnSidebarPage
 

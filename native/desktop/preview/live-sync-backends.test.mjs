@@ -168,7 +168,9 @@ export async function verifyBackendPicker({ root, cipher }) {
     assert.ok(!raw.includes(sample) && !raw.includes(key))
   }
   // A retired backend is still wrapped in an account-bound grant.
-  const digest = createHash('sha256').update(JSON.stringify(['sync-storage', owner])).digest('hex')
+  const digest = createHash('sha256')
+    .update(JSON.stringify(['sync-storage', owner]))
+    .digest('hex')
   const legacyFile = path.join(folder, 'backend-' + digest + '.json')
   assert.ok(files.includes(path.basename(legacyFile)))
   const legacyCiphertext = (

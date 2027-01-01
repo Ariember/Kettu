@@ -31,7 +31,8 @@ type Summary = ReturnType<typeof liveSummary> & {
   autoArchived?: true
 }
 type CacheSource = Parameters<typeof projectLiveSummaryCache>[0]
-type PreparedSource = PreparedCreateSource & Pick<SessionLifecycle, 'preparedCommands' | 'nativeOptions' | 'sleepNative'>
+type PreparedSource = PreparedCreateSource &
+  Pick<SessionLifecycle, 'preparedCommands' | 'nativeOptions' | 'sleepNative'>
 
 interface Entry {
   summary: Summary

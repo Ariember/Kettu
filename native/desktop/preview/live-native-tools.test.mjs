@@ -5,7 +5,6 @@ import assert from 'node:assert/strict'
 import console from 'node:console'
 import http from 'node:http'
 import net from 'node:net'
-import path from 'node:path'
 import { PassThrough } from 'node:stream'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
@@ -55,7 +54,10 @@ function openNdjsonReader(stream) {
     next(timeoutMs = 5000) {
       if (frames.length > 0) return Promise.resolve(frames.shift())
       return new Promise((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error('Timed out waiting for NDJSON frame')), timeoutMs)
+        const timer = setTimeout(
+          () => reject(new Error('Timed out waiting for NDJSON frame')),
+          timeoutMs,
+        )
         waiters.push((frame) => {
           clearTimeout(timer)
           resolve(frame)
@@ -278,7 +280,10 @@ async function verifyHttpAndDynamicTools(mod) {
         listed.tools.map((t) => t.name),
         ['set_plan', 'read_artifact'],
       )
-      assert.deepEqual(listed.tools[0].inputSchema, builtinToolCatalog().get('set_plan').inputSchema)
+      assert.deepEqual(
+        listed.tools[0].inputSchema,
+        builtinToolCatalog().get('set_plan').inputSchema,
+      )
 
       // Valid call forwards validated arguments to Rust and returns Rust's structured result.
       onToolCall = (call) => {
@@ -311,7 +316,9 @@ async function verifyHttpAndDynamicTools(mod) {
       await assert.rejects(() =>
         client.callTool({ name: 'set_plan', arguments: { steps: [], unexpected: true } }),
       )
-      await assert.rejects(() => client.callTool({ name: 'delete_artifact', arguments: { id: 'a' } }))
+      await assert.rejects(() =>
+        client.callTool({ name: 'delete_artifact', arguments: { id: 'a' } }),
+      )
       assert.equal(emitted.filter((f) => f.op === 'toolCall').length, callsBefore)
 
       // Malformed Rust toolResult fails closed (never returns false success).
@@ -415,7 +422,11 @@ async function verifyGatewayAndBridgeUpgrade(mod) {
     assert.equal(mcpServer.command, '/bin/kettu-mcp-bridge')
     assert.deepEqual(mcpServer.args, ['mcp', 'connect', 'kettu'])
     assert.equal(mcpServer.secret, true)
-    assert.ok(mcpServer.env.some((e) => e.name === 'KETTU_MCP_URL' && e.value === `http://127.0.0.1:${endpoint.port}`))
+    assert.ok(
+      mcpServer.env.some(
+        (e) => e.name === 'KETTU_MCP_URL' && e.value === `http://127.0.0.1:${endpoint.port}`,
+      ),
+    )
     assert.ok(mcpServer.env.some((e) => e.name === 'KETTU_MCP_TOKEN' && e.value === TEST_TOKEN))
 
     // Upgrade to /bridge/kettu over raw TCP socket (same wire protocol as kettu-mcp-bridge).

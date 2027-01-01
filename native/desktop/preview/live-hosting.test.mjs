@@ -3373,16 +3373,12 @@ async function verifyDesktopHandoffAndSleep(deps, root, cleanups) {
       },
     }))
     const ctrl = { applies: [], stops: 0, current: null }
-    const service = new HostingService(
-      createCtx(explicitProfile, []),
-      createFakeAgentHost().host,
-      {
-        settings,
-        cipher: makeTestCipher(),
-        createListener: createMockListenerFactory(ctrl),
-        pickPort: () => 59992,
-      },
-    )
+    const service = new HostingService(createCtx(explicitProfile, []), createFakeAgentHost().host, {
+      settings,
+      cipher: makeTestCipher(),
+      createListener: createMockListenerFactory(ctrl),
+      pickPort: () => 59992,
+    })
     cleanups.push(() => service.close())
     await service.resume(54322)
     const snap = await service.handle(0, 1, { action: 'status' })
@@ -3391,7 +3387,11 @@ async function verifyDesktopHandoffAndSleep(deps, root, cleanups) {
     assert.equal(settings.snapshot().remote.direct.port, 55111)
     const reloaded = new LiveSettings(explicitProfile, 'en')
     await reloaded.load()
-    assert.equal(reloaded.snapshot().remote.direct.port, 55111, 'persisted port must not change on mismatch')
+    assert.equal(
+      reloaded.snapshot().remote.direct.port,
+      55111,
+      'persisted port must not change on mismatch',
+    )
     await service.close()
   }
 

@@ -7704,7 +7704,8 @@ function waitDataLaneWelcome(
  * `sh.kettu.remote-desktop` blocks `community-relay` and `main-relay` (`'no-community'`) while
  * allowing `lan-direct`, `direct`, `ssh`, `p2p`, `own-relay`, and paid `official-relay`.
  */
-export function dataLaneRelayPolicy(_target: LaneTarget): DataLaneRelayPolicy {
+export function dataLaneRelayPolicy(target: LaneTarget): DataLaneRelayPolicy {
+  void target
   return 'any'
 }
 

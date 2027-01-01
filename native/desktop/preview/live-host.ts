@@ -160,7 +160,8 @@ export async function startLiveHost(): Promise<void> {
       if (stopped) break
       seen++
       lastRequest = performance.now()
-      if (loopback && line.startsWith('{"op":"localSocket",')) acceptLoopback(line, owner.acceptSocket)
+      if (loopback && line.startsWith('{"op":"localSocket",'))
+        acceptLoopback(line, owner.acceptSocket)
       else client.processLine(line)
     }
   } catch (error) {
@@ -168,7 +169,11 @@ export async function startLiveHost(): Promise<void> {
       failed = true
       const busy = error instanceof Error && 'code' in error && error.code === 'profile_busy'
       const invalid = error instanceof RangeError && error.message === 'Invalid request size'
-      write({ v: 1, op: 'error', error: invalid ? 'invalid_request' : busy ? 'profile_busy' : 'host_start_failed' })
+      write({
+        v: 1,
+        op: 'error',
+        error: invalid ? 'invalid_request' : busy ? 'profile_busy' : 'host_start_failed',
+      })
     }
   } finally {
     stopped = true

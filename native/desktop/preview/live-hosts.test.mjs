@@ -4175,10 +4175,12 @@ export async function verifyLiveHosts(HostsService, pairingLink, initialPart) {
       generation: 3,
     })
     assert.equal(h1.hubStartCount, 0)
-    assert.deepEqual(
-      assertNoSecrets(h1.svc.sleepDesktopState()),
-      { revision: 4, shown: [HOST_A], disconnected: [HOST_A], generation: 3 },
-    )
+    assert.deepEqual(assertNoSecrets(h1.svc.sleepDesktopState()), {
+      revision: 4,
+      shown: [HOST_A],
+      disconnected: [HOST_A],
+      generation: 3,
+    })
     assert.throws(
       () =>
         h1.svc.restoreDesktopState({
@@ -4530,7 +4532,14 @@ export async function verifyHostsDesktopHandoff({ parseResume, LiveClient, Remot
     // Lazily invoking hosts list creates HostsService with restored revision, passes disconnected
     // IDs to HostClient before start(), and increments revision monotonically to 7.
     client.processLine(
-      JSON.stringify({ v: 1, op: 'service', service: 'hosts', id: 0, token: 1, data: { action: 'list' } }),
+      JSON.stringify({
+        v: 1,
+        op: 'service',
+        service: 'hosts',
+        id: 0,
+        token: 1,
+        data: { action: 'list' },
+      }),
     )
     await client.drain()
     assert.equal(clientCreated, 1)
@@ -4567,7 +4576,14 @@ export async function verifyHostsDesktopHandoff({ parseResume, LiveClient, Remot
     livePort.close()
     fakeHostClient.setList([fakeHostClient.list()[0]])
     client.processLine(
-      JSON.stringify({ v: 1, op: 'service', service: 'hosts', id: 0, token: 2, data: { action: 'list' } }),
+      JSON.stringify({
+        v: 1,
+        op: 'service',
+        service: 'hosts',
+        id: 0,
+        token: 2,
+        data: { action: 'list' },
+      }),
     )
     await client.drain()
     const parkedAfterUse = client.sleepState()
@@ -4576,7 +4592,11 @@ export async function verifyHostsDesktopHandoff({ parseResume, LiveClient, Remot
     const directories = frames.filter((f) => f.op === 'service' && f.service === 'hosts')
     assert.deepEqual(
       directories.map((f) => [f.token, f.data.revision]),
-      [[1, 7], [0, 8], [2, 9]],
+      [
+        [1, 7],
+        [0, 8],
+        [2, 9],
+      ],
     )
     assert.deepEqual(assertNoSecrets(parkedAfterUse.hosts), {
       revision: 9,
@@ -4626,9 +4646,7 @@ if (import.meta.main) {
       const { RemoteHub } = await load('live-remote-hub.ts')
       await verifyHostsDesktopHandoff({ parseResume, LiveClient, RemoteHub })
     },
-    prebuiltKernel
-      ? { define: { __KETTU_KERNEL_FILE__: JSON.stringify(prebuiltKernel) } }
-      : {},
+    prebuiltKernel ? { define: { __KETTU_KERNEL_FILE__: JSON.stringify(prebuiltKernel) } } : {},
   )
   console.log('Live hosts checks passed.')
 }

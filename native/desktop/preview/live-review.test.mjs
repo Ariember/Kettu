@@ -2,9 +2,6 @@
 import assert from 'node:assert/strict'
 import console from 'node:console'
 import { createHash } from 'node:crypto'
-import { mkdtemp, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import path from 'node:path'
 
 const SECRET = 'sk-review-canary-998877665544'
 const ABS_PATH = 'C:\\Users\\Alice\\PrivateRepo\\secret-project'
@@ -24,11 +21,7 @@ function makePortError(PortRequestError, error) {
   return err
 }
 
-export async function verifyLiveReview(
-  ReviewService,
-  projectReviewEntry,
-  PortRequestError,
-) {
+export async function verifyLiveReview(ReviewService, projectReviewEntry, PortRequestError) {
   // 1. Ordinary thread entries must never be claimed by review projection.
   assert.equal(
     projectReviewEntry({ kind: 'user', id: 'u-1', content: [{ type: 'text', text: 'hi' }] }),

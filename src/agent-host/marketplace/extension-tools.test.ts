@@ -1137,7 +1137,6 @@ describe('ExtensionTools: switch_extension & Undo staleness', () => {
         { kind: 'skill_agents', skillId: baseSkill.id, from: ['claude-code'], to: ['pi'] },
       ])
     }
-
   })
 
   it.each(['full', 'auto'] as const)(

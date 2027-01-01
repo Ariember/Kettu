@@ -360,11 +360,7 @@ export async function readWorkflowsDir(
 }
 
 /** The files whose contents sync takes from the stores that hold them, which cannot tell. */
-const SYNCED_FILES = new Set([
-  'settings.json',
-  'ssh-servers.json',
-  'published-artifacts.json',
-])
+const SYNCED_FILES = new Set(['settings.json', 'ssh-servers.json', 'published-artifacts.json'])
 
 export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
   private readonly commandsDir: string

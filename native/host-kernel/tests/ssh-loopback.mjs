@@ -2,6 +2,8 @@
 import { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createConnection } from 'node:net'
+import process from 'node:process'
+import { setTimeout } from 'node:timers'
 import ssh2 from 'ssh2'
 
 const { Server, utils } = ssh2

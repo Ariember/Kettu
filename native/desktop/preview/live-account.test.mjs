@@ -1294,10 +1294,22 @@ export async function verifyColdToNodeAccountHandoff(AccountService, LiveConfigS
               return null
             },
             async put() {
-              return { ok: true, etag: 'e1', revision: 1, updatedAt: Date.now(), vaultGeneration: 1 }
+              return {
+                ok: true,
+                etag: 'e1',
+                revision: 1,
+                updatedAt: Date.now(),
+                vaultGeneration: 1,
+              }
             },
             async delete() {
-              return { ok: true, etag: 'e2', revision: 2, updatedAt: Date.now(), vaultGeneration: 1 }
+              return {
+                ok: true,
+                etag: 'e2',
+                revision: 2,
+                updatedAt: Date.now(),
+                vaultGeneration: 1,
+              }
             },
             async reset() {
               throw new Error('unexpected reset')
@@ -1547,10 +1559,10 @@ export async function verifyColdToNodeAccountHandoff(AccountService, LiveConfigS
     for (const listener of cloudChangeListeners) listener(false)
     cloud = true
     for (const listener of cloudChangeListeners) listener(true)
-    await assert.rejects(
-      svc.handle(1, 14, { action: 'syncNow', confirmed: true, revision: 7 }),
-      { name: 'PreviewError', code: 'conflict' },
-    )
+    await assert.rejects(svc.handle(1, 14, { action: 'syncNow', confirmed: true, revision: 7 }), {
+      name: 'PreviewError',
+      code: 'conflict',
+    })
     const freshStatus = verifyPublic(await svc.handle(1, 15, { action: 'syncStatus' }))
     assert.ok(freshStatus.revision > 7, 'monotonic revision floor must survive invalidation')
     await svc.close()

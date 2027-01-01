@@ -737,9 +737,9 @@ describe('DirectListener desktop socket handoff', () => {
         direct.acceptDesktopSocket({} as unknown as Socket, '203.0.113.1', '127.0.0.1', 51000),
       ).toBe(false)
       const beforeStart = await makePair()
-      expect(direct.acceptDesktopSocket(beforeStart.handed, '203.0.113.1', '127.0.0.1', 51000)).toBe(
-        false,
-      )
+      expect(
+        direct.acceptDesktopSocket(beforeStart.handed, '203.0.113.1', '127.0.0.1', 51000),
+      ).toBe(false)
       expect(beforeStart.handed.destroyed).toBe(true)
 
       await direct.apply({
@@ -759,9 +759,9 @@ describe('DirectListener desktop socket handoff', () => {
         configurable: true,
         get: () => '203.0.113.9',
       })
-      expect(direct.acceptDesktopSocket(nonLoopRemote.handed, '203.0.113.1', '127.0.0.1', port)).toBe(
-        false,
-      )
+      expect(
+        direct.acceptDesktopSocket(nonLoopRemote.handed, '203.0.113.1', '127.0.0.1', port),
+      ).toBe(false)
       expect(nonLoopRemote.handed.destroyed).toBe(true)
 
       const nonLoopLocal = await makePair()
@@ -769,9 +769,9 @@ describe('DirectListener desktop socket handoff', () => {
         configurable: true,
         get: () => '192.168.1.5',
       })
-      expect(direct.acceptDesktopSocket(nonLoopLocal.handed, '203.0.113.1', '127.0.0.1', port)).toBe(
-        false,
-      )
+      expect(
+        direct.acceptDesktopSocket(nonLoopLocal.handed, '203.0.113.1', '127.0.0.1', port),
+      ).toBe(false)
       expect(nonLoopLocal.handed.destroyed).toBe(true)
 
       // Rejects invalid peer/local IP arguments, family mismatch, bad port, and unbound scoped local.
@@ -866,7 +866,12 @@ describe('DirectListener desktop socket handoff', () => {
 
       const mappedPub = await makePair()
       expect(
-        direct.acceptDesktopSocket(mappedPub.handed, '::ffff:203.0.113.6', '::ffff:127.0.0.1', port),
+        direct.acceptDesktopSocket(
+          mappedPub.handed,
+          '::ffff:203.0.113.6',
+          '::ffff:127.0.0.1',
+          port,
+        ),
       ).toBe(true)
       mappedPub.broker.write(Buffer.from([0x00, 0x02, 0xcc, 0xdd]))
       await expect.poll(() => accepted.length).toBe(2)

@@ -267,10 +267,7 @@ export function deriveMarketplaceUpdateSummary(
     byKind.workflows.attention
 
   const updateCount =
-    byKind.plugins.updates +
-    byKind.skills.updates +
-    byKind.mcp.updates +
-    byKind.workflows.updates
+    byKind.plugins.updates + byKind.skills.updates + byKind.mcp.updates + byKind.workflows.updates
 
   const readyUpdateCount = updateCount
 

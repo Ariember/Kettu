@@ -1538,14 +1538,24 @@ export async function verifySessionsServiceDirectly(SessionDirectory, SessionsSe
   const held = await run({ action: 'prepare', agentId: 'codex', projectPath }, 0)
   assert.equal(held.reused, true)
   assert.equal(held.prepared.commandsHandle, draft.commandsHandle)
-  assert.equal(service.claimPreparedForCreate({agentId: 'codex', projectPath}), null)
-  await run({ action: 'setPreparedOption', preparedHandle: draft.preparedHandle,
-    optionId: 'model', value: 'chosen' }, 0)
+  assert.equal(service.claimPreparedForCreate({ agentId: 'codex', projectPath }), null)
+  await run(
+    {
+      action: 'setPreparedOption',
+      preparedHandle: draft.preparedHandle,
+      optionId: 'model',
+      value: 'chosen',
+    },
+    0,
+  )
   const source = directory.preparedSource()
-  assert.equal(source.nativeOptions({ agentId: 'codex', projectPath }).optionOverrides.model, 'chosen')
+  assert.equal(
+    source.nativeOptions({ agentId: 'codex', projectPath }).optionOverrides.model,
+    'chosen',
+  )
   assert.equal(source.nativeOptions({ agentId: 'codex', projectPath: null }), undefined)
   assert.equal(source.sleepNative().options[0].value, 'chosen')
-  await service.settlePreparedAfterCreate({agentId:'codex', projectPath}, 'newly-created', null)
+  await service.settlePreparedAfterCreate({ agentId: 'codex', projectPath }, 'newly-created', null)
   assert.equal(source.sleepNative(), undefined)
   assert.equal(calls.length, beforeResume)
   const prep = await run({ action: 'prepare', agentId: 'codex', projectPath }, 0)

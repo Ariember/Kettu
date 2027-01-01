@@ -57,10 +57,7 @@ const DISPLAY_ORDER: readonly StorageCategoryId[] = [
 ]
 
 export type WireStorageDisabledReason =
-  | 'no_process_log_dir'
-  | 'no_updater_owner'
-  | 'no_online_index_rebuild'
-  | 'protected_history'
+  'no_process_log_dir' | 'no_updater_owner' | 'no_online_index_rebuild' | 'protected_history'
 
 export type WireStorageCleanErrorCode = 'permission_denied' | 'busy' | 'cleanup_failed'
 

@@ -61,7 +61,11 @@ import { INBOX_TOOLS } from '../../../src/agent-host/inbox/tools'
 import { EXTENSION_TOOLS } from '../../../src/agent-host/marketplace/extension-tools'
 import { MCP_TOOLS } from '../../../src/agent-host/marketplace/mcp-tools'
 import { MARKET_TOOLS } from '../../../src/agent-host/marketplace/publish-tools'
-import { LIST_SKILLS, SKILL_TOOLS, skillRoute } from '../../../src/agent-host/marketplace/skill-tools'
+import {
+  LIST_SKILLS,
+  SKILL_TOOLS,
+  skillRoute,
+} from '../../../src/agent-host/marketplace/skill-tools'
 import {
   isGeminiSchemaClient,
   toGeminiCompatibleInputSchema,
@@ -219,12 +223,7 @@ export type GrantGate =
 export type RuntimeProtectionScope = 'always' | 'bot_session' | 'workflow_step'
 
 export type ToolRoleScope =
-  | 'bot'
-  | 'memory'
-  | 'none'
-  | 'session'
-  | 'workflow_ordinary'
-  | 'workflow_step'
+  'bot' | 'memory' | 'none' | 'session' | 'workflow_ordinary' | 'workflow_step'
 
 export interface ToolGrantPolicy {
   group: KettuBuiltinGroup
@@ -490,7 +489,10 @@ const SESSION_ROLE_CASES: ReadonlyArray<
   ['default_unscoped', { origin: null, isDerived: false }],
   ['derived_leaf', { origin: 'task', isDerived: true }],
   ['derived_user', { origin: 'user', isDerived: true }],
-  ['routine_no_subsessions', { origin: 'routine', isDerived: false, routineAllowSubsessions: false }],
+  [
+    'routine_no_subsessions',
+    { origin: 'routine', isDerived: false, routineAllowSubsessions: false },
+  ],
   [
     'routine_with_subsessions',
     { origin: 'routine', isDerived: false, routineAllowSubsessions: true, isBotRoutine: false },
@@ -673,10 +675,10 @@ function normalizeTool(tool: Tool): CatalogTool {
   if (tool.title !== undefined) out.title = tool.title
   if (tool.description !== undefined) out.description = tool.description
   if (tool.outputSchema !== undefined) {
-    out.outputSchema = normalizeJsonValue(
-      tool.outputSchema,
-      `${tool.name}.outputSchema`,
-    ) as Record<string, unknown>
+    out.outputSchema = normalizeJsonValue(tool.outputSchema, `${tool.name}.outputSchema`) as Record<
+      string,
+      unknown
+    >
   }
   if (tool.annotations !== undefined) {
     out.annotations = normalizeJsonValue(tool.annotations, `${tool.name}.annotations`) as Record<
@@ -728,9 +730,7 @@ function extractTieredGatewayTemplate(): { prefix: string; suffix: string } {
   return { prefix: parts[0]!, suffix: parts[1]! }
 }
 
-function extractGuideTopicDescriptions(
-  partTopics: readonly PartTopic[],
-): Record<string, string> {
+function extractGuideTopicDescriptions(partTopics: readonly PartTopic[]): Record<string, string> {
   const partSet = new Set<string>(partTopics)
   const nonPartTopics = GUIDE_TOPICS.filter((topic) => !partSet.has(topic))
   const entries: [string, string][] = []

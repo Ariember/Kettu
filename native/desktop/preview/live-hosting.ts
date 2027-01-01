@@ -1475,7 +1475,7 @@ export class HostingService {
     }
   }
 
-  private attachNativeSync(_active: ActiveHosting, _boundPort: number | null): void {}
+  private attachNativeSync(): void {}
 
   private syncNativeAttachment(active: ActiveHosting): void {
     if (this.closed || this.active !== active) {
@@ -1492,7 +1492,7 @@ export class HostingService {
       return
     }
     this.unbindNativeSync(active)
-    this.attachNativeSync(active, directPort)
+    this.attachNativeSync()
   }
 
   private async teardownActive(

@@ -185,9 +185,7 @@ describe('skills in a .zip', () => {
     )
     const many = await zip('many.zip', {
       'SKILL.md': md('a'),
-      ...Object.fromEntries(
-        Array.from({ length: ARCHIVE_MAX_FILES }, (_, i) => [`f/${i}`, 'x']),
-      ),
+      ...Object.fromEntries(Array.from({ length: ARCHIVE_MAX_FILES }, (_, i) => [`f/${i}`, 'x'])),
     })
     const outside = await zip('outside.zip', { 'SKILL.md': md('a'), 'xx/escape.txt': 'boom' })
     await renameEntry(outside, 'xx/escape.txt', '../escape.txt')

@@ -7,11 +7,7 @@ import {
   isFileAccessReopenItem,
   type FileAccessStatus,
 } from '@shared/file-access'
-import type {
-  HostToMain,
-  SettingsCallAnswer,
-  SettingsSnapshot,
-} from '@shared/host-control'
+import type { HostToMain, SettingsCallAnswer, SettingsSnapshot } from '@shared/host-control'
 import { validateSettingsPatch } from '../../../src/host-services/settings-schema'
 import { DEFAULT_SETTINGS, type SettingsFile } from '@shared/settings'
 import type { AgentHost } from '../../../src/agent-host/host'

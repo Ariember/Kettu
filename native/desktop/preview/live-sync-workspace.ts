@@ -89,14 +89,7 @@ function selectedScopes(choices: CollectionChoices): Set<Scope> {
 // accepted as a Bot, or one file be overwritten using another item's approval.
 function matchesRecord(domain: ConfigSyncDomain, key: string, value: unknown): boolean {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false
-  const {
-    kind,
-    id,
-    layer,
-    botId,
-    projectKey,
-    key: project,
-  } = value as Record<string, unknown>
+  const { kind, id, layer, botId, projectKey, key: project } = value as Record<string, unknown>
   const named = typeof id === 'string' && !!id
   switch (domain) {
     case 'optional':
