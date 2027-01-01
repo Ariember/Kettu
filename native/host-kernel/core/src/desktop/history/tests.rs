@@ -232,6 +232,31 @@ fn ktgz_encode(json: &str) -> String {
 }
 
 #[test]
+fn unicode_tool_titles_preserve_mcp_classification() {
+    for title in [
+        "\u{67e5}\u{770b} README.md",
+        "Run a\u{1f600}",
+        "mcp_",
+        "MCP_x y",
+    ] {
+        assert_eq!(mcp_display("execute", title, None), None);
+    }
+    for title in ["Run MCP_example", "mcp_\u{67e5}\u{770b}"] {
+        assert_eq!(mcp_display("execute", title, None), Some(json!({})));
+    }
+}
+
+#[test]
+fn unicode_model_names_do_not_imply_a_known_cache_provider() {
+    for agent in ["claude-code", "gemini"] {
+        assert_eq!(
+            provider_for_cache_no_account(agent, Some("local/\u{4e2d}\u{6587}\u{6a21}\u{578b}")),
+            None
+        );
+    }
+}
+
+#[test]
 fn replays_idle_session_with_tools_diffs_usage_and_side_frame() {
     let tmp = TempProfile::new("basic");
     let child_record = json!({
@@ -306,7 +331,7 @@ fn replays_idle_session_with_tools_diffs_usage_and_side_frame() {
                 "kind": "tool",
                 "id": "e:2",
                 "toolKind": "edit",
-                "title": "Edit src/lib.rs",
+                "title": "\u{7f16}\u{8f91} src/lib.rs",
                 "status": "completed",
                 "locations": [{ "path": "src\\lib.rs", "line": 1 }],
                 "content": [{
@@ -450,6 +475,8 @@ fn replays_idle_session_with_tools_diffs_usage_and_side_frame() {
     assert!(msgs[1].get("info").is_none());
 
     assert_eq!(msgs[2]["kind"], "tool");
+    assert_eq!(msgs[2]["title"], "\u{7f16}\u{8f91} src/lib.rs");
+    assert!(msgs[2]["info"].get("mcpDisplay").is_none());
     assert_eq!(msgs[2]["info"]["path"], "src/lib.rs");
     assert_eq!(msgs[2]["info"]["changes"][0]["additions"], 1);
     assert_eq!(msgs[2]["info"]["changes"][0]["deletions"], 1);

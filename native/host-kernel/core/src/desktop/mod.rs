@@ -49,6 +49,11 @@ pub mod worktrees;
 use rusqlite::{Connection, OpenFlags};
 use std::path::Path;
 
+fn strip_prefix_ignore_ascii_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let (head, tail) = text.split_at_checked(prefix.len())?;
+    head.eq_ignore_ascii_case(prefix).then_some(tail)
+}
+
 // The bridge and remote desktop installers share a single plugin registry.
 static PLUGIN_REGISTRY: std::sync::Mutex<()> = std::sync::Mutex::new(());
 

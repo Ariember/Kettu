@@ -31,6 +31,7 @@ pub(crate) fn session_write_guard() -> Result<std::sync::MutexGuard<'static, ()>
     WRITER.lock().map_err(|_| "request_failed")
 }
 
+use super::strip_prefix_ignore_ascii_case;
 use crate::desktop::agents::catalog::{harness_of, is_agent_id};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
@@ -2855,11 +2856,9 @@ fn strip_model_provider(model: &str) -> &str {
 }
 
 fn is_gpt55_or_later(model: &str) -> bool {
-    let rest = strip_model_provider(model);
-    if rest.len() < 5 || !rest[..4].eq_ignore_ascii_case("gpt-") {
+    let Some(after) = strip_prefix_ignore_ascii_case(strip_model_provider(model), "gpt-") else {
         return false;
-    }
-    let after = &rest[4..];
+    };
     let major_end = after.bytes().take_while(|b| b.is_ascii_digit()).count();
     if major_end == 0 {
         return false;
@@ -2886,8 +2885,7 @@ fn is_gpt55_or_later(model: &str) -> bool {
 }
 
 fn is_claude_model(model: &str) -> bool {
-    let rest = strip_model_provider(model);
-    rest.len() >= 7 && rest[..7].eq_ignore_ascii_case("claude-")
+    strip_prefix_ignore_ascii_case(strip_model_provider(model), "claude-").is_some()
 }
 
 fn is_claude_code_alias(model: &str) -> bool {
@@ -2913,8 +2911,7 @@ fn is_claude_code_alias(model: &str) -> bool {
 }
 
 fn is_gemini_model(model: &str) -> bool {
-    let rest = strip_model_provider(model);
-    rest.len() >= 7 && rest[..7].eq_ignore_ascii_case("gemini-")
+    strip_prefix_ignore_ascii_case(strip_model_provider(model), "gemini-").is_some()
 }
 
 fn is_gemini_cli_alias(model: &str) -> bool {
@@ -2925,8 +2922,7 @@ fn is_gemini_cli_alias(model: &str) -> bool {
     {
         return true;
     }
-    if model.len() > 12 && model[..12].eq_ignore_ascii_case("auto-gemini-") {
-        let suffix = &model[12..];
+    if let Some(suffix) = strip_prefix_ignore_ascii_case(model, "auto-gemini-") {
         return !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit() || b == b'.');
     }
     false
@@ -3349,8 +3345,8 @@ fn is_reserved_codex_title(raw: &str) -> bool {
 
 fn strip_windows_prefix(value: &str) -> String {
     let slashed = value.replace('/', "\\");
-    if slashed.len() >= 8 && slashed[..8].eq_ignore_ascii_case(r"\\?\UNC\") {
-        format!(r"\\{}", &slashed[8..])
+    if let Some(unc) = strip_prefix_ignore_ascii_case(&slashed, r"\\?\UNC\") {
+        format!(r"\\{unc}")
     } else if let Some(rest) = slashed.strip_prefix(r"\\?\") {
         rest.to_owned()
     } else {
@@ -3690,6 +3686,25 @@ mod tests {
             "description": null,
             "branch": null
         })
+    }
+
+    #[test]
+    fn unicode_project_paths_keep_their_windows_identity() {
+        let path = "E:\\\u{9879}\u{76ee}";
+        assert_eq!(
+            path_key(path, true),
+            path_key(&format!(r"\\?\{path}"), true)
+        );
+        assert_eq!(path_key(path, true), "e:\\\u{9879}\u{76ee}");
+    }
+
+    #[test]
+    fn unicode_model_names_do_not_match_ascii_prefixes() {
+        let model = "\u{4e2d}\u{6587}\u{6a21}\u{578b}1";
+        assert_eq!(provider_of("claude-code", Some(model)), None);
+        assert_eq!(provider_of("gemini", Some(model)), None);
+        assert_eq!(provider_of("gemini", Some(&format!("a{model}"))), None);
+        assert_eq!(documented_ttl("openai", Some(model)), Some(5 * MINUTE_MS));
     }
 
     #[test]

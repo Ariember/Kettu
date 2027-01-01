@@ -23,6 +23,7 @@ use std::path::{Component, Path};
 use std::time::Duration;
 
 use super::entries::read_column;
+use super::strip_prefix_ignore_ascii_case;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -3061,9 +3062,8 @@ fn is_agy_any_mcp_title(title: &str) -> bool {
     let trimmed = trim_js(title);
     let bare = strip_run_prefix(trimmed).unwrap_or(trimmed);
     bare.eq_ignore_ascii_case("call_mcp_tool")
-        || (bare.len() > 4
-            && bare[..4].eq_ignore_ascii_case("mcp_")
-            && !bare.chars().any(is_js_whitespace))
+        || strip_prefix_ignore_ascii_case(bare, "mcp_")
+            .is_some_and(|name| !name.is_empty() && !name.chars().any(is_js_whitespace))
 }
 
 fn kettu_gateway_call_of(
@@ -4473,11 +4473,7 @@ fn is_gpt55_or_later(model: &str) -> bool {
         Some(idx) => &model[idx + 1..],
         None => model,
     };
-    let Some(rest) = tail
-        .get(..4)
-        .filter(|p| p.eq_ignore_ascii_case("gpt-"))
-        .map(|_| &tail[4..])
-    else {
+    let Some(rest) = strip_prefix_ignore_ascii_case(tail, "gpt-") else {
         return false;
     };
     let major_end = rest.bytes().take_while(u8::is_ascii_digit).count();
@@ -4511,7 +4507,7 @@ fn is_claude_model(model: &str) -> bool {
         Some(idx) => &model[idx + 1..],
         None => model,
     };
-    tail.len() >= 7 && tail[..7].eq_ignore_ascii_case("claude-")
+    strip_prefix_ignore_ascii_case(tail, "claude-").is_some()
 }
 
 fn is_claude_code_alias(model: &str) -> bool {
@@ -4537,7 +4533,7 @@ fn is_gemini_model(model: &str) -> bool {
         Some(idx) => &model[idx + 1..],
         None => model,
     };
-    tail.len() >= 7 && tail[..7].eq_ignore_ascii_case("gemini-")
+    strip_prefix_ignore_ascii_case(tail, "gemini-").is_some()
 }
 
 fn is_gemini_cli_alias(model: &str) -> bool {
@@ -4548,11 +4544,7 @@ fn is_gemini_cli_alias(model: &str) -> bool {
     {
         return true;
     }
-    if let Some(rest) = model
-        .get(..12)
-        .filter(|p| p.eq_ignore_ascii_case("auto-gemini-"))
-        .map(|_| &model[12..])
-    {
+    if let Some(rest) = strip_prefix_ignore_ascii_case(model, "auto-gemini-") {
         return !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit() || b == b'.');
     }
     false

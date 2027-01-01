@@ -727,17 +727,27 @@ pub(super) fn run(
     responses: &Sender<Event>,
 ) -> ResultOf<()> {
     let path = resolve_profile(profile.as_deref(), cfg!(feature = "bundled-host"))?;
-    let _broker = BrokerLock::acquire(&path)?;
-    let result = serve_profile(target, profile, &path, requests, responses);
-    schedules::clear_runtime_state(&path);
-    kettu_host_core::desktop::jobs::clear_profile_state(&path);
-    account::take_resume(&path);
+    let result = with_broker(&path, || {
+        serve_profile(target, profile, &path, requests, responses)
+    });
     // close() shuts the command channel first and releases blocked event senders.
     // A final summary can race that close after the turn was durably committed.
     match result {
         Err(OUTPUT_CLOSED) if requests.is_closed() => Ok(()),
         result => result,
     }
+}
+
+fn with_broker(path: &Path, serve: impl FnOnce() -> ResultOf<()>) -> ResultOf<()> {
+    let _broker = BrokerLock::acquire(path)?;
+    // Unwind the entire session before cleanup. The transport needs an explicit
+    // failure because background workers can still hold event senders.
+    let result =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(serve)).unwrap_or(Err(DISCONNECTED));
+    schedules::clear_runtime_state(path);
+    kettu_host_core::desktop::jobs::clear_profile_state(path);
+    account::take_resume(path);
+    result
 }
 
 // A request outside the native contract must settle its own UI state. Never
@@ -1584,6 +1594,18 @@ mod tests {
     pub(super) fn finish(connection: Connection) {
         connection.close();
         connection.exited.recv_blocking().unwrap().unwrap();
+    }
+
+    #[test]
+    fn profile_worker_panic_reports_disconnect_and_releases_ownership() {
+        let parent = tempfile::tempdir().unwrap();
+        let path = resolve_profile(Some(parent.path()), false).unwrap();
+        let result = with_broker(&path, || {
+            let _lock = ProfileLock::acquire(&path)?;
+            panic!("failed to restore a session")
+        });
+        assert_eq!(result, Err(DISCONNECTED));
+        finish(cold(parent.path()));
     }
 
     #[test]
