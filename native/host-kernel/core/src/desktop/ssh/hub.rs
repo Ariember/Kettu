@@ -58,6 +58,15 @@ pub struct SshHostHub {
 }
 
 impl SshHostHub {
+    /// Only an authenticated welcome may establish same-account handoff eligibility.
+    pub fn same_account(&self, profile: &std::path::Path, generation: u64) -> bool {
+        use crate::desktop::account::store::{AccountLoadState, read_account_state};
+        let snapshot = self.snapshot();
+        snapshot.state == HubState::Online && generation != 0 && snapshot.generation == generation
+            && snapshot.welcome.and_then(|w| w.account).is_some_and(|id|
+                !id.is_empty() && matches!(read_account_state(profile), AccountLoadState::SignedIn(a) if a.profile.id == id))
+    }
+
     /// Constructs a new hub with zero I/O, thread, or subprocess side effects.
     ///
     /// Performs pure preflight validation and fails closed with [`HubError::UnsupportedCredential`]

@@ -7,6 +7,7 @@ pub mod artifacts;
 pub mod attachments;
 pub mod background;
 pub mod bots;
+pub mod bridge_install;
 pub mod catalog;
 pub mod commands;
 pub mod drafts;
@@ -22,10 +23,12 @@ pub mod memory;
 pub mod migration;
 pub use catalog::management;
 pub mod profile;
+pub mod publishing;
 pub mod runtime;
 pub mod schedules;
 pub mod search;
 pub mod settings;
+pub mod sharing;
 mod shell;
 pub mod ssh;
 pub mod terminal;
@@ -38,6 +41,9 @@ pub mod worktrees;
 
 use rusqlite::{Connection, OpenFlags};
 use std::path::Path;
+
+// The bridge and remote desktop installers share a single plugin registry.
+static PLUGIN_REGISTRY: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 // Even SQLITE_OPEN_READ_ONLY creates WAL and SHM files on a checkpointed
 // database. Only use immutable mode when there is no journal to replay.

@@ -12,6 +12,63 @@ pub struct Target<'a> {
 }
 
 impl Target<'_> {
+    /// Manual handoff is restricted to an explicit user confirmation. MCP
+    /// start_session retains its separate, fixed ask-only policy.
+    #[allow(clippy::too_many_arguments)]
+    pub fn delegate(
+        &self,
+        origin: &str,
+        device: &str,
+        ledger: &Ledger,
+        project: Option<&str>,
+        agent: &str,
+        text: &str,
+        full_access: bool,
+        worktree: bool,
+    ) -> Result<Value, &'static str> {
+        if text.trim().is_empty() || text.contains('\0') || utf16_len(text) > 100_000 {
+            return Err(INVALID_REQUEST);
+        }
+        let projects = self.projects()?;
+        if let Some(path) = project
+            && projects.resolve_active(path, self.platform)?.path != path
+        {
+            return Err(PROJECT_UNAVAILABLE);
+        }
+        if !self.agents()?.is_usable(agent) {
+            return Err(AGENT_UNAVAILABLE);
+        }
+        let pending = ledger.prepare(self.host, origin, device, true, true)?;
+        let mut params = json!({
+            "requestId":generate_uuid_v4()?,"agentId":agent,"projectPath":project,
+            "prompt":[{"type":"text","text":text}],
+            "from":{"sessionId":origin,"hostId":device,"title":"Oinas","report":true},
+            "remoteStartedBy":{"sessionId":origin,"hostId":device}
+        });
+        if full_access {
+            params["permissionMode"] = json!("full-access");
+        }
+        if worktree && project.is_some() {
+            params["worktree"] = json!({"base":"HEAD"});
+        }
+        let created = self.request("sessions.create", params)?;
+        let result = SessionDirectory::default()
+            .track_raw(&created, self.platform)
+            .ok_or(REQUEST_FAILED)?;
+        if result.agent_id != agent
+            || result.origin != "user"
+            || result.archived_at.is_some()
+            || project.map_or(!result.scratch, |p| {
+                !self.platform.same_path(&result.project_path, p)
+            })
+        {
+            return Err(REQUEST_FAILED);
+        }
+        let mut reply = json!({"id":result.id,"title":result.title});
+        ledger.record(pending, &result.id, &mut reply)?;
+        Ok(reply)
+    }
+
     fn check(&self) -> Result<(), &'static str> {
         if self.channel.host_id() != self.host
             || self.generation != self.channel.generation()

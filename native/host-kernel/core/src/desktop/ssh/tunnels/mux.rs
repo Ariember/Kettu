@@ -163,6 +163,8 @@ impl CoreLaneService {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LaneTarget {
     Core(CoreLaneService),
+    DesktopControl,
+    DesktopVideo,
 }
 
 impl LaneTarget {
@@ -177,6 +179,10 @@ impl LaneTarget {
     pub fn to_json(&self) -> Value {
         match self {
             Self::Core(service) => json!({ "kind": "core", "service": service.as_str() }),
+            Self::DesktopControl | Self::DesktopVideo => json!({
+                "kind":"plugin","pluginId":"sh.kettu.remote-desktop",
+                "channel":if matches!(self,Self::DesktopControl) {"rd/control"} else {"rd/video"}
+            }),
         }
     }
 }
