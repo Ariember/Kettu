@@ -112,8 +112,6 @@ describe("the Kettu account with Kettu's services off", () => {
     await expect(account.withAccessToken(call, () => true)).rejects.toBeInstanceOf(NotSignedIn)
     expect(call).not.toHaveBeenCalled()
     await account.check()
-    const upload = { bundle: new Uint8Array(4), description: 'x', version: '1.0.0', platform: 'x' }
-    expect(await account.submitReport(upload)).toEqual({ ok: false, reason: 'signed_out' })
 
     expect(fetch).not.toHaveBeenCalled()
     expect(avatar).not.toHaveBeenCalled()

@@ -24,7 +24,6 @@ type SyncableDomain = ConfigSyncDomain
 /** One item of each domain, whose text is what the computers disagree about. */
 const ITEMS: Record<SyncableDomain, (text: string) => unknown> = {
   settings: (text) => ({ settings: { general: { sessionTitleConstraints: text } } }),
-  themes: (text) => ({ themes: [{ id: 'paper', catalogVersion: text }] }),
   skills: (text) => ({
     skills: {
       custom: [
@@ -93,7 +92,6 @@ const ITEMS: Record<SyncableDomain, (text: string) => unknown> = {
 /** The versions, where the text has to be a valid value. */
 const VERSIONS: Partial<Record<ConfigSyncDomain, [ours: string, theirs: string, before: string]>> =
   {
-    themes: ['1.1.0', '1.2.0', '1.0.0'],
     'client-prefs': ['dark', 'light', 'system'],
   }
 

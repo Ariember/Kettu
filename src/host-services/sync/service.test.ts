@@ -2359,9 +2359,9 @@ describe('ConfigSyncService', () => {
       expect(syncWhilePaused.enabled).toBe(false)
       expect(adapterB.commandsRoles.has('while-paused')).toBe(false)
 
-      const toggledDomainB = await serviceB.setDomainEnabled('themes', false)
+      const toggledDomainB = await serviceB.setDomainEnabled('skills', false)
       expect(toggledDomainB.enabled).toBe(false)
-      expect(toggledDomainB.coreDomains.themes).toBe(false)
+      expect(toggledDomainB.coreDomains.skills).toBe(false)
 
       const recoveryWhilePaused = await serviceB.getRecoveryCode()
       expect(recoveryWhilePaused.recoveryCode).toBe(originalRecovery.recoveryCode)

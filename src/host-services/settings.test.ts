@@ -41,7 +41,6 @@ import {
 } from '@shared/settings'
 import { lockedNow } from '@shared/proxy-text'
 import { asksAlways, CATALOG, coerce, mergePatches, present } from '@shared/settings-catalog'
-import { readThemeMix } from '@shared/theme-mix'
 import enHostsLocale from '@shared/locales/en/hosts.json'
 import zhHostsLocale from '@shared/locales/zh-CN/hosts.json'
 import enSettingsLocale from '@shared/locales/en/settings.json'
@@ -2068,7 +2067,7 @@ describe('the fonts the user picks', () => {
 })
 
 describe('the pages the sidebar lists', () => {
-  const ALL = ['overview', 'artifacts', 'routines', 'marketplace', 'usage', 'remoteDesktop']
+  const ALL = ['overview', 'artifacts', 'routines', 'marketplace', 'usage']
 
   it('shows every page in its default order until the user changes them', async () => {
     const { appearance } = (await SettingsStore.load(dir)).get()
@@ -2077,7 +2076,7 @@ describe('the pages the sidebar lists', () => {
   })
 
   it('keeps a stored order and hidden pages on load', async () => {
-    const order = ['usage', 'marketplace', 'overview', 'routines', 'artifacts', 'remoteDesktop']
+    const order = ['usage', 'marketplace', 'overview', 'routines', 'artifacts']
     await save({ version: 1, appearance: { sidebarOrder: order, sidebarHidden: ['usage'] } })
     const { appearance } = (await SettingsStore.load(dir)).get()
     expect(appearance.sidebarOrder).toEqual(order)
@@ -2162,7 +2161,6 @@ describe('the pages the sidebar lists', () => {
     const { appearance } = (await SettingsStore.load(dir)).get()
     expect(appearance.sidebarOrder).toEqual([
       'usage',
-      'remoteDesktop',
       'overview',
       'artifacts',
       'routines',
@@ -2186,7 +2184,7 @@ describe('the pages the sidebar lists', () => {
   })
 
   it('takes an order of every page once and hidden pages in a change', () => {
-    const order = ['routines', 'overview', 'usage', 'artifacts', 'marketplace', 'remoteDesktop']
+    const order = ['routines', 'overview', 'usage', 'artifacts', 'marketplace']
     expect(
       validateSettingsPatch({ appearance: { sidebarOrder: order, sidebarHidden: ['overview'] } }),
     ).toEqual({ appearance: { sidebarOrder: order, sidebarHidden: ['overview'] } })
@@ -2200,10 +2198,10 @@ describe('the pages the sidebar lists', () => {
 
   it('refuses an order that leaves out, repeats or adds a page', () => {
     for (const bad of [
-      ['overview', 'artifacts', 'routines', 'marketplace', 'usage'],
-      ['overview', 'artifacts', 'routines', 'marketplace', 'usage', 'remoteDesktop', 'usage'],
-      ['overview', 'artifacts', 'routines', 'marketplace', 'usage', 'newSession'],
-      ['overview', 'artifacts', 'routines', 'marketplace', 'usage', 'remoteDesktop', 'later-page'],
+      ['overview', 'artifacts', 'routines', 'marketplace'],
+      ['overview', 'artifacts', 'routines', 'marketplace', 'usage', 'usage'],
+      ['overview', 'artifacts', 'routines', 'marketplace', 'newSession'],
+      ['overview', 'artifacts', 'routines', 'marketplace', 'usage', 'later-page'],
       'overview',
       null,
     ]) {
@@ -6374,49 +6372,6 @@ describe('model menu count removed (#5311)', () => {
     expect('modelMenu' in loaded).toBe(false)
     expect(() => validateSettingsPatch({ modelMenu: { visibleCount: 6 } })).toThrow()
   })
-
-  it('persists and validates appearance.themeMix choices', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'kettu-settings-mix-'))
-    const store = await SettingsStore.load(dir)
-    expect(store.get().appearance.themeMix).toEqual({})
-
-    store.update({
-      appearance: {
-        themeMix: { backgrounds: 'aurora', fileIcons: 'builtin', code: 'theme', appIcon: true },
-      },
-    })
-    expect(store.get().appearance.themeMix).toEqual({
-      backgrounds: 'aurora',
-      fileIcons: 'builtin',
-      code: 'theme',
-      appIcon: true,
-    })
-    expect(readThemeMix(store.get().appearance)).toEqual({
-      backgrounds: 'aurora',
-      fileIcons: 'builtin',
-      sounds: 'theme',
-      code: 'theme',
-      appIcon: true,
-      trayIcon: false,
-      components: {},
-    })
-
-    // Updating themeMix replaces the whole map so clearing a part removes its key.
-    store.update({ appearance: { themeMix: { sounds: 'p0123456789ab--chime' } } })
-    expect(store.get().appearance.themeMix).toEqual({ sounds: 'p0123456789ab--chime' })
-
-    await store.flush()
-    const reloaded = (await SettingsStore.load(dir)).get()
-    expect(reloaded.appearance.themeMix).toEqual({ sounds: 'p0123456789ab--chime' })
-
-    expect(() =>
-      validateSettingsPatch({ appearance: { themeMix: { invalid: 'aurora' } } }),
-    ).toThrow()
-    expect(() =>
-      validateSettingsPatch({ appearance: { themeMix: { backgrounds: '../escape' } } }),
-    ).toThrow()
-    expect(() => validateSettingsPatch({ appearance: { themeMix: { appIcon: 'yes' } } })).toThrow()
-  })
 })
 
 describe('agents.pi.permissionModes setting', () => {
@@ -6723,39 +6678,8 @@ describe('appearance effort picker settings', () => {
   })
 })
 
-describe('Settings › Remote Access Remote Desktop shortcut catalog & locale parity (#5736)', () => {
-  it('lists the switch on macOS and Windows desktops, and lets no agent turn it on', () => {
-    const entry = CATALOG['remote.remote-desktop']
-    expect(entry.section).toBe('remote')
-    expect(entry.row).toBe('remote-desktop')
-    expect(entry.part).toBe('desktop')
-    expect(entry.kind).toBe('info')
-    expect(entry.access).toBeUndefined()
-    expect(entry.patch).toBeUndefined()
-
-    const baseCtx = {
-      cloud: true,
-      agents: [],
-      harnesses: [],
-      modes: {},
-    }
-    expect(present(entry, { ...baseCtx, desktop: true, platform: 'darwin' }, null)).toBe(true)
-    expect(present(entry, { ...baseCtx, desktop: true, platform: 'win32' }, null)).toBe(true)
-    expect(present(entry, { ...baseCtx, desktop: true, platform: 'linux' }, null)).toBe(false)
-    expect(present(entry, { ...baseCtx, desktop: false, platform: 'darwin' }, null)).toBe(false)
-  })
-
-  it('keeps en and zh-CN locale keys aligned for remote.remoteDesktop and mainRelayRestricted errors', () => {
-    // zh-CN omits CLDR `_one` plural keys (Intl.PluralRules('zh-CN') only uses `'other'`).
-    expect(Object.keys(zhSettingsLocale.remote.remoteDesktop).sort()).toEqual(
-      Object.keys(enSettingsLocale.remote.remoteDesktop)
-        .filter((key) => !key.endsWith('_one'))
-        .sort(),
-    )
-    expect(enHostsLocale.remoteDesktop.mainRelayRestricted.length).toBeGreaterThan(0)
-    expect(zhHostsLocale.remoteDesktop.mainRelayRestricted.length).toBeGreaterThan(0)
-    expect(enHostsLocale.remoteDesktop.officialRelayRestricted.length).toBeGreaterThan(0)
-    expect(zhHostsLocale.remoteDesktop.officialRelayRestricted.length).toBeGreaterThan(0)
+describe('Settings › Remote Access relay copy parity (#6501)', () => {
+  it('keeps en and zh-CN locale keys aligned for devices mainRelayRestricted errors', () => {
     expect(enHostsLocale.devices.mainRelayRestricted.length).toBeGreaterThan(0)
     expect(zhHostsLocale.devices.mainRelayRestricted.length).toBeGreaterThan(0)
   })

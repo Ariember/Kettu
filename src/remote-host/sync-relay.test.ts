@@ -172,7 +172,7 @@ describe('在线配置同步对端热推中继 (core:sync notify)', () => {
           updatedAt: 1_760_000_000_000,
         },
         {
-          domain: 'themes',
+          domain: 'skills',
           itemId: 'nord-dark',
           revision: 13,
           deleted: true,

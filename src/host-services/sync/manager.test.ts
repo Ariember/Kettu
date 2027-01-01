@@ -303,7 +303,6 @@ class FakeSyncVaultServer implements SyncStorageBackend {
 /** 模拟一台主机的本地配置状态适配器。 */
 class InMemoryHostAdapter implements LocalSyncAdapter {
   settings: Record<string, unknown> = {}
-  themes = new Map<string, { id: string; catalogVersion: string }>()
   skillRefs = new Map<string, MarketSkill>()
   workflows = new Map<string, { id: string; name: string; content: string }>()
   commandsRoles = new Map<
@@ -333,7 +332,6 @@ class InMemoryHostAdapter implements LocalSyncAdapter {
   async readLocalInput(): Promise<LocalSyncInput> {
     return {
       settings: structuredClone(this.settings),
-      themes: [...this.themes.values()].map((t) => structuredClone(t)),
       skills: {
         refs: [...this.skillRefs.values()].map((s) => structuredClone(s)),
       },
@@ -387,12 +385,7 @@ class InMemoryHostAdapter implements LocalSyncAdapter {
       this.settings = applyPortableSettings(this.settings, batch.settings)
     }
     for (const u of batch.upserts) {
-      if (u.domain === 'themes') {
-        const val = u.value as { kind: string; id: string; catalogVersion?: string }
-        if (val.kind === 'catalog' && val.catalogVersion) {
-          this.themes.set(u.itemId, { id: val.id, catalogVersion: val.catalogVersion })
-        }
-      } else if (u.domain === 'skills') {
+      if (u.domain === 'skills') {
         const val = u.value as { kind: string } & MarketSkill
         if (val.kind === 'ref') {
           this.skillRefs.set(u.itemId, val)
@@ -530,7 +523,6 @@ class InMemoryHostAdapter implements LocalSyncAdapter {
       }
     }
     for (const d of batch.deletes) {
-      if (d.domain === 'themes') this.themes.delete(d.itemId)
       if (d.domain === 'skills') this.skillRefs.delete(d.itemId)
       if (d.domain === 'workflows') this.workflows.delete(d.itemId)
       if (d.domain === 'commands-roles') this.commandsRoles.delete(d.itemId)
@@ -1075,10 +1067,14 @@ describe('ConfigSyncManager end-to-end two-device sync', () => {
     const longSkillLogicalId = `ref:${longGithubSkillId}`
     const unicodeCmdLogicalId = 'command:中文 空格'
     const dotdotWfId = 'release..v2'
-    const safeThemeId = 'nord'
+    const safeWfId = 'daily-check'
 
     const adapterA = new InMemoryHostAdapter()
-    adapterA.themes.set(safeThemeId, { id: safeThemeId, catalogVersion: '1.0.0' })
+    adapterA.workflows.set(safeWfId, {
+      id: safeWfId,
+      name: safeWfId,
+      content: 'steps:\n  - lint\n',
+    })
     adapterA.skillRefs.set(`ref:${githubSkillId}`, {
       id: githubSkillId,
       name: 'project-orchestration',
@@ -1144,7 +1140,7 @@ describe('ConfigSyncManager end-to-end two-device sync', () => {
       expect(isValidSyncItemId(stored.itemId)).toBe(true)
     }
     // 已有合法 ID 原样透传；超长 GitHub Skill 走 _h1_ 哈希截断
-    expect(vault.store.has(`themes\0${safeThemeId}`)).toBe(true)
+    expect(vault.store.has(`workflows\0${safeWfId}`)).toBe(true)
     const longSkillWire = encodeSyncItemId(longSkillLogicalId)
     expect(longSkillWire.startsWith(SYNC_HASHED_ITEM_ID_PREFIX)).toBe(true)
     expect(vault.store.has(`skills\0${longSkillWire}`)).toBe(true)
@@ -1152,7 +1148,7 @@ describe('ConfigSyncManager end-to-end two-device sync', () => {
     // 2. 设备 B 拉取并完整还原所有原始业务 ID 与内容（包含超长哈希键）
     const pullRes = await managerB.sync()
     expect(pullRes.status).toBe('ok')
-    expect(adapterB.themes.get(safeThemeId)?.catalogVersion).toBe('1.0.0')
+    expect(adapterB.workflows.get(safeWfId)?.content).toBe('steps:\n  - lint\n')
     expect(adapterB.skillRefs.get(`ref:${githubSkillId}`)?.id).toBe(githubSkillId)
     expect(adapterB.skillRefs.get(longSkillLogicalId)?.id).toBe(longGithubSkillId)
     expect(adapterB.commandsRoles.get(unicodeCmdLogicalId)?.content).toBe('# Unicode command')
@@ -1165,7 +1161,7 @@ describe('ConfigSyncManager end-to-end two-device sync', () => {
     expect(adapterB.workflows.get(dotdotWfId)?.content).toBe('steps:\n  - verify\n')
 
     // 4. 删除旧条目场景：设备 A 删除合法透传条目、GitHub Skill、超长 _h1_ Skill、Unicode 命令与 `..` workflow
-    adapterA.themes.delete(safeThemeId)
+    adapterA.workflows.delete(safeWfId)
     adapterA.skillRefs.delete(`ref:${githubSkillId}`)
     adapterA.skillRefs.delete(longSkillLogicalId)
     adapterA.commandsRoles.delete(unicodeCmdLogicalId)
@@ -1178,7 +1174,7 @@ describe('ConfigSyncManager end-to-end two-device sync', () => {
     // 设备 B 拉取 410 删除墓碑，包含超长 `_h1_` 哈希键在内的全部 5 项均被精确删除
     const delPull = await managerB.sync()
     expect(delPull.status).toBe('ok')
-    expect(adapterB.themes.has(safeThemeId)).toBe(false)
+    expect(adapterB.workflows.has(safeWfId)).toBe(false)
     expect(adapterB.skillRefs.has(`ref:${githubSkillId}`)).toBe(false)
     expect(adapterB.skillRefs.has(longSkillLogicalId)).toBe(false)
     expect(adapterB.commandsRoles.has(unicodeCmdLogicalId)).toBe(false)
@@ -1309,7 +1305,6 @@ describe('ConfigSyncManager end-to-end two-device sync', () => {
       appearance: { theme: 'dark', zoom: 1.1 },
       general: { language: 'zh-CN', sendKey: 'mod-enter' },
     }
-    adapterA.themes.set('nord', { id: 'nord', catalogVersion: '1.0.0' })
     adapterA.skillRefs.set('ref:kettu:demo-skill', {
       id: 'kettu:demo-skill',
       name: 'demo-skill',
@@ -6582,7 +6577,7 @@ describe('ConfigSyncManager never loses items that were not synced (#9136, #9137
   it('keeps items of a kind whose sync was turned on later', async () => {
     const { device } = setup()
     const a = await device('dev_a')
-    const b = await device('dev_b', ['themes'])
+    const b = await device('dev_b', ['skills'])
     a.write('from A')
     await a.sync()
     a.adapter.commandsRoles.clear()
@@ -6590,7 +6585,7 @@ describe('ConfigSyncManager never loses items that were not synced (#9136, #9137
 
     b.write('from B')
     await b.sync()
-    b.manager.updateDomainConfig(['themes', 'commands-roles'], {
+    b.manager.updateDomainConfig(['skills', 'commands-roles'], {
       botPersonas: false,
       routines: false,
       sshBookmarks: false,

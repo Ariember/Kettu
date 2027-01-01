@@ -3,7 +3,6 @@ import {
   NOTIFICATION_SOUND_PRESETS,
   NOTIFICATION_SOUND_SCENARIOS,
 } from '@shared/notification-sounds'
-import { THEME_MIX_PARTS } from '@shared/themes'
 import { TRAY_WIDGET_CATALOG } from '@shared/tray-widgets'
 import { USER_FONT_KEYS } from '@shared/user-fonts'
 import { CUSTOM_MODEL_TIERS } from '@shared/workflow'
@@ -33,12 +32,11 @@ const TAKES: Record<string, string> = {
   'appearance.projectSort': 'manual activity',
   'appearance.reduceMotion': 'system always',
   'appearance.sidebarArrangement': 'byHost flat',
-  'appearance.sidebarHidden': 'overview artifacts routines marketplace usage remoteDesktop',
-  'appearance.sidebarOrder': 'overview artifacts routines marketplace usage remoteDesktop',
+  'appearance.sidebarHidden': 'overview artifacts routines marketplace usage',
+  'appearance.sidebarOrder': 'overview artifacts routines marketplace usage',
   'appearance.sidebarStyle': 'classic activity',
   'appearance.textSize': '12 22',
   'appearance.theme': 'system light dark',
-  'appearance.themeMix': 'backgrounds fileIcons sounds code',
   'appearance.thisComputerName': 'thisComputer systemName',
   'appearance.trayWidgets':
     'new-session:4x1/2x1/1x1 open-kettu:2x1/1x1 pages:4x1 remote:2x1/1x1 island:1x1/2x1 sound:1x1/2x1 prevent-sleep:2x1/1x1 theme:1x1/2x1 usage:4x2/2x2/4x1 limits:4x2/4x2-bars/4x1 routines:4x1/2x1',
@@ -91,7 +89,6 @@ const TAKES: Record<string, string> = {
 
 /** What the validator does not name when it refuses a value. */
 const UNNAMED: Record<string, string> = {
-  'appearance.themeMix': THEME_MIX_PARTS.join(' '),
   'appearance.fonts': USER_FONT_KEYS.join(' '),
   'appearance.trayWidgets': TRAY_WIDGET_CATALOG.map(
     ({ kind, sizes }) => `${kind}:${sizes.join('/')}`,
@@ -141,6 +138,6 @@ describe('synced settings and released versions (#9593)', () => {
   it('syncs every split part, and in the settings only', () => {
     for (const key of Object.keys(SPLIT_SETTINGS)) expect(PORTABLE_SETTINGS_KEYS).toContain(key)
     // 0.1.96 sends the client preferences back without a key it does not know, without end.
-    expect(CLIENT_PREFS_KEYS).toHaveLength(16)
+    expect(CLIENT_PREFS_KEYS).toHaveLength(14)
   })
 })

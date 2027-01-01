@@ -6,8 +6,6 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { PortChannel } from '@shared/port-channel'
-import { REMOTE_DESKTOP_ID, REMOTE_DESKTOP_VIDEO_CHANNEL } from '@shared/remote-desktop'
 import { FakeRelays } from '@shared/remote/fake-relay'
 import { generateKeyPair } from '@shared/remote/noise'
 import {
@@ -24,11 +22,9 @@ import { RelayHost } from '@shared/remote/relay-host'
 import type { RankedRegion } from '@shared/remote/relay-regions'
 import vectors from '@shared/remote/relay-vectors.json'
 import { webSocketTransport } from '@shared/remote/websocket-transport'
-import type { RemoteDesktopLanePortMessage } from '../host-services/remote-desktop/host-service'
 import { ActivityLog } from './activity'
 import { HostClient, type ClientRegions } from './client'
 import { DataLaneRouter } from './data-lane'
-import { bridgeRemoteDesktopDataLane } from './device-remote-desktop'
 import { DeviceStore } from './devices'
 import { HostStore } from './hosts'
 import { PairingCodes } from './pairing'
@@ -255,21 +251,6 @@ describe('HostClient multi-relay priority routing, anti-flap failback, discovery
     }
 
     const router = new DataLaneRouter()
-    bridgeRemoteDesktopDataLane(
-      router,
-      async () => {
-        const [remoteSide, mainSide] = memoryPorts()
-        const typedMain = mainSide as PortChannel<RemoteDesktopLanePortMessage>
-        typedMain.send({ type: 'lane.ack', ok: true })
-        typedMain.onMessage((raw) => {
-          const msg = raw as RemoteDesktopLanePortMessage
-          if (msg.type === 'lane.data') typedMain.send({ type: 'lane.data', data: msg.data })
-          else if (msg.type === 'lane.end') typedMain.send({ type: 'lane.end' })
-        })
-        return remoteSide as PortChannel<RemoteDesktopLanePortMessage>
-      },
-      log,
-    )
 
     const server = new RemoteServer({
       staticKey: hostKey,
@@ -618,35 +599,6 @@ describe('HostClient multi-relay priority routing, anti-flap failback, discovery
     expect(mainCall?.token).toBe(KETTU_TOKEN)
     expect(ownACall?.token).toBe(OWN_A_KEY)
     expect(ownBCall?.token).toBe(OWN_B_KEY)
-  })
-
-  it('dials Remote Desktop Data Lane in exact Direct -> P2P -> Allowed Relays (own/official only) order', async () => {
-    // Configure order: community first (MUST be filtered out for RD!), then official, then own-b.
-    const env = await setupComboEnv({
-      mode: 'priority',
-      order: ['community', 'official', `own:${OWN_B}`],
-      ownAInitiallyUp: false,
-      withDirect: true,
-    })
-    const communitySocketsBefore = env.relays.relay(COMMUNITY_HK).sockets.length
-    const mainSocketsBefore = env.relays.relay(MAIN).sockets.length
-
-    const stream = await env.client.openDataStream(env.knownHost.id, {
-      kind: 'plugin',
-      pluginId: REMOTE_DESKTOP_ID,
-      channel: REMOTE_DESKTOP_VIDEO_CHANNEL,
-    })
-    await stream.end()
-
-    // Stage 1: Direct address was attempted first before falling back to allowed relays.
-    expect(env.directAttempts).toContain('192.168.1.50:47821')
-    // Stage 3: Community was skipped; OFFICIAL_SG (first allowed relay in chain) won!
-    const lane = env.client.dataLane(env.knownHost.id)!
-    expect(lane.via).toMatchObject({ relay: OFFICIAL_SG })
-    expect(lane.routeKind).toBe('official-relay')
-    // Zero RD dials ever hit COMMUNITY_HK or MAIN.
-    expect(env.relays.relay(COMMUNITY_HK).sockets.length).toBe(communitySocketsBefore)
-    expect(env.relays.relay(MAIN).sockets.length).toBe(mainSocketsBefore)
   })
 
   it('connects on cold start to an official-only bare-IP host using verified activeRegions without dialing main or community', async () => {

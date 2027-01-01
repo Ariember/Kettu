@@ -97,10 +97,6 @@ import type { LogFn } from '../agent-host/storage'
 import { ActivityLog } from './activity'
 import { HostClient } from './client'
 import { DataLaneRouter, type OpenDataStreamOptions } from './data-lane'
-import {
-  bridgeRemoteDesktopDataLane,
-  type OpenRemoteDesktopLanePort,
-} from './device-remote-desktop'
 import { DeviceStore } from './devices'
 import { DiscoveryRequests } from './discovery'
 import { DirectListener } from './direct'
@@ -123,10 +119,6 @@ import {
   parseWaiting,
 } from './notifications'
 import { webPushStoreKey } from './web-push'
-import type {
-  RemoteDesktopBinaryViewerOpenParams,
-  RemoteDesktopViewerInbound,
-} from '@shared/remote-desktop'
 import { buildHostRelayPayload } from './host-relay'
 import { PairingCodes } from './pairing'
 import { loadPeers } from './peers'
@@ -135,7 +127,6 @@ import {
   type PluginPermissionChecker,
   type PluginStreamBus,
 } from './plugin-stream-bus'
-import { attachRemoteDesktopViewerPort } from './rd-viewer-bridge'
 import { jsonOf, openRelaySocket, readRelayInfo, relayRequest } from './relay-net'
 import { RemoteRegions } from './relay-regions'
 import { RelaySwitch } from './relay-switch'
@@ -195,13 +186,6 @@ export interface RemoteHostDeps {
   openTerminalPort(device: PortDevice): Promise<PortChannel | null>
   /** A port to the device host for a device's mobile devices, or null while it cannot run. */
   openDevicePort?(device: PortDevice): Promise<PortChannel | null>
-  /** A port to the Remote Desktop host service in main, or null where unsupported. */
-  openRemoteDesktopPort?(
-    device: PortDevice,
-    via: 'direct' | 'p2p' | 'relay',
-  ): Promise<PortChannel | null>
-  /** A binary Data Lane bridge port to main for `sh.kettu.remote-desktop` (`rd/control`, `rd/video`). */
-  openRemoteDesktopLanePort?: OpenRemoteDesktopLanePort
   /** A port to main for a host's device session; only the desktop app has one. */
   openMainPort?(hostId: string): Promise<PortChannel | null>
   /** 可选覆盖：是否允许已配对设备使用受控端口转发与端口发现（默认开启）。 */
@@ -232,12 +216,6 @@ export interface StartedRemoteHost {
   accept(transport: Transport): void
   /** 注册一个桌面窗口的远端事件直连端口。 */
   connectWindow(windowId: number, port: PortChannel<FromHosts>): void
-  /** 将一个桌面窗口的二进制远程桌面观看端口直接桥接到目标主机的 `rd/control` + `rd/video` 数据面。 */
-  openRemoteDesktopViewer(
-    hostId: string,
-    params: RemoteDesktopBinaryViewerOpenParams | undefined,
-    port: PortChannel<RemoteDesktopViewerInbound>,
-  ): void
   /** 主机侧持久化数据面流路由器（跨 `serve` 重启保留已注册的核心服务与插件处理器）。 */
   readonly dataLaneRouter: DataLaneRouter
   /** 主机侧受控回环端口转发与只读端口发现服务（core:forward / core:ports）。 */
@@ -738,9 +716,6 @@ export function startRemoteHost(
   inbox.register(dataLaneRouter)
   fileTransfer.register(dataLaneRouter)
   syncRelay.register(dataLaneRouter)
-  if (deps.openRemoteDesktopLanePort) {
-    bridgeRemoteDesktopDataLane(dataLaneRouter, deps.openRemoteDesktopLanePort, log)
-  }
   const pluginStreamBus = attachPluginStreamBus(dataLaneRouter, {
     openDataStream,
     permissions: deps.pluginPermissions ?? {
@@ -993,8 +968,6 @@ export function startRemoteHost(
       terminal,
       openTerminalPort: (device) => deps.openTerminalPort(device),
       openDevicePort: (device) => deps.openDevicePort?.(device) ?? Promise.resolve(null),
-      openRemoteDesktopPort: (device, via) =>
-        deps.openRemoteDesktopPort?.(device, via) ?? Promise.resolve(null),
       admin,
       changed,
       log,
@@ -2849,13 +2822,6 @@ export function startRemoteHost(
     },
     connectWindow: (windowId, port) => {
       windowEvents.connectWindow(windowId, port)
-    },
-    openRemoteDesktopViewer: (hostId, params, port) => {
-      if (running) {
-        void running.then(() => attachRemoteDesktopViewerPort(client, hostId, params, port, log))
-        return
-      }
-      attachRemoteDesktopViewerPort(client, hostId, params, port, log)
     },
     dataLaneRouter,
     userForwards,

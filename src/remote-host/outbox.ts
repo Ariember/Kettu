@@ -928,7 +928,6 @@ const WHOLE_STATES: ReadonlySet<string> = new Set([
   'sharing.changed',
   'updates.changed',
   'diagnostics.changed',
-  'themes.changed',
 ])
 
 /** The channel's own messages whose newest one says all their kind does. */

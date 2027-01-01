@@ -1,5 +1,5 @@
 // `ssh-audit.jsonl`: host-local append-only audit log for Managed SSH Servers. Rotates at 10 MB
-// and retains 30 days of records. Excluded from diagnostics bundles and problem reports.
+// and retains 30 days of records. Excluded from diagnostics bundles.
 
 import { appendFile, mkdir, readFile, rename, stat, unlink } from 'node:fs/promises'
 import { dirname, join } from 'node:path'

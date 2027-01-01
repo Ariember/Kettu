@@ -165,7 +165,6 @@ import {
   sameComputerAppId,
   type ComputerApp,
 } from '@shared/computer-use'
-import { REMOTE_DESKTOP_QUALITIES } from '@shared/remote-desktop'
 import { sanitizeHostWorkspaces, validateHostWorkspaces } from '@shared/host-workspaces'
 import {
   CUSTOMIZABLE_SHORTCUT_MAP,
@@ -219,7 +218,6 @@ import {
   STARTED_LIMIT_MAX,
   STARTED_LIMIT_MIN,
 } from '@shared/started-sessions'
-import { THEME_ID, THEME_MIX_PARTS } from '@shared/themes'
 import {
   canRunWorkflowSteps,
   CUSTOM_MODEL_TIERS,
@@ -408,42 +406,6 @@ const isHostName: Check = (value, path) =>
   value === null || isDeviceName(value)
     ? null
     : `"${path}" must be null or a trimmed name of 1 to ${DEVICE_NAME_CHARS} characters`
-
-const isThemeId: Check = (value, path) =>
-  typeof value === 'string' && THEME_ID.test(value) ? null : `"${path}" must be a theme id`
-
-const THEME_MIX_FLAGS: ReadonlySet<string> = new Set(['appIcon', 'trayIcon'])
-
-const isThemeMix: Check = (value, path) => {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-    return `"${path}" must be an object`
-  }
-  for (const [part, choice] of Object.entries(value)) {
-    if (THEME_MIX_FLAGS.has(part)) {
-      if (typeof choice !== 'boolean') return `"${path}.${part}" must be a boolean`
-      continue
-    }
-    if (!(THEME_MIX_PARTS as readonly string[]).includes(part)) {
-      return `"${path}" names an unknown mix part "${part}"`
-    }
-    if (choice === 'theme' || choice === 'builtin') continue
-    const problem = isThemeId(choice, `${path}.${part}`)
-    if (problem) return problem
-  }
-  return null
-}
-
-const isThemeComponents: Check = (value, path) => {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-    return `"${path}" must be an object`
-  }
-  // A part this version does not know stays, for the versions that do.
-  for (const [part, choice] of Object.entries(value)) {
-    const problem = isThemeId(choice, `${path}.${part}`)
-    if (problem) return problem
-  }
-  return null
-}
 
 const isAppIconChoice: Check = (value, path) =>
   normalizeAppIcon(value) !== null
@@ -1024,10 +986,6 @@ const SECTION_FIELDS = {
   },
   appearance: {
     theme: oneOf('system', 'light', 'dark'),
-    colorTheme: isThemeId,
-    themeMix: isThemeMix,
-    themeComponents: isThemeComponents,
-    trustInKettuLook: isBoolean,
     appIcon: isAppIconChoice,
     macSyncAppBundleIcon: isBoolean,
     trayIconStyle: isTrayIconStyleChoice,
@@ -1130,13 +1088,6 @@ const SECTION_FIELDS = {
     blockedApps: isBlockedComputerApps,
     pauseOnUse: isBoolean,
     stopShortcut: isStopShortcutValue,
-  },
-  remoteDesktop: {
-    enabled: isBoolean,
-    defaultQuality: oneOf(...REMOTE_DESKTOP_QUALITIES),
-    autoLockOnDisconnect: isBoolean,
-    smartModifierMap: isBoolean,
-    shareClipboard: isBoolean,
   },
   shortcuts: {
     overrides: isShortcutOverrides,

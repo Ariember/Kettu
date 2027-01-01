@@ -177,7 +177,7 @@ describe('sync crypto kernel', () => {
     // 跨账号、跨域、跨协议版本、跨 itemId 篡改 AAD 均必须解密失败
     const tamperCases = [
       { accountId: 'acc_999', domain: 'settings' as const, schemaVersion: 1, itemId: 'appearance' },
-      { accountId: 'acc_123', domain: 'themes' as const, schemaVersion: 1, itemId: 'appearance' },
+      { accountId: 'acc_123', domain: 'skills' as const, schemaVersion: 1, itemId: 'appearance' },
       { accountId: 'acc_123', domain: 'settings' as const, schemaVersion: 2, itemId: 'appearance' },
       { accountId: 'acc_123', domain: 'settings' as const, schemaVersion: 1, itemId: 'general' },
     ]

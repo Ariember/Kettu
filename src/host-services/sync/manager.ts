@@ -94,8 +94,6 @@ import {
   prepareRoutineForApply,
   sanitizeOwnRelay,
   sanitizeSshCredential,
-  sanitizeThemeItem,
-  sanitizeThemeTweakItem,
   type ExportedSyncItems,
   type LocalBotOwnerIdentity,
   type LocalSyncInput,
@@ -106,7 +104,6 @@ import {
   type PortableRoutineItem,
   type PortableSecretItem,
   type PortableTasksBoardItem,
-  type PortableThemeItem,
   type PortableWorkflowItem,
   type SyncProviderOptions,
 } from './provider'
@@ -3778,7 +3775,6 @@ export class ConfigSyncManager {
   ): Set<string> {
     const dirtyKeys = new Set<string>()
     const unavailableScopes = buildUnavailableFilter(exported)
-    const failedThemeIds = new Set<string>(exported.failedThemeIds ?? [])
     const skippedSensitiveKeys = new Set<string>(
       (exported.skippedSensitiveItems ?? []).map((entry) => itemKey(entry.domain, entry.itemId)),
     )
@@ -3917,7 +3913,6 @@ export class ConfigSyncManager {
         if (entry.record.domain !== domain) continue
         if (seenItemIds.has(entry.record.itemId)) continue
         if (skippedSensitiveKeys.has(itemKey(domain, entry.record.itemId))) continue
-        if (domain === 'themes' && failedThemeIds.has(entry.record.itemId)) continue
         if (!this.isItemEnabled(domain, entry.record.itemId, entry.record.value)) continue
         if (isScopeUnavailable(domain, entry.record.itemId, unavailableScopes)) continue
         if (
@@ -4220,39 +4215,6 @@ export class ConfigSyncManager {
   ): unknown | null {
     if (!value || typeof value !== 'object') return null
     value = portableBookmark(value)
-
-    if (domain === 'themes') {
-      const item = value as Partial<PortableThemeItem>
-      if (item.kind === 'tweak' && typeof item.themeId === 'string' && item.tweak) {
-        return sanitizeThemeTweakItem({
-          themeId: item.themeId,
-          tweak: item.tweak,
-          ...(typeof item.cssText === 'string' ? { cssText: item.cssText } : {}),
-          ...(Array.isArray(item.assets) ? { assets: item.assets } : {}),
-        })
-      }
-      if (item.kind === 'custom' && item.id) {
-        if (Array.isArray(item.packageFiles) && item.packageFiles.length > 0) {
-          return sanitizeThemeItem({
-            id: item.id,
-            ...(item.theme ? { theme: item.theme } : {}),
-            packageFiles: item.packageFiles,
-            ...(item.marketplace ? { marketplace: item.marketplace } : {}),
-          })
-        }
-        if (item.theme) {
-          return sanitizeThemeItem({
-            id: item.id,
-            theme: item.theme,
-            ...(item.marketplace ? { marketplace: item.marketplace } : {}),
-          })
-        }
-      }
-      if (item.kind === 'catalog' && item.id && item.catalogVersion) {
-        return sanitizeThemeItem({ id: item.id, catalogVersion: item.catalogVersion })
-      }
-      return null
-    }
 
     if (domain === 'optional') {
       const opt = value as { kind?: string }

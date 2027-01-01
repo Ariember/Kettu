@@ -12,7 +12,6 @@ import type {
 } from '@shared/account'
 import type { Locale } from '@shared/locale'
 import { parseAccountRelayGroups, relayTokenGroups, type RelayGroup } from '@shared/remote/relay'
-import type { ReportSubmitFailure } from '@shared/report'
 import type { BetaVerificationStatus, BetaVoteInput } from '@shared/updates'
 import type { Logger } from '../log'
 import type { IdentityCipher } from '../remote-identity'
@@ -36,14 +35,12 @@ import {
   retryRefresh,
   revokedReason,
   signInFailure,
-  submitFailure,
   type AccountApi,
   type AccountClient,
   type ClientInfo,
   type DaemonDelegationMode,
   type DelegatedDaemon,
   type Me,
-  type ReportUpload,
   type TokenSet,
 } from './service'
 import {
@@ -1197,33 +1194,6 @@ export class Account {
       if (this.hasPendingPersist()) needsRetry = true
     })
     if (needsRetry) this.schedulePendingPersistRetry()
-  }
-
-  /** Submits a problem report with this sign-in: its id, or why not. */
-  async submitReport(
-    upload: ReportUpload,
-  ): Promise<{ ok: true; id: string } | { ok: false; reason: ReportSubmitFailure }> {
-    if (!this.stored || !this.options.cloud()) return { ok: false, reason: 'signed_out' }
-    const generation = this.generation
-    const submit = (token: string): Promise<string> => this.options.api.submitReport(token, upload)
-    try {
-      const token = await this.accessToken(null)
-      try {
-        return { ok: true, id: await submit(token) }
-      } catch (error) {
-        // Reports name a token the service does not take `unauthorized`; a fresh one may do.
-        if (!(error instanceof AccountServiceError) || error.code !== 'unauthorized') throw error
-        return { ok: true, id: await submit(await this.accessToken(token)) }
-      }
-    } catch (error) {
-      if (error instanceof SignedOut) return { ok: false, reason: 'signed_out' }
-      if (error instanceof TokenUnreadable || isRevokedRefreshError(error)) {
-        await this.failed(error, generation)
-      } else {
-        this.options.log.warn(`Could not submit a problem report: ${(error as Error).message}`)
-      }
-      return { ok: false, reason: submitFailure(error) }
-    }
   }
 
   /** Reads beta verification status for `version` with the signed-in account. */

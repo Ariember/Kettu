@@ -155,7 +155,6 @@ import type { LogFn } from '../agent-host/storage'
 import type { ActivityLog } from './activity'
 import { DataLaneRouter, HostDataLane } from './data-lane'
 import { DeviceDevices, isDeviceMethod } from './device-devices'
-import { DeviceRemoteDesktop, isRemoteDesktopRpcMethod } from './device-remote-desktop'
 import type { DiscoveryRequests, DiscoverySlot } from './discovery'
 import { DeviceTerminal, isTerminalMethod, notAllowed } from './device-terminal'
 import type { DeviceStore, RemovedDevice } from './devices'
@@ -300,11 +299,6 @@ export interface RemoteServerOptions {
   openTerminalPort?(device: PortDevice): Promise<PortChannel | null>
   /** A port to the device host for a device's mobile devices, or null while it cannot have one. */
   openDevicePort?(device: PortDevice): Promise<PortChannel | null>
-  /** A port to the Remote Desktop host service in main, or null where unsupported. */
-  openRemoteDesktopPort?(
-    device: PortDevice,
-    via: 'direct' | 'p2p' | 'relay',
-  ): Promise<PortChannel | null>
   /**
    * Hands an owner's call beyond its sessions to the host's parent, which answers it; without it
    * devices are refused these calls.
@@ -1631,7 +1625,6 @@ class DeviceSession {
   private port: PortChannel | null
   private terminal: DeviceTerminal | null = null
   private devices: DeviceDevices | null = null
-  private remoteDesktop: DeviceRemoteDesktop | null = null
   /** Requests to note in the device's activity once they succeed, by id, with the title then. */
   private readonly noted = new Map<
     number,
@@ -1827,20 +1820,6 @@ class DeviceSession {
       send: (value) => this.send(value),
       log: server.options.log,
     })
-    this.remoteDesktop = new DeviceRemoteDesktop({
-      device: { id: this.device.id, name: this.device.name },
-      via: () =>
-        this.connection?.acceptVia === 'p2p'
-          ? 'p2p'
-          : this.connection?.viaRelay
-            ? 'relay'
-            : 'direct',
-      viaBlockedRelay: () => this.connection?.viaBlockedRdRelay === true,
-      open: (portDevice, via) =>
-        server.options.openRemoteDesktopPort?.(portDevice, via) ?? Promise.resolve(null),
-      send: (value) => this.send(value),
-      log: server.options.log,
-    })
     port.onMessage((data) => {
       if (this.answered(data)) return
       this.forwards.observe(data)
@@ -1865,9 +1844,6 @@ class DeviceSession {
     this.connection = connection
     this.state = 'open'
     if (this.standby === connection) this.standby = null
-    if (connection.viaBlockedRdRelay) {
-      this.remoteDesktop?.movedToBlockedRelay()
-    }
     if (connection.viaMainRelay) {
       this.devices?.movedToMainRelay()
     }
@@ -2051,7 +2027,6 @@ class DeviceSession {
     port?.close()
     this.terminal?.close(null)
     this.devices?.close(null)
-    this.remoteDesktop?.close(null)
     const connections = [this.connection, this.standby].filter((kept) => kept !== null)
     this.closing = Promise.all(connections.map((kept) => kept.sayClosing(reason))).then(() =>
       this.end(),
@@ -2089,7 +2064,6 @@ class DeviceSession {
     port?.close()
     this.terminal?.close(null)
     this.devices?.close(null)
-    this.remoteDesktop?.close(null)
     const connection = this.connection
     const standby = this.standby
     this.connection = null
@@ -2381,10 +2355,6 @@ class DeviceSession {
     }
     if (isDeviceMethod(method)) {
       this.devices?.request({ type, id, method, params })
-      return
-    }
-    if (isRemoteDesktopRpcMethod(method)) {
-      this.remoteDesktop?.request({ type, id, method, params })
       return
     }
     if (method === NOTIFICATIONS_GET || method === NOTIFICATIONS_SET) {

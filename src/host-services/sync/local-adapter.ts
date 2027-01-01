@@ -36,7 +36,6 @@ import { isRelayRoutingMode } from '@shared/remote/relay'
 import { encodeProviderModelChoice, moveProviderRefs } from '@shared/agent-providers'
 import type { MarketServer, MarketSkill } from '@shared/marketplace'
 import type { OwnRelayConfig, SettingsPatch } from '@shared/settings'
-import { THEME_ID } from '@shared/themes'
 import { USER_COMMANDS_DIR } from '../../agent-host/commands/service'
 import { USER_ROLES_DIR } from '../../agent-host/roles/service'
 import { writeFileAtomic } from '../json-file'
@@ -45,7 +44,6 @@ import type { MarketKeys } from '../market-keys'
 import type { SettingsStore } from '../settings'
 import type { SshSecretsStore } from '../ssh-secrets'
 import { SshCredentialSourceConflictError, type SshVault } from '../ssh-vault'
-import type { ThemeStore } from '../themes'
 import {
   assertSyncRollbackSucceeded,
   type LocalSyncAdapter,
@@ -67,15 +65,12 @@ import {
   exportPortableWorkspace,
   isAddedAgentEnv,
   isLegacyPluginProviderId,
-  THEME_TWEAK_SYNC_PREFIX,
   type ExportedSyncItems,
   type LocalBotOwnerIdentity,
   type LocalCommandRoleInput,
   type LocalHostsNetworkInput,
   type LocalSecretsVaultInput,
   type LocalSyncInput,
-  type LocalThemeInput,
-  type LocalThemeTweakInput,
   type LocalWorkflowInput,
   type PortableBotPersonaItem,
   type PortableClientPrefsItem,
@@ -90,7 +85,6 @@ import {
   type PortableSshBookmarkItem,
   type PortableSshCredentialItem,
   type PortableTasksBoardItem,
-  type PortableThemeItem,
   type PortableWorkflowItem,
 } from './provider'
 import { applySyncFileOps, sanitizeSyncFileStem } from './file-apply'
@@ -141,7 +135,6 @@ export interface DesktopLocalSyncAdapterDeps {
       patch: unknown,
     ): ReturnType<SettingsStore['update']> | Promise<ReturnType<SettingsStore['update']>>
   }
-  themes?: ThemeStore
   sshVault?: SshVault
   /** 可选：本机市场/模型服务商/MCP/Bot 凭据存储（用于 `secrets` E2EE 凭据库域）。 */
   marketKeys?: Pick<MarketKeys, 'contentsForHost' | 'isReadOnly' | 'applySyncSecrets'>
@@ -371,7 +364,6 @@ const SYNCED_FILES = new Set([
   'settings.json',
   'ssh-servers.json',
   'published-artifacts.json',
-  'theme-sources.json',
 ])
 
 export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
@@ -379,7 +371,6 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
   private readonly rolesDir: string
   private readonly workflowsDir: string
   private botSyncContext: DesktopBotSyncContext | null = null
-  private loggedFailedThemes = ''
 
   constructor(private readonly deps: DesktopLocalSyncAdapterDeps) {
     this.commandsDir = join(deps.userDataPath, USER_COMMANDS_DIR)
@@ -466,19 +457,6 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
     const unread = unreadFiles().filter((name) => SYNCED_FILES.has(name))
     if (unread.length > 0) throw new Error(`Could not read ${unread.join(', ')}`)
     const file = this.deps.settings.get()
-    const themes: LocalThemeInput[] = this.deps.themes ? await this.deps.themes.syncInputs() : []
-    const themeTweaks: LocalThemeTweakInput[] = this.deps.themes
-      ? await this.deps.themes.syncTweakInputs()
-      : []
-    const failedThemeIds = this.deps.themes?.failedThemeIds?.() ?? []
-    const failedThemes = failedThemeIds.join(', ')
-    const loggedBefore = failedThemes === this.loggedFailedThemes
-    this.loggedFailedThemes = failedThemes
-    if (failedThemeIds.length > 0 && !loggedBefore) {
-      this.deps.log?.warn(
-        `Skipping deletion check for ${failedThemeIds.length} theme(s) that failed to load: ${failedThemes}`,
-      )
-    }
 
     const [commandsResult, rolesResult, hostSnapshot] = await Promise.all([
       readMarkdownDir(this.commandsDir, 'command', this.deps.syncDirFs),
@@ -634,9 +612,6 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
 
     return {
       settings: file,
-      themes,
-      ...(themeTweaks.length > 0 ? { themeTweaks } : {}),
-      ...(failedThemeIds.length > 0 ? { failedThemeIds } : {}),
       ...(failedItems.length > 0 ? { failedItems } : {}),
       skills: {
         disabledBuiltinSkills: file.marketplace.disabledBuiltinSkills ?? [],
@@ -734,16 +709,6 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
       rawStem: string
     }> = []
     const workflowFileDeletes: Array<{ itemId: string; stem: string; rawStem: string }> = []
-    const themeUpserts: Array<{
-      itemId: string
-      item: Exclude<PortableThemeItem, { kind: 'tweak' }>
-    }> = []
-    const themeTweakUpserts: Array<{
-      itemId: string
-      item: Extract<PortableThemeItem, { kind: 'tweak' }>
-    }> = []
-    const themeDeletes: Array<{ itemId: string; themeId: string }> = []
-    const themeTweakDeletes: Array<{ itemId: string; themeId: string }> = []
     const workflowDeletes: string[] = []
     const hostAliasUpserts: Array<{
       hostId: string
@@ -874,23 +839,6 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
     }
 
     for (const upsert of batch.upserts) {
-      if (upsert.domain === 'themes') {
-        const themeItem = upsert.value as PortableThemeItem
-        if (themeItem && themeItem.kind === 'tweak' && THEME_ID.test(themeItem.themeId)) {
-          themeTweakUpserts.push({ itemId: upsert.itemId, item: themeItem })
-        } else if (themeItem && themeItem.kind !== 'tweak' && THEME_ID.test(themeItem.id)) {
-          themeUpserts.push({ itemId: upsert.itemId, item: themeItem })
-        } else {
-          upsertOutcomes.push({
-            domain: 'themes',
-            itemId: upsert.itemId,
-            status: 'failed',
-            reason: 'invalid_payload',
-          })
-        }
-        continue
-      }
-
       if (upsert.domain === 'commands-roles') {
         commandRoleUpserts.push({
           itemId: upsert.itemId,
@@ -1242,14 +1190,7 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
 
     for (const del of batch.deletes) {
       const itemId = decodeSyncItemId(del.itemId) ?? del.itemId
-      if (del.domain === 'themes') {
-        if (itemId.startsWith(THEME_TWEAK_SYNC_PREFIX)) {
-          const themeId = itemId.slice(THEME_TWEAK_SYNC_PREFIX.length)
-          if (THEME_ID.test(themeId)) themeTweakDeletes.push({ itemId: del.itemId, themeId })
-        } else if (THEME_ID.test(itemId)) {
-          themeDeletes.push({ itemId: del.itemId, themeId: itemId })
-        }
-      } else if (del.domain === 'commands-roles') {
+      if (del.domain === 'commands-roles') {
         const [kind, ...rest] = itemId.split(':')
         const rawStem = rest.join(':') || itemId
         commandRoleDeletes.push({
@@ -1673,97 +1614,6 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
       settingsPatch.remote = remotePatch
     }
 
-    // Apply synced theme upserts before tweaks and settings so newly synced themes are ready.
-    if (themeUpserts.length > 0) {
-      if (!this.deps.themes) {
-        this.deps.log?.warn(
-          `Skipped ${themeUpserts.length} synced theme(s) because ThemeStore is unavailable`,
-        )
-        for (const { itemId } of themeUpserts) {
-          upsertOutcomes.push({
-            domain: 'themes',
-            itemId,
-            status: 'failed',
-            reason: 'theme_store_unavailable',
-          })
-        }
-      } else {
-        for (const { itemId, item } of themeUpserts) {
-          try {
-            const result = await this.deps.themes.applySyncedTheme(item)
-            if (!result.applied) {
-              if (result.reason) {
-                this.deps.log?.warn(`Skipped synced theme "${item.id}" (${result.reason})`)
-              }
-              upsertOutcomes.push({
-                domain: 'themes',
-                itemId,
-                status: 'failed',
-                ...(result.reason ? { reason: result.reason } : {}),
-              })
-            } else {
-              upsertOutcomes.push({ domain: 'themes', itemId, status: 'applied' })
-            }
-          } catch (error: unknown) {
-            this.deps.log?.warn(`Failed to apply synced theme "${item.id}": ${errorMessage(error)}`)
-            upsertOutcomes.push({
-              domain: 'themes',
-              itemId,
-              status: 'failed',
-              reason: errorMessage(error),
-            })
-          }
-        }
-      }
-    }
-
-    if (themeTweakUpserts.length > 0) {
-      if (!this.deps.themes) {
-        this.deps.log?.warn(
-          `Skipped ${themeTweakUpserts.length} synced theme tweak(s) because ThemeStore is unavailable`,
-        )
-        for (const { itemId } of themeTweakUpserts) {
-          upsertOutcomes.push({
-            domain: 'themes',
-            itemId,
-            status: 'failed',
-            reason: 'theme_store_unavailable',
-          })
-        }
-      } else {
-        for (const { itemId, item } of themeTweakUpserts) {
-          try {
-            const result = await this.deps.themes.applySyncedThemeTweak(item)
-            if (!result.applied) {
-              if (result.reason) {
-                this.deps.log?.warn(
-                  `Skipped synced theme tweak "${item.themeId}" (${result.reason})`,
-                )
-              }
-              upsertOutcomes.push({
-                domain: 'themes',
-                itemId,
-                status: 'failed',
-                ...(result.reason ? { reason: result.reason } : {}),
-              })
-            } else {
-              upsertOutcomes.push({ domain: 'themes', itemId, status: 'applied' })
-            }
-          } catch (error: unknown) {
-            this.deps.log?.warn(
-              `Failed to apply synced theme tweak "${item.themeId}": ${errorMessage(error)}`,
-            )
-            upsertOutcomes.push({
-              domain: 'themes',
-              itemId,
-              status: 'failed',
-              reason: errorMessage(error),
-            })
-          }
-        }
-      }
-    }
-
     if (Object.keys(settingsPatch).length > 0) {
       await applyIsolatedSettingsPatch(
         this.deps.settings,
@@ -1829,59 +1679,6 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
       )
     }
 
-    // Apply synced theme deletions after settings so removing the chosen theme falls back to Kettu.
-    if (themeDeletes.length > 0) {
-      if (!this.deps.themes) {
-        this.deps.log?.warn(
-          `Skipped ${themeDeletes.length} synced theme deletion(s) because ThemeStore is unavailable`,
-        )
-        for (const { itemId } of themeDeletes) {
-          deleteOutcomes.push({
-            domain: 'themes',
-            itemId,
-            status: 'failed',
-            reason: 'theme_store_unavailable',
-          })
-        }
-      } else {
-        for (const { itemId, themeId } of themeDeletes) {
-          try {
-            await this.deps.themes.removeSyncedTheme(themeId)
-            deleteOutcomes.push({ domain: 'themes', itemId, status: 'applied' })
-          } catch (error: unknown) {
-            const reason = errorMessage(error)
-            this.deps.log?.warn(`Failed to remove synced theme "${themeId}": ${reason}`)
-            deleteOutcomes.push({ domain: 'themes', itemId, status: 'failed', reason })
-          }
-        }
-      }
-    }
-    if (themeTweakDeletes.length > 0) {
-      if (!this.deps.themes) {
-        this.deps.log?.warn(
-          `Skipped ${themeTweakDeletes.length} synced theme tweak deletion(s) because ThemeStore is unavailable`,
-        )
-        for (const { itemId } of themeTweakDeletes) {
-          deleteOutcomes.push({
-            domain: 'themes',
-            itemId,
-            status: 'failed',
-            reason: 'theme_store_unavailable',
-          })
-        }
-      } else {
-        for (const { itemId, themeId } of themeTweakDeletes) {
-          try {
-            await this.deps.themes.removeSyncedThemeTweak(themeId)
-            deleteOutcomes.push({ domain: 'themes', itemId, status: 'applied' })
-          } catch (error: unknown) {
-            const reason = errorMessage(error)
-            this.deps.log?.warn(`Failed to remove synced theme tweak "${themeId}": ${reason}`)
-            deleteOutcomes.push({ domain: 'themes', itemId, status: 'failed', reason })
-          }
-        }
-      }
-    }
     if (hasMarketSecretsChange) {
       if (!this.deps.marketKeys) {
         if (marketSecretsUpsertIds.length > 0) {

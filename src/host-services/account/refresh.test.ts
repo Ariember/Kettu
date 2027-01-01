@@ -1886,7 +1886,6 @@ describe('Account refresh locking, retry, persistence, and error handling', () =
     const token = account.currentToken('access-2')
     await refreshSent.promise
     const clients = account.clients().catch((error: unknown) => error)
-    const report = account.submitReport({} as Parameters<Account['submitReport']>[0])
     me.resolve(json({ error: 'account_disabled' }, 403))
     expect((await checking).state).toBe('signed-out')
     await signIn(account)
@@ -1898,7 +1897,6 @@ describe('Account refresh locking, retry, persistence, and error handling', () =
     refresh.resolve(json({ error: 'invalid_grant' }, 400))
     expect(await token).toBeNull()
     expect(await clients).toBeInstanceOf(Error)
-    expect((await report).ok).toBe(false)
     expect(account.status()).toEqual(before)
     expect((await account.currentToken())?.token).toBe('access-b')
     expect((await readAccount(file, () => {}))?.token).toBe('refresh-b')

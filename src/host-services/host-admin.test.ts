@@ -82,7 +82,6 @@ describe('host-admin-cloud', () => {
       restart: vi.fn(),
       sharing: null,
       updates: null,
-      themes: {} as never,
       marketKeys: {} as never,
       thumbnail: null,
       png: null,
@@ -272,7 +271,6 @@ describe('host-admin-computer', () => {
       sharing: null,
       updates: null,
       computerStatus: options.computerStatus ?? null,
-      themes: {} as never,
       marketKeys: {} as never,
       thumbnail: null,
       png: null,
@@ -529,11 +527,6 @@ describe('host-admin-remote', () => {
       marketKeys?: {
         setAgentEnv: (agentId: string, variable: string, value: string | null) => Promise<void>
       }
-      themes?: {
-        refresh?: (options?: { force?: boolean; rescan?: boolean }) => Promise<unknown>
-        hostThemes?: () => unknown
-        readComponents?: (id: string) => Promise<unknown[]>
-      }
       sharing?: Partial<import('./host-admin').AdminSharing> | null
       printPdf?: ((id: unknown, version: unknown) => Promise<Buffer>) | null
     } = {},
@@ -659,7 +652,6 @@ describe('host-admin-remote', () => {
       restart: vi.fn(),
       sharing: (options.sharing ?? null) as never,
       updates: options.updates ?? null,
-      themes: (options.themes ?? {}) as never,
       marketKeys: (options.marketKeys ?? {}) as never,
       avatars: options.avatars ?? null,
       storage: options.storage ?? null,
@@ -669,7 +661,6 @@ describe('host-admin-remote', () => {
       printPdf: options.printPdf ?? null,
       remotePair: options.remotePair,
       allowWebRemoteAdmin: options.allowWebRemoteAdmin,
-      remoteDesktopSupported: options.remoteDesktopSupported,
       send: (event, deviceId) => {
         events.push({ event, deviceId })
       },
@@ -1434,42 +1425,6 @@ describe('host-admin-remote', () => {
       })
       expect(badRootChange).toMatchObject({ error: { code: 'invalid_params' } })
       expect(settings.get().general.scratchRoot).toBe(dedicatedDir)
-    })
-
-    it('forbids remote devices from enabling remoteDesktop while allowing quality updates and disabling', async () => {
-      const settings = await SettingsStore.load(dir)
-      const { admin } = createAdmin(settings, {})
-
-      // Remote attempt to turn remoteDesktop.enabled from false -> true must fail with forbidden.
-      const denied = await admin.answer(CALLER_ID, 'settings.update', {
-        patch: { remoteDesktop: { enabled: true } },
-      })
-      expect(denied).toMatchObject({ error: { code: 'forbidden' } })
-      expect(settings.get().remoteDesktop.enabled).toBe(false)
-
-      // Quality update without enabling is allowed.
-      const qualityOk = await admin.answer(CALLER_ID, 'settings.update', {
-        patch: { remoteDesktop: { defaultQuality: 'crisp' } },
-      })
-      expect('result' in qualityOk).toBe(true)
-      expect(settings.get().remoteDesktop.defaultQuality).toBe('crisp')
-
-      // Local desktop enables it, then a remote device may turn it back off.
-      settings.update({ remoteDesktop: { enabled: true } })
-      const disableOk = await admin.answer(CALLER_ID, 'settings.update', {
-        patch: { remoteDesktop: { enabled: false } },
-      })
-      expect('result' in disableOk).toBe(true)
-      expect(settings.get().remoteDesktop.enabled).toBe(false)
-
-      // Headless daemon omits remoteDesktop and rejects remote writes to it.
-      const headless = createAdmin(settings, {}, { remoteDesktopSupported: false })
-      const got = await headless.admin.answer(CALLER_ID, 'settings.get', undefined)
-      expect((got as { result: HostSettingsPart }).result.remoteDesktop).toBeUndefined()
-      const rejected = await headless.admin.answer(CALLER_ID, 'settings.update', {
-        patch: { remoteDesktop: { defaultQuality: 'smooth' } },
-      })
-      expect(rejected).toMatchObject({ error: { code: 'invalid_params' } })
     })
 
     it('validates and delegates avatars.load through HostAdmin', async () => {
@@ -2327,52 +2282,6 @@ describe('host-admin-remote', () => {
       expect(rejectedShell).toMatchObject({ error: { code: 'invalid_params' } })
     })
 
-    it('forwards themes.get passive vs force refresh and rescan on refreshThemes (#7278)', async () => {
-      const settings = await SettingsStore.load(dir)
-      const refresh = vi.fn(async () => ({ installed: [], chosen: 'kettu', failed: null }))
-      const hostThemes = vi.fn(() => ({ installed: [], failed: [] }))
-      const { admin } = createAdmin(settings, {}, { themes: { refresh, hostThemes } })
-
-      const passive = await admin.answer(CALLER_ID, 'themes.get', undefined)
-      expect(passive).toEqual({ result: { installed: [], failed: [] } })
-      expect(refresh).toHaveBeenNthCalledWith(1, undefined)
-
-      const forced = await admin.answer(CALLER_ID, 'themes.get', { force: true })
-      expect(forced).toEqual({ result: { installed: [], failed: [] } })
-      expect(refresh).toHaveBeenNthCalledWith(2, { force: true })
-
-      admin.refreshThemes()
-      expect(refresh).toHaveBeenNthCalledWith(3, { rescan: true })
-    })
-
-    it('forwards themes.components, validates theme id, and falls back to an empty list', async () => {
-      const settings = await SettingsStore.load(dir)
-      const component = {
-        slot: 'window.toast',
-        html: '<div />',
-        css: '',
-        js: '',
-      }
-      const readComponents = vi.fn(async () => [component])
-      const { admin } = createAdmin(settings, {}, { themes: { readComponents } })
-
-      expect(await admin.answer(CALLER_ID, 'themes.components', { id: 'custom-theme' })).toEqual({
-        result: [component],
-      })
-      expect(readComponents).toHaveBeenCalledWith('custom-theme')
-
-      for (const bad of [{}, { id: 123 }, { id: '../escape' }, { id: '' }]) {
-        expect(await admin.answer(CALLER_ID, 'themes.components', bad)).toMatchObject({
-          error: { code: 'invalid_params' },
-        })
-      }
-
-      const fallback = createAdmin(settings, {}, { themes: {} })
-      expect(
-        await fallback.admin.answer(CALLER_ID, 'themes.components', { id: 'custom-theme' }),
-      ).toEqual({ result: [] })
-    })
-
     it("sends devices what a notification's text is made of beside the text", async () => {
       const settings = await SettingsStore.load(dir)
       const { admin, events } = createAdmin(settings)
@@ -2577,7 +2486,6 @@ describe('host-admin settings persistence guard (#11701)', () => {
         restart: vi.fn(),
         sharing: null,
         updates: null,
-        themes: {} as never,
         marketKeys: {} as never,
         thumbnail: null,
         png: null,

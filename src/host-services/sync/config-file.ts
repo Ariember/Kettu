@@ -17,7 +17,6 @@ export const CONFIG_FILE_MODE = 0o600
 
 export const DEFAULT_CORE_DOMAINS: Record<ConfigSyncCoreDomain, boolean> = {
   settings: true,
-  themes: true,
   skills: true,
   mcp: true,
   workflows: true,
@@ -97,7 +96,6 @@ export function failSafePersistedConfig(): PersistedSyncConfig {
     enabled: false,
     coreDomains: {
       settings: false,
-      themes: false,
       skills: false,
       mcp: false,
       workflows: false,

@@ -1,7 +1,6 @@
 // The host's parent answering its owner's devices beyond their sessions: the host's part of the
 // settings and the host's actions in Settings, with the same checks as local calls.
 
-import type { ThemeComponentSource } from '@shared/theme-components/files'
 import { stat } from 'node:fs/promises'
 import path from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
@@ -37,21 +36,17 @@ import {
   splitSettingsPatch,
   type AccountAttachParams,
   type AccountAttachResult,
-  type DeviceReport,
   type DiagnosticsStatus,
-  type DiagnosticsStopRecordingResult,
   type HostAdminEvent,
   type HostAdminMethod,
   type HostAdminResult,
   type HostAttention,
   type HostInfo,
-  type HostThemes,
   type JoinedDevice,
   type JoinedVia,
 } from '@shared/remote/host-admin'
 import { isAccountId } from '@shared/remote/protocol'
 import { isPairingAttempt, type PairingState } from '@shared/remote/pairing'
-import { parseReportRequest, type ReportRequest, type ReportSubmitResult } from '@shared/report'
 import type { RemoteStatus } from '@shared/remote/status'
 import {
   isConfigSyncDomainKey,
@@ -76,22 +71,6 @@ import type {
   SharingResult,
   SharingStatus,
 } from '@shared/sharing'
-import type { ThemePackageResult } from '@shared/theme-package'
-import type {
-  ThemePackageExportMetadata,
-  ThemeTweak,
-  ThemeTweakAssetCategory,
-  ThemeTweakAssetResult,
-  ThemeTweakSaveInput,
-  ThemeTweakSaveResult,
-} from '@shared/theme-tweaks'
-import {
-  THEME_ID,
-  THEME_PACKAGE_MAX_BYTES,
-  themeSlug,
-  type ThemeInstallResult,
-  type ThemeMarketplaceInstallResult,
-} from '@shared/themes'
 import { isRetiredHarness } from '@shared/agents'
 import { isHarnessId, type HarnessId } from '@shared/thread'
 import type {
@@ -152,20 +131,11 @@ import { isOwnRelayId, type RelayRoutingMode } from '@shared/remote/relay'
 import type { SshAuditLog } from './ssh-audit'
 import { inspectLocalSshKeyFile } from './ssh-key-file'
 import type { SshVault } from './ssh-vault'
-import {
-  checkThemeText,
-  checkThemeZipBytes,
-  zipThemePackageFiles,
-  type ThemeReadResult,
-  type ThemeRefreshOptions,
-  type ThemeSelect,
-} from './themes'
 
 const log = createLogger('host-admin')
 
 // Windows extended-length paths go up to 32,767 characters.
 const PATH_CHARS = 32_767
-const FILE_NAME_CHARS = 255
 const AVATAR_URL_CHARS = 8_192
 
 /** The largest PDF whose base64, with room for the answer around it, fits one channel message. */
@@ -352,42 +322,6 @@ export interface AdminSharing {
   setAuto(enabled: unknown): SharingResult
 }
 
-/** The themes folder, as main's and the daemon's theme stores keep it. */
-export interface AdminThemes {
-  hostThemes(): HostThemes
-  /** Refreshes the themes index; pass `{ force: true }` to bypass cached fingerprints. */
-  refresh(options?: ThemeRefreshOptions): Promise<unknown>
-  add(file: string, read: ThemeReadResult, select: ThemeSelect): Promise<ThemeInstallResult>
-  replace(token: unknown): Promise<ThemeInstallResult>
-  remove(id: unknown): Promise<void>
-  fileOf(id: unknown): string
-  installMarketplace(
-    listingId: unknown,
-    options: { update?: boolean; use?: boolean } | undefined,
-    select: ThemeSelect,
-  ): Promise<ThemeMarketplaceInstallResult>
-  readPackageCss?(id: string): Promise<string | null>
-  readComponents?(id: string): Promise<ThemeComponentSource[]>
-  readTweakCss?(id: string): Promise<string>
-  readPackageAssetBytes?(
-    id: string,
-    assetPath: string,
-  ): Promise<{ bytes: Buffer; mimeType: string } | null>
-  setTweak?(id: unknown, input: ThemeTweakSaveInput): Promise<ThemeTweakSaveResult>
-  clearTweak?(id: unknown): Promise<unknown>
-  addTweakAssetBytes?(
-    id: unknown,
-    category: ThemeTweakAssetCategory,
-    fileName: string,
-    data: Uint8Array,
-  ): Promise<ThemeTweakAssetResult>
-  removeTweakAsset?(id: unknown, assetPath: unknown): Promise<unknown>
-  buildMergedPackage?(
-    id: unknown,
-    metadata: ThemePackageExportMetadata,
-  ): Promise<ThemePackageResult>
-}
-
 export interface AdminUpdates {
   getStatus(): UpdateStatus
   /** Re-evaluates a pending `awaiting_confirmation` state against live busy work and expiry. */
@@ -419,14 +353,12 @@ export interface AdminUpdates {
 }
 
 /**
- * Host diagnostics exposed to paired devices: reading recording and debug state, starting and
- * stopping a reproduction recording, clearing detailed records while off, and restarting the app
- * normally. Turning debug mode on stays strictly local and is never part of this interface.
+ * Host diagnostics exposed to paired devices: reading debug state, clearing detailed records while
+ * off, and restarting the app normally. Turning debug mode on stays strictly local and is never
+ * part of this interface.
  */
 export interface AdminDiagnostics {
   status(): DiagnosticsStatus
-  startRecording?(): DiagnosticsStatus
-  stopRecording?(): DiagnosticsStopRecordingResult
   clearVerbose?(): Promise<void>
   restartNormally?(): void
 }
@@ -454,15 +386,12 @@ export interface HostAdminDeps {
   runningWork?: () => Promise<RunningWork>
   /** Read-only computer use status of this host; null where unavailable, as under the daemon. */
   computerStatus?: (() => Promise<ComputerUseStatus>) | null
-  /** Whether this host supports Remote Desktop (false on headless daemons). Defaults to true when omitted. */
-  remoteDesktopSupported?: boolean
   /** Host diagnostics actions and live status; null where unavailable. */
   diagnostics?: AdminDiagnostics | null
   /** Lossless local storage scan and safe cleanup; null where unavailable. */
   storage?: AdminStorage | null
   /** Optional per-device host update permission check beyond paired-owner membership. */
   canUpdateDevice?: (deviceId: string) => boolean
-  themes: AdminThemes
   /** The Marketplace's keys, which check an untrusted patch themselves. */
   marketKeys: {
     set(patch: unknown): Promise<MarketKeyState>
@@ -508,10 +437,6 @@ export interface HostAdminDeps {
     ((id: unknown, version: unknown, page: unknown, size: unknown) => Promise<Buffer | null>) | null
   /** An artifact version's PDF; null where nothing renders artifacts. */
   printPdf?: ((id: unknown, version: unknown) => Promise<Buffer>) | null
-  /** A problem report's bundle for an owner's device, built with the host's own logs. */
-  report?: (request: ReportRequest) => Promise<DeviceReport>
-  /** Submits a bundle `report` gave, with the host's own sign-in. */
-  submitReport?: (ref: string) => Promise<ReportSubmitResult>
   /** 为未登录的 daemon 挂载代签发账号凭证；桌面端不提供此回调，直接返回 unsupported。 */
   attachAccount?: (params: AccountAttachParams) => Promise<AccountAttachResult>
   /** Remote access is always on, as under the daemon, so a device may not turn it off. */
@@ -538,9 +463,6 @@ export class HostAdmin {
   private sentDiagnostics: string | null = null
   /** Paired devices currently connected, tracked so newly connected native clients catch pending discovery requests. */
   private online = new Set<string>()
-  /** Themes a device's install showed, which its answer tells it to show. */
-  private readonly shown = new Set<string>()
-  private readonly showOnDevice: ThemeSelect = (id) => void this.shown.add(id)
 
   constructor(private readonly deps: HostAdminDeps) {
     this.sentSettings = JSON.stringify(this.part(deps.settings.get()))
@@ -695,20 +617,9 @@ export class HostAdmin {
     this.deps.send({ type: 'diagnostics.changed', status }, null)
   }
 
-  themesChanged(themes: HostThemes): void {
-    this.deps.send({ type: 'themes.changed', themes }, null)
-  }
-
   /** Managed SSH vault changed: pushes updated safe snapshot (zero secrets) to paired devices. */
   sshVaultChanged(snapshot: SshVaultSnapshot): void {
     this.deps.send({ type: 'sshVault.changed', snapshot }, null)
-  }
-
-  /** Reads the themes folder again from disk. */
-  refreshThemes(): void {
-    void this.deps.themes.refresh({ rescan: true }).catch((error: unknown) => {
-      log.error('Could not refresh themes', error)
-    })
   }
 
   /** What needs the user, which the devices notify about as the host's own window does. */
@@ -751,14 +662,6 @@ export class HostAdmin {
     this.deps.send({ type: 'attention', attention }, null)
   }
 
-  /** An install's answer, telling the device to show the theme when its install showed it. */
-  private answered<R extends { status: string; id?: string }>(
-    result: R,
-  ): R | (R & { show: boolean }) {
-    if (result.status !== 'installed' || result.id === undefined) return result
-    return { ...result, show: this.shown.delete(result.id) }
-  }
-
   private hostPart(): HostAdminResult<'settings.get'> {
     return this.part(this.deps.settings.get())
   }
@@ -770,7 +673,6 @@ export class HostAdmin {
     if (!this.deps.allowWebRemoteAdmin) part.remote.webRemoteAdmin = false
     if (this.deps.cloudAlwaysOn) part.cloud = { enabled: true, marketplaceCatalog: false }
     if (!this.deps.computerStatus) delete part.computerUse
-    if (this.deps.remoteDesktopSupported === false) delete part.remoteDesktop
     return part
   }
 
@@ -910,12 +812,6 @@ export class HostAdmin {
         // Headless daemons have no desktop session and do not accept remote computerUse writes.
         if (!this.deps.computerStatus && (record as SettingsPatch).computerUse !== undefined) {
           throw invalid('Computer use is not supported on this host')
-        }
-        if (
-          this.deps.remoteDesktopSupported === false &&
-          (record as SettingsPatch).remoteDesktop !== undefined
-        ) {
-          throw invalid('Remote desktop is not supported on this host')
         }
         assertRemoteSettingsPatchAllowed(settings.get(), record)
         const validated = validateSettingsPatch(record)
@@ -1438,18 +1334,6 @@ export class HostAdmin {
         }
         return this.deps.diagnostics.status()
       }
-      case 'diagnostics.startRecording': {
-        if (!this.deps.diagnostics?.startRecording) {
-          throw new AdminError('unavailable', t('hostAdmin.noRecording'))
-        }
-        return this.deps.diagnostics.startRecording()
-      }
-      case 'diagnostics.stopRecording': {
-        if (!this.deps.diagnostics?.stopRecording) {
-          throw new AdminError('unavailable', t('hostAdmin.noRecording'))
-        }
-        return this.deps.diagnostics.stopRecording()
-      }
       case 'diagnostics.clearVerbose': {
         if (!this.deps.diagnostics?.clearVerbose) {
           throw new AdminError('unavailable', t('hostAdmin.noDiagnostics'))
@@ -1470,198 +1354,6 @@ export class HostAdmin {
         }
         this.deps.diagnostics.restartNormally()
         return null
-      }
-      case 'themes.get': {
-        const force =
-          params !== undefined &&
-          params !== null &&
-          typeof params === 'object' &&
-          !Array.isArray(params) &&
-          (params as { force?: unknown }).force === true
-        await this.deps.themes.refresh(force ? { force: true } : undefined)
-        return this.deps.themes.hostThemes()
-      }
-      case 'themes.add': {
-        const { file, text, zipBase64 } = fields(params)
-        if (
-          typeof file !== 'string' ||
-          file.length === 0 ||
-          file.length > FILE_NAME_CHARS ||
-          file.includes('\0')
-        ) {
-          throw invalid(`"file" must be a name of 1 to ${FILE_NAME_CHARS} characters`)
-        }
-        let read: ThemeReadResult
-        if (typeof zipBase64 === 'string') {
-          const estimated = Math.floor((zipBase64.length * 3) / 4)
-          if (estimated > THEME_PACKAGE_MAX_BYTES + 4) {
-            read = { ok: false, error: { code: 'too-large', file, line: 1 } }
-          } else {
-            read = await checkThemeZipBytes(Buffer.from(zipBase64, 'base64'))
-          }
-        } else if (typeof text === 'string') {
-          read = checkThemeText(text, file)
-        } else {
-          throw invalid('"text" or "zipBase64" must be provided')
-        }
-        return this.answered(await this.deps.themes.add(file, read, this.showOnDevice))
-      }
-      case 'themes.replace':
-        return this.answered(await this.deps.themes.replace(fields(params).token))
-      case 'themes.remove':
-        await this.deps.themes.remove(fields(params).id)
-        return null
-      case 'themes.path':
-        return this.deps.themes.fileOf(fields(params).id)
-      case 'themes.installMarketplace': {
-        const { listingId, update, use } = fields(params)
-        return this.answered(
-          await this.deps.themes.installMarketplace(
-            listingId,
-            { update: update === true, use: use === true },
-            this.showOnDevice,
-          ),
-        )
-      }
-      case 'themes.css': {
-        const { id } = fields(params)
-        if (typeof id !== 'string' || !THEME_ID.test(id)) throw invalid('Not a theme id')
-        return (await this.deps.themes.readPackageCss?.(id)) ?? null
-      }
-      case 'themes.components': {
-        const { id } = fields(params)
-        if (typeof id !== 'string' || !THEME_ID.test(id)) throw invalid('Not a theme id')
-        return (await this.deps.themes.readComponents?.(id)) ?? []
-      }
-      case 'themes.readTweakCss': {
-        const { id } = fields(params)
-        if (typeof id !== 'string' || !THEME_ID.test(id)) throw invalid('Not a theme id')
-        return (await this.deps.themes.readTweakCss?.(id)) ?? ''
-      }
-      case 'themes.asset': {
-        const { id, asset } = fields(params)
-        if (typeof id !== 'string' || !THEME_ID.test(id)) throw invalid('Not a theme id')
-        if (typeof asset !== 'string' || asset.length === 0 || asset.length > 512) {
-          throw invalid('Not a theme asset path')
-        }
-        const loaded = (await this.deps.themes.readPackageAssetBytes?.(id, asset)) ?? null
-        if (!loaded) return null
-        return {
-          mimeType: loaded.mimeType,
-          dataBase64: loaded.bytes.toString('base64'),
-        }
-      }
-      case 'themes.setTweak': {
-        const { id, tweak, cssText } = fields(params)
-        if (typeof id !== 'string' || !THEME_ID.test(id)) throw invalid('Not a theme id')
-        if (!tweak || typeof tweak !== 'object' || Array.isArray(tweak)) {
-          throw invalid('"tweak" must be an object')
-        }
-        if (cssText !== undefined && cssText !== null && typeof cssText !== 'string') {
-          throw invalid('"cssText" must be a string or null')
-        }
-        if (!this.deps.themes.setTweak) {
-          return {
-            ok: false,
-            error: { code: 'invalid-field', path: 'id', file: 'tweak.json', line: 1 },
-          }
-        }
-        const res = await this.deps.themes.setTweak(id, {
-          tweak: tweak as ThemeTweak,
-          ...(cssText !== undefined ? { cssText: cssText as string | null } : {}),
-        })
-        if (!res.ok) return res
-        return { ok: true, themes: this.deps.themes.hostThemes() }
-      }
-      case 'themes.clearTweak': {
-        const { id } = fields(params)
-        if (typeof id !== 'string' || !THEME_ID.test(id)) throw invalid('Not a theme id')
-        await this.deps.themes.clearTweak?.(id)
-        return this.deps.themes.hostThemes()
-      }
-      case 'themes.addTweakAsset': {
-        const { id, category, fileName, dataBase64 } = fields(params)
-        if (typeof id !== 'string' || !THEME_ID.test(id)) throw invalid('Not a theme id')
-        const allowedCategories: readonly ThemeTweakAssetCategory[] = [
-          'background',
-          'font',
-          'icon',
-          'sound',
-          'code',
-          'cssImage',
-        ]
-        if (
-          typeof category !== 'string' ||
-          !allowedCategories.includes(category as ThemeTweakAssetCategory)
-        ) {
-          throw invalid('Invalid tweak asset category')
-        }
-        if (
-          typeof fileName !== 'string' ||
-          fileName.length === 0 ||
-          fileName.length > FILE_NAME_CHARS ||
-          fileName.includes('\0')
-        ) {
-          throw invalid(`"fileName" must be a name of 1 to ${FILE_NAME_CHARS} characters`)
-        }
-        if (typeof dataBase64 !== 'string') throw invalid('"dataBase64" must be a string')
-        const estimated = Math.floor((dataBase64.length * 3) / 4)
-        if (estimated > THEME_PACKAGE_MAX_BYTES + 4) {
-          return {
-            status: 'failed',
-            file: fileName,
-            error: { code: 'too-large', file: fileName, line: 1 },
-          }
-        }
-        if (!this.deps.themes.addTweakAssetBytes) {
-          return { status: 'failed', file: fileName, error: { code: 'unreadable' } }
-        }
-        const added = await this.deps.themes.addTweakAssetBytes(
-          id,
-          category as ThemeTweakAssetCategory,
-          fileName,
-          Buffer.from(dataBase64, 'base64'),
-        )
-        if (added.status === 'added') {
-          return { status: 'added', asset: added.asset, themes: this.deps.themes.hostThemes() }
-        }
-        if (added.status === 'failed') return added
-        return { status: 'failed', file: fileName, error: { code: 'unreadable' } }
-      }
-      case 'themes.removeTweakAsset': {
-        const { id, asset } = fields(params)
-        if (typeof id !== 'string' || !THEME_ID.test(id)) throw invalid('Not a theme id')
-        if (typeof asset !== 'string' || asset.length === 0 || asset.length > 512) {
-          throw invalid('Not a tweak asset path')
-        }
-        await this.deps.themes.removeTweakAsset?.(id, asset)
-        return this.deps.themes.hostThemes()
-      }
-      case 'themes.exportPackage': {
-        const { id, metadata } = fields(params)
-        if (typeof id !== 'string' || !THEME_ID.test(id)) throw invalid('Not a theme id')
-        if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata)) {
-          throw invalid('"metadata" must be an object')
-        }
-        if (!this.deps.themes.buildMergedPackage) {
-          return {
-            status: 'failed',
-            error: { code: 'invalid-field', path: 'id', file: 'theme.json', line: 1 },
-          }
-        }
-        const built = await this.deps.themes.buildMergedPackage(
-          id,
-          metadata as ThemePackageExportMetadata,
-        )
-        if (!built.ok) return { status: 'failed', error: built.error }
-        const zipBytes = await zipThemePackageFiles(built.pkg.files)
-        const slug = themeSlug(built.pkg.theme.name) || 'theme'
-        return {
-          status: 'exported',
-          fileName: `${slug}.zip`,
-          zipBase64: zipBytes.toString('base64'),
-          fileCount: built.pkg.files.length,
-        }
       }
       case 'artifacts.thumbnail': {
         if (!this.deps.thumbnail) {
@@ -1695,24 +1387,6 @@ export class HostAdmin {
           })
         }
         return pdf.toString('base64')
-      }
-      case 'host.report': {
-        if (!this.deps.report) throw new AdminError('unavailable', t('hostAdmin.noReports'))
-        let request: ReportRequest
-        try {
-          request = parseReportRequest(fields(params).request)
-        } catch (error) {
-          throw invalid((error as Error).message)
-        }
-        return this.deps.report(request)
-      }
-      case 'host.submitReport': {
-        if (!this.deps.submitReport) {
-          throw new AdminError('unavailable', t('hostAdmin.noSubmit'))
-        }
-        const { ref } = fields(params)
-        if (typeof ref !== 'string' || ref.length > 100) throw invalid("ref must be a bundle's id")
-        return this.deps.submitReport(ref)
       }
       case 'account.attach': {
         const record = fields(params)

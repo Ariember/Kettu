@@ -6,7 +6,6 @@
 // again the requests the host did not read.
 
 import { networkInterfaces, type NetworkInterfaceInfo } from 'node:os'
-import { REMOTE_DESKTOP_ID } from '@shared/remote-desktop'
 import type { DaemonDelegationMode } from '@shared/account-api'
 import type { BrowserForward } from '@shared/browser'
 import type { DelegateDaemonAnswer } from '@shared/host-control'
@@ -7705,10 +7704,7 @@ function waitDataLaneWelcome(
  * `sh.kettu.remote-desktop` blocks `community-relay` and `main-relay` (`'no-community'`) while
  * allowing `lan-direct`, `direct`, `ssh`, `p2p`, `own-relay`, and paid `official-relay`.
  */
-export function dataLaneRelayPolicy(target: LaneTarget): DataLaneRelayPolicy {
-  if (target.kind === 'plugin' && target.pluginId === REMOTE_DESKTOP_ID) {
-    return 'no-community'
-  }
+export function dataLaneRelayPolicy(_target: LaneTarget): DataLaneRelayPolicy {
   return 'any'
 }
 

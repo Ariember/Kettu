@@ -349,7 +349,7 @@ describe('sync merge engine & local backup rollback', () => {
     })
     const s2 = await store.createBackup({
       reason: 'pre-sync-2',
-      domains: ['settings', 'themes'],
+      domains: ['settings', 'skills'],
       itemCount: 2,
       state: { theme: 'dark', count: 2 },
       now: 1002,
@@ -405,7 +405,7 @@ describe('sync merge engine & local backup rollback', () => {
     })
     const s2 = await store.createBackup({
       reason: 'pre-sync-2',
-      domains: ['settings', 'themes'],
+      domains: ['settings', 'skills'],
       itemCount: 2,
       state: { theme: 'dark', count: 2 },
       now: 1002,

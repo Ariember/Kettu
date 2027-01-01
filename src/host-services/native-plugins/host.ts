@@ -11,7 +11,6 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   compareNativePluginVersions,
-  REMOTE_DESKTOP_PLUGIN_ID,
   DYNAMIC_ISLAND_PLUGIN_ID,
   isNativePluginCompatible,
   isNativePluginId,
@@ -42,7 +41,6 @@ import { ISLAND_PROTOCOL, MAX_LINE_BYTES } from '../island/protocol'
 import { readJsonFile, quarantineFile, writeFileAtomic } from '../json-file'
 import type { Logger } from '../log'
 import { forgetUnread, isUnread, noteUnread } from '../unread-files'
-import { REMOTE_DESKTOP_IPC_PROTOCOL_VERSION } from '@shared/remote-desktop'
 import { DOWNLOADS_URL } from '../update-sources'
 import {
   canReadFile,
@@ -773,68 +771,6 @@ function emptyStoredEntry(): StoredNativePluginEntry {
     previousSizeBytes: null,
     installedAt: null,
     updatedAt: null,
-  }
-}
-
-/** Dynamic Island 独立发版通道的首个默认版本号（不再绑定 Kettu 主版本号）。 */
-export const DEFAULT_REMOTE_DESKTOP_VERSION = '1.0.0'
-const DEFAULT_REMOTE_DESKTOP_SIZE_BYTES = 2_400_000
-export function createRemoteDesktopManifestEntry(
-  pluginVersion: string = DEFAULT_REMOTE_DESKTOP_VERSION,
-  platform: NodeJS.Platform = process.platform,
-  arch: string = process.arch,
-): NativePluginManifestEntry {
-  const version =
-    pluginVersion && /^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$/.test(pluginVersion)
-      ? pluginVersion
-      : DEFAULT_REMOTE_DESKTOP_VERSION
-  const isWin = platform === 'win32'
-  const binaryName = isWin ? 'kettu-remote-desktop.exe' : 'kettu-remote-desktop'
-  const assetName = isWin
-    ? `kettu-remote-desktop-win32-${arch === 'arm64' ? 'arm64' : 'x64'}.exe`
-    : 'kettu-remote-desktop-darwin-universal'
-  return {
-    id: REMOTE_DESKTOP_PLUGIN_ID,
-    name: 'Remote Desktop',
-    version,
-    publisher: '@kettu-labs',
-    official: true,
-    runtimeTier: 3,
-    category: 'desktop',
-    headless: false,
-    streamBus: true,
-    permissions: ['remote.hosts', 'remote.stream', 'desktop.control'],
-    platforms: ['darwin', 'win32'],
-    arches: ['arm64', 'x64'],
-    binaryName,
-    sizeBytes: DEFAULT_REMOTE_DESKTOP_SIZE_BYTES,
-    // Placeholder digest for local dev / offline bundled testing; release channels replace it with signed SHA-256.
-    sha256: '0'.repeat(64),
-    urls: {
-      mirror: `${DOWNLOADS_URL}/native-plugins/${encodeURIComponent(REMOTE_DESKTOP_PLUGIN_ID)}/v${encodeURIComponent(version)}/${encodeURIComponent(assetName)}`,
-      github: `${PLUGINS_GITHUB_RELEASES_URL}/download/remote-desktop-v${encodeURIComponent(version)}/${encodeURIComponent(assetName)}`,
-    },
-    minProtocolVersion: REMOTE_DESKTOP_IPC_PROTOCOL_VERSION,
-    maxProtocolVersion: REMOTE_DESKTOP_IPC_PROTOCOL_VERSION,
-    signingIdentity: 'KettuAI · Team 5PY8L3B2PV',
-    license: 'AGPL-3.0',
-    notarized: true,
-    locales: {
-      en: {
-        title: 'Remote Desktop',
-        summary:
-          'Stream this computer’s screen and control mouse and keyboard from Oinas on another computer or a paired Kettu web or mobile client over end-to-end encryption.',
-        description:
-          'Hardware-accelerated native screen capture and input helper for macOS and Windows. Runs on demand only while you explicitly enable local remote desktop access, shows a non-dismissible top-of-screen indicator during every session, and disconnects instantly with a global emergency shortcut.',
-      },
-      'zh-CN': {
-        title: '远程桌面',
-        summary:
-          '通过端到端加密通道，从你已配对的桌面、网页或移动设备实时查看并操控此电脑的桌面画面。',
-        description:
-          '面向 macOS 与 Windows 的硬件加速原生屏幕采集与键鼠控制辅助程序。仅在你本机明确开启并授权后按需启动，连接期间屏幕顶部始终显示不可隐藏的状态条，并支持全局快捷键一键断开。',
-      },
-    },
   }
 }
 

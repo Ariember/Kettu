@@ -34,7 +34,6 @@ import {
 import type { MarketServer, MarketSkill } from '@shared/marketplace'
 import type { HostRelayRoute } from '@shared/remote/hosts'
 import { DEFAULT_SETTINGS, type HostSettings } from '@shared/settings'
-import { BUILTIN_THEME_ID, parseThemeFile, THEME_FORMAT, type Theme } from '@shared/themes'
 import { BotManager } from '../../agent-host/bots/manager'
 import type { BotSessionBridge } from '../../agent-host/bots/manager-deps'
 import { CommandsService, USER_COMMANDS_DIR } from '../../agent-host/commands/service'
@@ -59,7 +58,6 @@ import { SettingsStore } from '../settings'
 import { Sharing } from '../sharing'
 import { SshSecretsStore } from '../ssh-secrets'
 import { SshVault, sshVaultFile } from '../ssh-vault'
-import { readThemeFolder, readThemeSources, ThemeStore } from '../themes'
 import { SyncBackendError } from './cloud-backend'
 import { InMemorySyncKeyStore } from './crypto'
 import { DesktopLocalSyncAdapter } from './local-adapter'
@@ -1570,167 +1568,7 @@ describe('DesktopLocalSyncAdapter + ConfigSyncService 端到端测试', () => {
   })
 })
 
-describe('DesktopLocalSyncAdapter 回归修复验证 (#5173, #5175, #5176, #5177, #5178)', () => {
-  const SAMPLE_THEME: Theme = {
-    name: 'Paper Terracotta',
-    author: 'Kettu Test',
-    version: '1.0.0',
-    light: {
-      colors: {
-        'bg-app': '#f7f3ed',
-        'bg-sidebar': '#efe9e0',
-        'text-primary': '#2c2520',
-      },
-    },
-    dark: {
-      colors: {
-        'bg-app': '#1d1916',
-        'bg-sidebar': '#161310',
-        'text-primary': '#f2ebe3',
-      },
-    },
-  }
-
-  async function createRealThemeStore(userDataPath: string): Promise<ThemeStore> {
-    const dir = path.join(userDataPath, 'themes')
-    const sourcesFile = path.join(userDataPath, 'theme-sources.json')
-    return new ThemeStore(
-      await readThemeFolder(dir),
-      await readThemeSources(sourcesFile),
-      BUILTIN_THEME_ID,
-      {
-        dir,
-        sourcesFile,
-        select: () => {},
-        changed: () => {},
-      },
-    )
-  }
-
-  it('#5173: 主题落盘补全 kettuTheme: THEME_FORMAT，真实 ThemeStore 回环通过且解析失败不推删除墓碑', async () => {
-    const vault = new FakeSyncVaultServer()
-    const dirA = path.join(root, 'theme-dev-a')
-    const dirB = path.join(root, 'theme-dev-b')
-    await mkdir(path.join(dirA, 'themes'), { recursive: true })
-    await mkdir(path.join(dirB, 'themes'), { recursive: true })
-
-    await writeFile(
-      path.join(dirA, 'themes', 'paper-terracotta.json'),
-      `${JSON.stringify({ kettuTheme: THEME_FORMAT, ...SAMPLE_THEME }, null, 2)}\n`,
-      'utf8',
-    )
-
-    const settingsA = await SettingsStore.load(dirA)
-    const settingsB = await SettingsStore.load(dirB)
-    const themesA = await createRealThemeStore(dirA)
-    const themesB = await createRealThemeStore(dirB)
-
-    expect(themesA.state().installed.map((t) => t.id)).toContain('paper-terracotta')
-
-    const adapterA = new DesktopLocalSyncAdapter({
-      userDataPath: dirA,
-      settings: settingsA,
-      themes: themesA,
-    })
-    const adapterB = new DesktopLocalSyncAdapter({
-      userDataPath: dirB,
-      settings: settingsB,
-      themes: themesB,
-    })
-
-    const serviceA = new ConfigSyncService({
-      userDataPath: dirA,
-      getDeviceId: () => 'theme-a',
-      getDeviceName: () => 'Theme A',
-      getAccountStatus: () => PRO_ACCOUNT,
-      isCloudEnabled: () => true,
-      getAccessToken: async () => 'token',
-      keyStore: new InMemorySyncKeyStore(),
-      adapter: adapterA,
-      createBackend: () => vault,
-    })
-    const serviceB = new ConfigSyncService({
-      userDataPath: dirB,
-      getDeviceId: () => 'theme-b',
-      getDeviceName: () => 'Theme B',
-      getAccountStatus: () => PRO_ACCOUNT,
-      isCloudEnabled: () => true,
-      getAccessToken: async () => 'token',
-      keyStore: new InMemorySyncKeyStore(),
-      adapter: adapterB,
-      createBackend: () => vault,
-    })
-
-    try {
-      await serviceA.start()
-      await serviceB.start()
-
-      const { state: stateA, recovery } = await serviceA.enableFresh()
-      expect(stateA.error).toBeNull()
-
-      const stateB = await serviceB.restoreWithRecoveryCode(recovery.recoveryCode)
-      expect(stateB.error).toBeNull()
-
-      // 1. 验证落盘 JSON 含有 kettuTheme: 1，可通过 parseThemeFile() 与 ThemeStore 校验
-      const diskRaw = await readFile(path.join(dirB, 'themes', 'paper-terracotta.json'), 'utf8')
-      const diskJson = JSON.parse(diskRaw) as Record<string, unknown>
-      expect(diskJson.kettuTheme).toBe(THEME_FORMAT)
-      expect(parseThemeFile(diskRaw).ok).toBe(true)
-      expect(themesB.state().installed.map((t) => t.id)).toContain('paper-terracotta')
-      expect(themesB.failedThemeIds()).toEqual([])
-
-      // 2. B 机再次同步不会误推删除墓碑
-      expect((await serviceB.syncNow()).error).toBeNull()
-      const vaultItemBefore = vault.store.get('themes\0paper-terracotta')
-      expect(vaultItemBefore?.deleted).toBe(false)
-
-      // 3. 模拟磁盘主题文件损坏导致 ThemeStore 解析失败（not-theme），再同步绝不向云端推送删除墓碑
-      await writeFile(
-        path.join(dirB, 'themes', 'paper-terracotta.json'),
-        `${JSON.stringify(SAMPLE_THEME, null, 2)}\n`,
-        'utf8',
-      )
-      await themesB.refresh()
-      expect(themesB.state().installed).toEqual([])
-      expect(themesB.failedThemeIds()).toEqual(['paper-terracotta'])
-
-      expect((await serviceB.syncNow()).error).toBeNull()
-      const vaultItemAfter = vault.store.get('themes\0paper-terracotta')
-      expect(vaultItemAfter?.deleted).toBe(false)
-
-      // A 机同步后仍保留该主题，未被 B 机失败文件误删
-      expect((await serviceA.syncNow()).error).toBeNull()
-      expect(themesA.state().installed.map((t) => t.id)).toContain('paper-terracotta')
-
-      // 4. 快照还原同样写出含 kettuTheme 的合法 JSON
-      await adapterB.restoreBackupState(
-        {
-          settings: {},
-          themes: {
-            'paper-terracotta': { kind: 'custom', id: 'paper-terracotta', theme: SAMPLE_THEME },
-          },
-          skills: {},
-          mcp: {},
-          workflows: {},
-          'commands-roles': {},
-          optional: {},
-          memory: {},
-          secrets: {},
-          'hosts-network': {},
-          'tasks-board': {},
-          'client-prefs': {},
-          warnings: [],
-        },
-        { domains: ['themes'] },
-      )
-      expect(themesB.failedThemeIds()).toEqual([])
-      expect(themesB.state().installed.map((t) => t.id)).toContain('paper-terracotta')
-    } finally {
-      serviceA.stop()
-      serviceB.stop()
-    }
-  })
-
+describe('DesktopLocalSyncAdapter 回归修复验证 (#5175, #5176, #5177, #5178)', () => {
   it('#5175: commands-roles 统一读写 marketplace/commands 与 marketplace/roles，对接真实 CommandsService/RolesService', async () => {
     const vault = new FakeSyncVaultServer()
     const dirA = path.join(root, 'cmd-role-a')
@@ -2235,206 +2073,6 @@ describe('DesktopLocalSyncAdapter 回归修复验证 (#5173, #5175, #5176, #5177
     expect(unavailableLegacyInput.secretsVault?.ownRelayKey).toBeUndefined()
 
     await sharing.flush()
-  })
-
-  it('#5371: syncs catalog themes through ThemeStore preserving source/version, syncs format 2 packages, and falls back to Kettu on synced delete of chosen theme', async () => {
-    const vault = new FakeSyncVaultServer()
-    const dirA = path.join(root, 'theme-5371-a')
-    const dirB = path.join(root, 'theme-5371-b')
-    await mkdir(path.join(dirA, 'themes'), { recursive: true })
-    await mkdir(path.join(dirB, 'themes'), { recursive: true })
-
-    const catalogJson = Buffer.from(
-      `${JSON.stringify(
-        {
-          kettuTheme: 1,
-          name: 'Nord',
-          author: 'Arctic',
-          version: '1.4.0',
-          light: { colors: { 'bg-app': '#eceff4', 'text-primary': '#2e3440' } },
-          dark: { colors: { 'bg-app': '#2e3440', 'text-primary': '#eceff4' } },
-        },
-        null,
-        2,
-      )}\n`,
-      'utf8',
-    )
-    const { createHash } = await import('node:crypto')
-    const marketSha = createHash('sha256').update(catalogJson).digest('hex')
-    const themeMarket = {
-      cloudEnabled: () => true,
-      call: async (call: { kind: string; path?: string }) => {
-        if (call.kind === 'listing') {
-          return {
-            result: {
-              id: 'nordaaaa23',
-              handle: 'kettu-labs',
-              slug: 'nord',
-              name: 'Nord',
-              kind: 'theme' as const,
-              description: 'Nord palette.',
-              visibility: 'public' as const,
-              official: true,
-              version: '1.4.0',
-              versions: ['1.4.0'],
-              installs: 5,
-              updatedAt: '2026-12-12T00:00:00Z',
-              mine: false,
-            },
-          }
-        }
-        if (call.kind === 'version') {
-          return {
-            result: {
-              files: [{ path: 'theme.json', size: catalogJson.byteLength, sha256: marketSha }],
-            },
-          }
-        }
-        if (call.kind === 'file' && call.path === 'theme.json') {
-          return {
-            result: { data: catalogJson.toString('base64'), sha256: marketSha },
-          }
-        }
-        if (call.kind === 'install') return { result: null }
-        return { error: { code: 'not_found' as const, status: 404, message: 'not found' } }
-      },
-    }
-
-    const makeWiredStore = async (userDataPath: string, settings: SettingsStore) => {
-      const dir = path.join(userDataPath, 'themes')
-      const sourcesFile = path.join(userDataPath, 'theme-sources.json')
-      const store = new ThemeStore(
-        await readThemeFolder(dir),
-        await readThemeSources(sourcesFile),
-        settings.get().appearance.colorTheme,
-        {
-          dir,
-          sourcesFile,
-          market: themeMarket,
-          select: (id) => {
-            settings.update({ appearance: { colorTheme: id } })
-          },
-          changed: () => {},
-        },
-      )
-      settings.onChange((next) => store.choose(next.appearance.colorTheme))
-      return store
-    }
-
-    const settingsA = await SettingsStore.load(dirA)
-    const settingsB = await SettingsStore.load(dirB)
-    const themesA = await makeWiredStore(dirA, settingsA)
-    const themesB = await makeWiredStore(dirB, settingsB)
-
-    // Install Nord from Marketplace on A, plus a format 2 custom package with CSS and an asset.
-    expect((await themesA.installMarketplace('nordaaaa23', { use: true })).status).toBe('installed')
-    settingsA.update({ appearance: { themeMix: { backgrounds: 'glass-pack' } } })
-
-    const pkgDir = path.join(dirA, 'themes', 'glass-pack')
-    const pngBytes = Buffer.from([
-      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
-      0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
-    ])
-    await mkdir(path.join(pkgDir, 'assets'), { recursive: true })
-    await writeFile(
-      path.join(pkgDir, 'theme.json'),
-      JSON.stringify({
-        kettuTheme: 2,
-        name: 'Glass Pack',
-        backgrounds: { window: { src: 'assets/bg.png' } },
-        dark: { colors: { 'bg-app': '#101218', 'text-primary': '#eef2f6' } },
-      }),
-      'utf8',
-    )
-    await writeFile(
-      path.join(pkgDir, 'theme.css'),
-      '.shell { background-image: url("assets/bg.png"); }\n',
-      'utf8',
-    )
-    await writeFile(path.join(pkgDir, 'assets', 'bg.png'), pngBytes)
-    await themesA.refresh()
-
-    const adapterA = new DesktopLocalSyncAdapter({
-      userDataPath: dirA,
-      settings: settingsA,
-      themes: themesA,
-    })
-    const adapterB = new DesktopLocalSyncAdapter({
-      userDataPath: dirB,
-      settings: settingsB,
-      themes: themesB,
-    })
-
-    const serviceA = new ConfigSyncService({
-      userDataPath: dirA,
-      getDeviceId: () => 'sync-5371-a',
-      getDeviceName: () => 'Sync 5371 A',
-      getAccountStatus: () => PRO_ACCOUNT,
-      isCloudEnabled: () => true,
-      getAccessToken: async () => 'token',
-      keyStore: new InMemorySyncKeyStore(),
-      adapter: adapterA,
-      createBackend: () => vault,
-    })
-    const serviceB = new ConfigSyncService({
-      userDataPath: dirB,
-      getDeviceId: () => 'sync-5371-b',
-      getDeviceName: () => 'Sync 5371 B',
-      getAccountStatus: () => PRO_ACCOUNT,
-      isCloudEnabled: () => true,
-      getAccessToken: async () => 'token',
-      keyStore: new InMemorySyncKeyStore(),
-      adapter: adapterB,
-      createBackend: () => vault,
-    })
-
-    try {
-      await serviceA.start()
-      await serviceB.start()
-
-      const { state: stateA, recovery } = await serviceA.enableFresh()
-      expect(stateA.error).toBeNull()
-
-      const stateB = await serviceB.restoreWithRecoveryCode(recovery.recoveryCode)
-      expect(stateB.error).toBeNull()
-
-      // Device B receives Nord with Marketplace source intact, Glass Pack with assets, and themeMix.
-      const nordB = themesB.state().installed.find((t) => t.id === 'nord')
-      expect(nordB?.marketplace).toEqual({
-        listingId: 'nordaaaa23',
-        version: '1.4.0',
-        handle: 'kettu-labs',
-        official: true,
-      })
-      const sourcesB = JSON.parse(
-        await readFile(path.join(dirB, 'theme-sources.json'), 'utf8'),
-      ) as { marketplace: Record<string, { listingId: string; version: string }> }
-      expect(sourcesB.marketplace.nord).toMatchObject({ listingId: 'nordaaaa23', version: '1.4.0' })
-      expect(settingsB.get().appearance.themeMix).toEqual({ backgrounds: 'glass-pack' })
-
-      const glassB = themesB.state().installed.find((t) => t.id === 'glass-pack')
-      expect(glassB?.hasCss).toBe(true)
-      expect(glassB?.assets).toEqual(['assets/bg.png'])
-
-      // Choose glass-pack locally on B, then apply a synced deletion of glass-pack only.
-      settingsB.update({ appearance: { colorTheme: 'glass-pack' } })
-      expect(themesB.state().chosen).toBe('glass-pack')
-      expect(themesB.state().failed).toBeNull()
-
-      await adapterB.applyRemoteChanges({
-        settings: {},
-        upserts: [],
-        deletes: [{ domain: 'themes', itemId: 'glass-pack' }],
-      })
-
-      expect(settingsB.get().appearance.colorTheme).toBe(BUILTIN_THEME_ID)
-      expect(themesB.state().chosen).toBe(BUILTIN_THEME_ID)
-      expect(themesB.state().failed).toBeNull()
-      expect(themesB.state().installed.some((t) => t.id === 'glass-pack')).toBe(false)
-    } finally {
-      serviceA.stop()
-      serviceB.stop()
-    }
   })
 
   it('defers unmapped project memories and metadata on first sync instead of tombstoning cloud data, and applies them once registered (#5964)', async () => {
@@ -4618,8 +4256,6 @@ describe('DesktopLocalSyncAdapter remote delete failure reporting and anti-resur
     const bareAdapter = new DesktopLocalSyncAdapter({ userDataPath: dir, settings })
     const encodedRelayKeyId = encodeSyncItemId('service:own-relay-key:lab')
     const bareDeletes = [
-      { domain: 'themes' as const, itemId: 'ocean-dark' },
-      { domain: 'themes' as const, itemId: 'tweak:ocean-dark' },
       { domain: 'optional' as const, itemId: 'ssh-bookmark:srv-1' },
       { domain: 'optional' as const, itemId: 'ssh-credential:cred-1' },
       { domain: 'hosts-network' as const, itemId: 'ssh-bookmark:srv-2' },
@@ -4642,18 +4278,6 @@ describe('DesktopLocalSyncAdapter remote delete failure reporting and anti-resur
     })
     expect(bareRes.deletes).toEqual(
       expect.arrayContaining([
-        {
-          domain: 'themes',
-          itemId: 'ocean-dark',
-          status: 'failed',
-          reason: 'theme_store_unavailable',
-        },
-        {
-          domain: 'themes',
-          itemId: 'tweak:ocean-dark',
-          status: 'failed',
-          reason: 'theme_store_unavailable',
-        },
         {
           domain: 'optional',
           itemId: 'ssh-bookmark:srv-1',
@@ -4756,14 +4380,6 @@ describe('DesktopLocalSyncAdapter remote delete failure reporting and anti-resur
       const failingAdapter = new DesktopLocalSyncAdapter({
         userDataPath: dir,
         settings,
-        themes: {
-          removeSyncedTheme: async () => {
-            throw new Error('theme rm EBUSY')
-          },
-          removeSyncedThemeTweak: async () => {
-            throw new Error('tweak rm EBUSY')
-          },
-        } as unknown as ThemeStore,
         sshVault: {
           deleteServers: async () => {
             throw new Error('ssh vault write failed')
@@ -4829,8 +4445,6 @@ describe('DesktopLocalSyncAdapter remote delete failure reporting and anti-resur
         settings: {},
         upserts: [],
         deletes: [
-          { domain: 'themes', itemId: 'sunset' },
-          { domain: 'themes', itemId: 'tweak:sunset' },
           { domain: 'commands-roles', itemId: 'command:locked-cmd' },
           { domain: 'workflows', itemId: 'locked-wf' },
           { domain: 'hosts-network', itemId: 'own-relay:bad-relay' },
@@ -4853,8 +4467,6 @@ describe('DesktopLocalSyncAdapter remote delete failure reporting and anti-resur
 
       expect(failRes.deletes).toEqual(
         expect.arrayContaining([
-          { domain: 'themes', itemId: 'sunset', status: 'failed', reason: 'theme rm EBUSY' },
-          { domain: 'themes', itemId: 'tweak:sunset', status: 'failed', reason: 'tweak rm EBUSY' },
           expect.objectContaining({
             domain: 'commands-roles',
             itemId: 'command:locked-cmd',
@@ -4962,7 +4574,7 @@ describe('DesktopLocalSyncAdapter remote delete failure reporting and anti-resur
     }
   })
 
-  it('prevents deleted themes, relay keys, and host-managed memories from resurrecting when Device B fails to delete locally', async () => {
+  it('prevents deleted relay keys and host-managed memories from resurrecting when Device B fails to delete locally', async () => {
     const vault = new FakeSyncVaultServer()
     const dirA = path.join(root, 'e2e-7775-a')
     const dirB = path.join(root, 'e2e-7775-b')
@@ -4971,44 +4583,6 @@ describe('DesktopLocalSyncAdapter remote delete failure reporting and anti-resur
 
     const settingsA = await SettingsStore.load(dirA)
     const settingsB = await SettingsStore.load(dirB)
-    const makeThemeStore = async (userDataPath: string): Promise<ThemeStore> => {
-      const dir = path.join(userDataPath, 'themes')
-      const sourcesFile = path.join(userDataPath, 'theme-sources.json')
-      return new ThemeStore(
-        await readThemeFolder(dir),
-        await readThemeSources(sourcesFile),
-        BUILTIN_THEME_ID,
-        {
-          dir,
-          sourcesFile,
-          select: () => {},
-          changed: () => {},
-        },
-      )
-    }
-    const themesA = await makeThemeStore(dirA)
-    const themesB = await makeThemeStore(dirB)
-
-    const sampleTheme: Theme = {
-      name: 'Nordic Slate',
-      author: 'Kettu Test',
-      version: '1.0.0',
-      light: {
-        colors: {
-          'bg-app': '#f8fafc',
-          'bg-sidebar': '#eef2f6',
-          'text-primary': '#0f172a',
-        },
-      },
-      dark: {
-        colors: {
-          'bg-app': '#0f172a',
-          'bg-sidebar': '#1e293b',
-          'text-primary': '#f8fafc',
-        },
-      },
-    }
-    await themesA.applySyncedTheme({ id: 'nordic-slate', kind: 'custom', theme: sampleTheme })
 
     const relayKeysA: Record<string, string> = { lab: 'krk_lab_7775_1234567890abcdef' }
     const relayKeysB: Record<string, string> = {}
@@ -5017,7 +4591,6 @@ describe('DesktopLocalSyncAdapter remote delete failure reporting and anti-resur
     ])
     const memoriesB = new Map<string, { title: string; description: string; body: string }>()
 
-    let failThemeDeleteB = false
     let failRelayKeyDeleteB = false
     let failMemoryDeleteB = false
 
@@ -5080,18 +4653,9 @@ describe('DesktopLocalSyncAdapter remote delete failure reporting and anti-resur
         listProjects: () => [],
       })
 
-    const origRemoveThemeB = themesB.removeSyncedTheme.bind(themesB)
-    const removeThemeSpyB = vi
-      .spyOn(themesB, 'removeSyncedTheme')
-      .mockImplementation(async (id: string) => {
-        if (failThemeDeleteB) throw new Error('theme file locked EBUSY')
-        return origRemoveThemeB(id)
-      })
-
     const adapterA = new DesktopLocalSyncAdapter({
       userDataPath: dirA,
       settings: settingsA,
-      themes: themesA,
       ownRelayKeys: {
         read: async () => ({ ...relayKeysA }),
         set: async (id, key) => {
@@ -5107,7 +4671,6 @@ describe('DesktopLocalSyncAdapter remote delete failure reporting and anti-resur
     const adapterB = new DesktopLocalSyncAdapter({
       userDataPath: dirB,
       settings: settingsB,
-      themes: themesB,
       ownRelayKeys: {
         read: async () => ({ ...relayKeysB }),
         set: async (id, key) => {
@@ -5130,7 +4693,7 @@ describe('DesktopLocalSyncAdapter remote delete failure reporting and anti-resur
       keyStore: keyStoreA,
       backend: vault,
       adapter: adapterA,
-      enabledDomains: ['themes', 'secrets', 'memory'],
+      enabledDomains: ['secrets', 'memory'],
       requireExecutableGate: false,
     })
     const makeManagerB = () =>
@@ -5141,76 +4704,64 @@ describe('DesktopLocalSyncAdapter remote delete failure reporting and anti-resur
         keyStore: keyStoreB,
         backend: vault,
         adapter: adapterB,
-        enabledDomains: ['themes', 'secrets', 'memory'],
+        enabledDomains: ['secrets', 'memory'],
         requireExecutableGate: false,
       })
 
-    try {
-      const { recoveryCode } = await managerA.initializeNewKey()
-      const managerB = makeManagerB()
-      await managerB.importRecoveryCode(recoveryCode)
+    const { recoveryCode } = await managerA.initializeNewKey()
+    const managerB = makeManagerB()
+    await managerB.importRecoveryCode(recoveryCode)
 
-      expect((await managerA.sync()).status).toBe('ok')
-      expect((await managerB.sync()).status).toBe('ok')
-      expect((await themesB.syncInputs()).some((t) => t.id === 'nordic-slate')).toBe(true)
-      expect(relayKeysB.lab).toBe('krk_lab_7775_1234567890abcdef')
-      expect(memoriesB.has('rule-1')).toBe(true)
-      const cursorBeforeDelete = (await managerB.getStatus()).cursor
+    expect((await managerA.sync()).status).toBe('ok')
+    expect((await managerB.sync()).status).toBe('ok')
+    expect(relayKeysB.lab).toBe('krk_lab_7775_1234567890abcdef')
+    expect(memoriesB.has('rule-1')).toBe(true)
+    const cursorBeforeDelete = (await managerB.getStatus()).cursor
 
-      // Device A deletes theme, relay key, and memory, then pushes tombstones.
-      await themesA.removeSyncedTheme('nordic-slate')
-      delete relayKeysA.lab
-      memoriesA.delete('rule-1')
-      const delA = await managerA.sync()
-      expect(delA.status).toBe('ok')
-      expect(delA.deleted).toBe(3)
+    // Device A deletes relay key and memory, then pushes tombstones.
+    delete relayKeysA.lab
+    memoriesA.delete('rule-1')
+    const delA = await managerA.sync()
+    expect(delA.status).toBe('ok')
+    expect(delA.deleted).toBe(2)
 
-      // Device B fails all three local deletes -> cursor stays back, items stay locally undeleted.
-      failThemeDeleteB = true
-      failRelayKeyDeleteB = true
-      failMemoryDeleteB = true
-      const failB1 = await managerB.sync()
-      expect(failB1.status).toBe('ok')
-      expect(failB1.pushed).toBe(0)
-      expect((await managerB.getStatus()).cursor).toBe(cursorBeforeDelete)
-      expect((await themesB.syncInputs()).some((t) => t.id === 'nordic-slate')).toBe(true)
-      expect(relayKeysB.lab).toBe('krk_lab_7775_1234567890abcdef')
-      expect(memoriesB.has('rule-1')).toBe(true)
+    // Device B fails local deletes -> cursor stays back, items stay locally undeleted.
+    failRelayKeyDeleteB = true
+    failMemoryDeleteB = true
+    const failB1 = await managerB.sync()
+    expect(failB1.status).toBe('ok')
+    expect(failB1.pushed).toBe(0)
+    expect((await managerB.getStatus()).cursor).toBe(cursorBeforeDelete)
+    expect(relayKeysB.lab).toBe('krk_lab_7775_1234567890abcdef')
+    expect(memoriesB.has('rule-1')).toBe(true)
 
-      // Restart Device B while local deletes still fail -> zero pushes, zero resurrection on Device A.
-      const restartedB = makeManagerB()
-      const failB2 = await restartedB.sync()
-      expect(failB2.status).toBe('ok')
-      expect(failB2.pushed).toBe(0)
-      expect((await restartedB.getStatus()).cursor).toBe(cursorBeforeDelete)
+    // Restart Device B while local deletes still fail -> zero pushes, zero resurrection on Device A.
+    const restartedB = makeManagerB()
+    const failB2 = await restartedB.sync()
+    expect(failB2.status).toBe('ok')
+    expect(failB2.pushed).toBe(0)
+    expect((await restartedB.getStatus()).cursor).toBe(cursorBeforeDelete)
 
-      const checkA = await managerA.sync()
-      expect(checkA.status).toBe('ok')
-      expect((await themesA.syncInputs()).some((t) => t.id === 'nordic-slate')).toBe(false)
-      expect(relayKeysA.lab).toBeUndefined()
-      expect(memoriesA.has('rule-1')).toBe(false)
+    const checkA = await managerA.sync()
+    expect(checkA.status).toBe('ok')
+    expect(relayKeysA.lab).toBeUndefined()
+    expect(memoriesA.has('rule-1')).toBe(false)
 
-      // Recover local stores on Device B -> pending deletes apply, cursor advances, full convergence.
-      failThemeDeleteB = false
-      failRelayKeyDeleteB = false
-      failMemoryDeleteB = false
-      const recoverB = await restartedB.sync()
-      expect(recoverB.status).toBe('ok')
-      expect(recoverB.pushed).toBe(0)
-      expect((await restartedB.getStatus()).cursor).toBeGreaterThan(cursorBeforeDelete)
-      expect((await themesB.syncInputs()).some((t) => t.id === 'nordic-slate')).toBe(false)
-      expect(relayKeysB.lab).toBeUndefined()
-      expect(memoriesB.has('rule-1')).toBe(false)
+    // Recover local stores on Device B -> pending deletes apply, cursor advances, full convergence.
+    failRelayKeyDeleteB = false
+    failMemoryDeleteB = false
+    const recoverB = await restartedB.sync()
+    expect(recoverB.status).toBe('ok')
+    expect(recoverB.pushed).toBe(0)
+    expect((await restartedB.getStatus()).cursor).toBeGreaterThan(cursorBeforeDelete)
+    expect(relayKeysB.lab).toBeUndefined()
+    expect(memoriesB.has('rule-1')).toBe(false)
 
-      // Follow-up sync confirms zero uploads and permanent deletion on both devices.
-      expect((await restartedB.sync()).pushed).toBe(0)
-      expect((await managerA.sync()).pushed).toBe(0)
-      expect((await themesA.syncInputs()).some((t) => t.id === 'nordic-slate')).toBe(false)
-      expect(relayKeysA.lab).toBeUndefined()
-      expect(memoriesA.has('rule-1')).toBe(false)
-    } finally {
-      removeThemeSpyB.mockRestore()
-    }
+    // Follow-up sync confirms zero uploads and permanent deletion on both devices.
+    expect((await restartedB.sync()).pushed).toBe(0)
+    expect((await managerA.sync()).pushed).toBe(0)
+    expect(relayKeysA.lab).toBeUndefined()
+    expect(memoriesA.has('rule-1')).toBe(false)
   })
 })
 
@@ -5222,8 +4773,6 @@ describe('DesktopLocalSyncAdapter settings and client-prefs field-level merge (#
     settings.update({
       appearance: {
         theme: 'light',
-        colorTheme: BUILTIN_THEME_ID,
-        themeMix: {},
         effortStyle: 'morph',
         effortGlow: false,
         textSize: 15,
@@ -5262,8 +4811,6 @@ describe('DesktopLocalSyncAdapter settings and client-prefs field-level merge (#
             kind: 'client_prefs',
             fields: {
               'appearance.theme': 'dark',
-              'appearance.colorTheme': 'nordic-slate',
-              'appearance.themeMix': { code: BUILTIN_THEME_ID },
               'appearance.effortStyle': 'vernier',
               'appearance.effortGlow': true,
               'appearance.textSize': 'large',
@@ -5287,8 +4834,6 @@ describe('DesktopLocalSyncAdapter settings and client-prefs field-level merge (#
     const updated = settings.get()
     expect(updated.appearance.sidebarHover).toBe(false)
     expect(updated.appearance.theme).toBe('dark')
-    expect(updated.appearance.colorTheme).toBe('nordic-slate')
-    expect(updated.appearance.themeMix).toEqual({ code: BUILTIN_THEME_ID })
     expect(updated.appearance.effortStyle).toBe('vernier')
     expect(updated.appearance.effortGlow).toBe(true)
     expect(updated.appearance.textSize).toBe(16)
@@ -5313,7 +4858,6 @@ describe('DesktopLocalSyncAdapter settings and client-prefs field-level merge (#
     settings.update({
       appearance: {
         theme: 'system',
-        themeMix: { code: BUILTIN_THEME_ID },
         textSize: 15,
         zoom: 1,
         sidebarHover: true,
@@ -5326,7 +4870,6 @@ describe('DesktopLocalSyncAdapter settings and client-prefs field-level merge (#
       settings: {
         'appearance.sidebarHover': false,
         'appearance.theme': 'light',
-        'appearance.themeMix': {},
         'appearance.zoom': undefined,
         startModes: { 'claude-code': 'acceptEdits' },
       },
@@ -5338,7 +4881,6 @@ describe('DesktopLocalSyncAdapter settings and client-prefs field-level merge (#
             kind: 'client_prefs',
             fields: {
               'appearance.theme': 'dark',
-              'appearance.themeMix': { code: 'nordic-slate' },
               'appearance.textSize': 'large',
               'appearance.zoom': 1.25,
               startModes: { 'claude-code': 'plan', codex: 'auto' },
@@ -5353,8 +4895,6 @@ describe('DesktopLocalSyncAdapter settings and client-prefs field-level merge (#
     expect(updated.appearance.sidebarHover).toBe(false)
     // Explicit batch.settings field wins over client-prefs on the same key.
     expect(updated.appearance.theme).toBe('light')
-    // Whole-replaced object field in batch.settings is not deep-merged with stale client-prefs keys.
-    expect(updated.appearance.themeMix).toEqual({})
     // Top-level atomic portable key in batch.settings is not merged with client-prefs keys.
     expect(updated.startModes).toEqual({ 'claude-code': 'acceptEdits' })
     // Non-overlapping and undefined-omitted keys still apply from client-prefs (legacy strings migrate).
@@ -5511,7 +5051,6 @@ describe('DesktopLocalSyncAdapter restoreBackupState unavailableScopes protectio
   function emptyExportedState(overrides: Partial<ExportedSyncItems> = {}): ExportedSyncItems {
     return {
       settings: {},
-      themes: {},
       skills: {},
       mcp: {},
       workflows: {},
@@ -5662,7 +5201,6 @@ describe('DesktopLocalSyncAdapter restoreBackupState unavailableScopes protectio
       // 2. Restore-time readLocalInput reporting unavailableScopes alongside a present alias.
       const readSpy = vi.spyOn(adapter, 'readLocalInput').mockResolvedValue({
         settings: settings.get(),
-        themes: [],
         skills: { disabledBuiltinSkills: [], refs: [] },
         mcp: {
           kettuBuiltin: { off: [], disabledGroups: [], disabledTools: [] },
@@ -6031,7 +5569,6 @@ describe('DesktopLocalSyncAdapter restoreBackupState outcome propagation and ret
   function emptyExportedState(overrides: Partial<ExportedSyncItems> = {}): ExportedSyncItems {
     return {
       settings: {},
-      themes: {},
       skills: {},
       mcp: {},
       workflows: {},

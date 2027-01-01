@@ -30,7 +30,6 @@ import {
   MARKET_ICON_LIMITS,
   MARKET_ICON_TYPES,
   MARKET_PREVIEW_LIMITS,
-  MARKET_THEME_PARTS,
   PIN_PATH,
   PUBLISH_LIMITS,
   VERSION,
@@ -55,8 +54,6 @@ import {
   type MarketRuntimeTier,
   type MarketSharedListing,
   type MarketStandingRecord,
-  type MarketThemePart,
-  type MarketThemeSummary,
   type MarketVersionFiles,
   type MineListing,
   type MineVersion,
@@ -84,16 +81,6 @@ import {
 import { marketplaceAddress, marketplaceShareUrl } from '@shared/marketplace-links'
 import { marketPeopleCallOf, type MarketPeopleCall } from '@shared/market-people'
 import { isPluginReportCategory, type PluginReportCategory } from '@shared/plugin-recalls'
-import {
-  isThemeBackgroundToken,
-  parseColor,
-  parseGradient,
-  LISTING_PREVIEW_TOKENS,
-  PREVIEW_TOKENS,
-  THEME_MODES,
-  THEME_PACKAGE_MAX_BYTES,
-  type ThemeMode,
-} from '@shared/themes'
 import { languageTag } from '@shared/listing-locale'
 import { locale, t } from './i18n'
 import { readBody } from './read-body'
@@ -111,7 +98,6 @@ const MAX_FINDINGS = 30
 /** Largest byte cap for any listing file across all Marketplace kinds. */
 export const MAX_MARKET_FILE_BYTES = Math.max(
   PUBLISH_LIMITS.bytes,
-  THEME_PACKAGE_MAX_BYTES,
   AVATAR_PACK_MAX_BYTES,
   CARD_LIMITS.bytes,
 )
@@ -162,13 +148,9 @@ const KINDS: readonly PublishKind[] = [
   'workflow',
   'plugin',
   'mcp-server',
-  'theme',
   'avatar-pack',
   'card',
 ]
-const THEME_PARTS: ReadonlySet<string> = new Set(MARKET_THEME_PARTS)
-const MAX_PREVIEW_COLOR = 100
-const MAX_PREVIEW_GRADIENT = 512
 const VISIBILITIES: readonly ListingVisibility[] = ['public', 'link', 'private', 'unlisted']
 
 function kindOf(value: unknown): PublishKind | null {
@@ -513,7 +495,6 @@ export function parseMineListing(value: unknown): MineListing {
     ...parseMineListingText(fields),
     ...parseListingRefusal(fields.refusal),
     ...parseMinKettuVersion(fields.minKettuVersion),
-    ...(base.kind === 'theme' ? parseThemeSummary(fields.theme) : {}),
     ...(base.kind === 'avatar-pack' ? parseAvatarPackSummary(fields.avatarPack) : {}),
     ...(base.kind === 'card' ? parseCardSummary(fields.card) : {}),
     versions: Array.isArray(fields.versions) ? fields.versions.map(parseVersion) : [],
@@ -687,67 +668,6 @@ function parseCategory(value: unknown): { category?: string | null } {
   return typeof value === 'string' && value.trim() !== '' ? { category: value.trim() } : {}
 }
 
-function parseThemeSummary(value: unknown): { theme?: MarketThemeSummary } {
-  const fields = record(value)
-  if (!fields) return {}
-  const modes: ThemeMode[] = []
-  if (Array.isArray(fields.modes)) {
-    for (const raw of fields.modes) {
-      if ((raw === 'light' || raw === 'dark') && !modes.includes(raw)) modes.push(raw)
-    }
-  }
-  const preview: Partial<Record<ThemeMode, Record<string, string>>> = {}
-  const rawPreview = record(fields.preview)
-  if (rawPreview) {
-    for (const mode of THEME_MODES) {
-      const rawColors = record(rawPreview[mode])
-      if (!rawColors) continue
-      const colors: Record<string, string> = {}
-      for (const token of [...PREVIEW_TOKENS, ...LISTING_PREVIEW_TOKENS]) {
-        const rawColor = rawColors[token]
-        if (typeof rawColor !== 'string') continue
-        const validColor = rawColor.length <= MAX_PREVIEW_COLOR && parseColor(rawColor) !== null
-        const validGradient =
-          isThemeBackgroundToken(token) &&
-          rawColor.length <= MAX_PREVIEW_GRADIENT &&
-          parseGradient(rawColor) !== null
-        if (validColor || validGradient) colors[token] = rawColor.trim()
-      }
-      if (Object.keys(colors).length > 0) preview[mode] = colors
-    }
-  }
-  const parts: MarketThemePart[] = []
-  if (Array.isArray(fields.parts)) {
-    for (const raw of fields.parts) {
-      if (
-        typeof raw === 'string' &&
-        THEME_PARTS.has(raw) &&
-        !parts.includes(raw as MarketThemePart)
-      ) {
-        parts.push(raw as MarketThemePart)
-      }
-    }
-  }
-  const contrast: Partial<Record<ThemeMode, number>> = {}
-  const rawContrast = record(fields.contrast)
-  if (rawContrast) {
-    for (const mode of THEME_MODES) {
-      if (isCount(rawContrast[mode])) contrast[mode] = rawContrast[mode]
-    }
-  }
-  const image = fields.image === null ? null : parseIcon(fields.image)
-  return {
-    theme: {
-      modes,
-      preview,
-      ...(fields.image !== undefined ? { image } : {}),
-      parts,
-      contrast,
-      css: fields.css === true,
-    },
-  }
-}
-
 function parseAvatarPackAsset(value: unknown): MarketAvatarPackAsset | null {
   const fields = record(value)
   const url = text(fields?.url)
@@ -855,7 +775,6 @@ function parseListing(value: unknown): MarketListing {
       ? fields.versions.filter((v): v is string => typeof v === 'string')
       : [version],
     icon: parseIcon(fields.icon),
-    ...(base.kind === 'theme' ? parseThemeSummary(fields.theme) : {}),
     ...(base.kind === 'avatar-pack' ? parseAvatarPackSummary(fields.avatarPack) : {}),
     ...(base.kind === 'card' ? parseCardSummary(fields.card) : {}),
     ...parseAdds(fields.adds),
