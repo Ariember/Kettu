@@ -165,7 +165,6 @@ export interface DesktopBetaVerificationAccess {
   ensureSignedIn?: () => Promise<boolean>
   fetchStatus(version: string): Promise<BetaVerificationStatus>
   submitVote(input: BetaVoteInput): Promise<BetaVerificationStatus>
-  submitDiagnosticReport?: (description: string) => Promise<string | null>
 }
 
 export interface DesktopUpdatesRuntime {
@@ -187,7 +186,6 @@ export interface DesktopBetaSummary {
   approvePoints: number
   blockPoints: number
   myVerdict: 'approve' | 'block' | null
-  myReportId: string | null
   settlementStatus: 'pending' | 'settled' | null
   settledPoints: number | null
   canVote: boolean
@@ -485,11 +483,9 @@ export function parseBetaVoteRequest(raw: unknown): BetaVoteRequest {
   if (input.verdict === 'block' && !reason) {
     throw new PreviewError('invalid_request')
   }
-  const attachReport = input.attachReport === true
   return {
     verdict: input.verdict,
     reason: input.verdict === 'block' ? reason : null,
-    attachReport: input.verdict === 'block' ? attachReport : false,
   }
 }
 
@@ -2034,7 +2030,6 @@ export class DesktopUpdates {
         approvePoints: 0,
         blockPoints: 0,
         myVerdict: null,
-        myReportId: null,
         settlementStatus: null,
         settledPoints: null,
         canVote: false,
@@ -2070,7 +2065,6 @@ export class DesktopUpdates {
       approvePoints: status.rewards.approveAccuratePoints,
       blockPoints: status.rewards.blockAccuratePoints,
       myVerdict: status.myVote?.verdict ?? null,
-      myReportId: status.myVote?.reportId ?? null,
       settlementStatus: status.myVote?.settlementStatus ?? null,
       settledPoints: status.myVote?.settledPoints ?? null,
       canVote,
@@ -2270,7 +2264,7 @@ export class DesktopUpdates {
       return this.betaSnapshot()
     }
     if (command === 'betaVote' || command === 'vote') {
-      const allowed = new Set(['action', 'command', 'verdict', 'reason', 'attachReport'])
+      const allowed = new Set(['action', 'command', 'verdict', 'reason'])
       if (Object.keys(data).some((k) => !allowed.has(k))) throw new PreviewError('unexpected_field')
       const input = parseBetaVoteRequest(data)
       const access = this.runtime()?.betaVerification
@@ -2281,19 +2275,6 @@ export class DesktopUpdates {
       if (!signedIn) {
         throw new PreviewError('operation_restricted')
       }
-      let reportId: string | null = null
-      if (
-        input.verdict === 'block' &&
-        input.attachReport &&
-        input.reason &&
-        access.submitDiagnosticReport
-      ) {
-        try {
-          reportId = await access.submitDiagnosticReport(input.reason)
-        } catch {
-          reportId = null
-        }
-      }
       try {
         const status = await access.submitVote({
           version: this.current,
@@ -2302,7 +2283,6 @@ export class DesktopUpdates {
           arch: this.arch,
           activeMinutes: this.betaActiveMinutes(),
           reason: input.reason,
-          reportId,
         })
         this.betaCached = { version: this.current, status, fetchedAt: this.now() }
         this.betaLastError = null

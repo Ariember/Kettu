@@ -7,11 +7,10 @@ import { PreviewError } from './protocol'
 export interface Starter {
   settings: boolean
   clientPrefs: boolean
-  themes: boolean
 }
 
 export function parseStarter(raw: unknown): Starter {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw) || Object.keys(raw).length !== 3)
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw) || Object.keys(raw).length !== 2)
     throw new PreviewError('invalid_request')
   const pick = (key: keyof Starter): boolean => {
     const value: unknown = Object.getOwnPropertyDescriptor(raw, key)?.value
@@ -21,7 +20,6 @@ export function parseStarter(raw: unknown): Starter {
   const selection = {
     settings: pick('settings'),
     clientPrefs: pick('clientPrefs'),
-    themes: pick('themes'),
   }
   if (!Object.values(selection).some(Boolean)) throw new PreviewError('invalid_request')
   return selection
@@ -42,7 +40,6 @@ export function freshPreferences(
     // comparisons and local approval. A new grant uses the desktop defaults.
     autoTrustHandoff: previous ? previous.autoTrustHandoff === true : true,
     executableGate: previous ? previous.executableGate !== false : false,
-    ...(selection.themes ? { collections: { themes: true } } : {}),
   }
 }
 

@@ -1,7 +1,6 @@
 // Live review service for GPUI --live mode. Re-validates displayed thread review cards
 // via anchor lookup, digest verification, and explicit decision whitelisting before
 // calling strictly typed host RPCs.
-import { randomBytes } from 'node:crypto'
 import { ARTIFACT_ID } from '@shared/artifacts'
 import { botDeliveryMerged, botDeliveryWaits, type BotDeliveryAction } from '@shared/bot-delivery'
 import {
@@ -36,8 +35,6 @@ import {
   type ThreadEntry,
 } from '@shared/thread'
 import type { ServiceContext } from './live-services'
-import type { ReportAccess } from './live-account'
-import type { LiveDiagnostics } from './live-diagnostics'
 import { openSystemBrowser } from './live-market-calls'
 import {
   LiveReviewHtmlManager,
@@ -97,12 +94,9 @@ const DECIDE_KEYS = new Set([
 const PREVIEW_KEYS = new Set(['action', 'anchor', 'digest', 'state'])
 const PROMOTE_KEYS = new Set(['action', 'anchor', 'digest', 'state'])
 const FILE_ACCESS_OP_KEYS = new Set(['action', 'anchor', 'digest', 'op'])
-const REPORT_SAVE_KEYS = new Set(['action', 'anchor', 'digest', 'saveToken'])
 const BOT_LINK_KEYS = new Set(['action', 'anchor', 'digest', 'target'])
 const BOT_LINK_TARGET_RE =
   /^(?:open_bot|open_session|copy_session|edit_create|open_memory|open_task|save_workflow|publish_workflow|(?:dispatch|job|handoff_file|deliverable):(?:0|[1-9]\d?))$/
-const REPORT_SAVE_TTL_MS = 10 * 60 * 1000
-const MAX_REPORT_SAVE_TOKENS = 8
 const HEX_64_RE = /^[a-f0-9]{64}$/
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
 const FORBIDDEN_ID_RE = /[\p{Cc}\ud800-\udfff]/u
@@ -142,26 +136,11 @@ export interface WireReviewResult {
   decision: WireReviewDecision
   digest: string
   openArtifactId?: string
-  reportOutcome?: 'sent' | 'saved' | 'save_required'
-  reportId?: string
-  saveToken?: string
-  zipBase64?: string
-  fallbackReason?: string
-}
-
-export interface WireProblemReportCancelResult {
-  ok: true
-  cancelled: true
-  anchor: string
-  digest: string
 }
 
 export interface ReviewServiceOptions {
   computer?: Pick<import('./live-desktop-preferences').LocalComputer, 'generation' | 'canApprove'>
   enableComputerUse?: () => Promise<void>
-  diagnostics?: LiveDiagnostics
-  reportAccess?: () => Promise<ReportAccess | null>
-  submitProblemReport?: (input: { sessionId: string; entryId: string }) => Promise<void>
   openFileAccessSettings?: () => Promise<void>
   openExternalUrl?: (url: string, signal: AbortSignal) => Promise<void>
   readSessionBlob?: SessionBlobReader
@@ -296,37 +275,8 @@ interface ParsedBotLinkRequest {
   target: string
 }
 
-interface ParsedCompleteProblemReportSaveRequest {
-  action: 'completeProblemReportSave'
-  anchor: string
-  digest: string
-  saveToken: string
-}
-
-interface ParsedCancelProblemReportSaveRequest {
-  action: 'cancelProblemReportSave'
-  anchor: string
-  digest: string
-  saveToken: string
-}
-
-interface PendingReportSave {
-  token: string
-  rowId: number
-  sessionId: string
-  anchor: string
-  entryId: string
-  digest: string
-  expiresAt: number
-}
-
 interface DispatchOutcome {
   openArtifactId?: string
-  reportOutcome?: 'sent' | 'saved' | 'save_required'
-  reportId?: string
-  saveToken?: string
-  zipBase64?: string
-  fallbackReason?: string
 }
 
 type ParsedReviewRequest =
@@ -335,8 +285,6 @@ type ParsedReviewRequest =
   | ParsedPromoteGenUiRequest
   | ParsedFileAccessOpRequest
   | ParsedBotLinkRequest
-  | ParsedCompleteProblemReportSaveRequest
-  | ParsedCancelProblemReportSaveRequest
   | ParsedHtmlReviewRequest
   | ParsedDecisionMediaRequest
 
@@ -536,15 +484,6 @@ function parseRequest(data: unknown): ParsedReviewRequest {
   if (htmlReq) return htmlReq
   const mediaReq = parseDecisionMediaRequest(data)
   if (mediaReq) return mediaReq
-  if (data.action === 'completeProblemReportSave' || data.action === 'cancelProblemReportSave') {
-    for (const key of Object.keys(data)) {
-      if (!REPORT_SAVE_KEYS.has(key)) throw new PreviewError('unexpected_field')
-    }
-    const anchor = parseHex64(data.anchor)
-    const digest = parseHex64(data.digest)
-    const saveToken = parseHex64(data.saveToken)
-    return { action: data.action, anchor, digest, saveToken }
-  }
   if (data.action === 'botLink') {
     for (const key of Object.keys(data)) {
       if (!BOT_LINK_KEYS.has(key)) throw new PreviewError('unexpected_field')
@@ -851,25 +790,18 @@ export class ReviewService {
   private readonly htmlManager: LiveReviewHtmlManager
   private readonly computer: ReviewServiceOptions['computer']
   private readonly enableComputerUse: ReviewServiceOptions['enableComputerUse']
-  private readonly diagnostics: LiveDiagnostics | undefined
-  private readonly reportAccess: (() => Promise<ReportAccess | null>) | undefined
-  private readonly submitProblemReport: ReviewServiceOptions['submitProblemReport']
   private readonly openFileAccessSettings: ReviewServiceOptions['openFileAccessSettings']
   private readonly openExternalUrl: (url: string, signal: AbortSignal) => Promise<void>
   private readonly readSessionBlob: SessionBlobReader | undefined
   private readonly platform: NodeJS.Platform
   private readonly remoteWorkspace: boolean
   private readonly shutdown = new AbortController()
-  private readonly pendingReportSaves = new Map<string, PendingReportSave>()
   private closed = false
 
   constructor(context: ServiceContext, options?: ReviewServiceOptions) {
     this.context = context as ReviewServiceContext
     this.computer = options?.computer
     this.enableComputerUse = options?.enableComputerUse
-    this.diagnostics = options?.diagnostics
-    this.reportAccess = options?.reportAccess
-    this.submitProblemReport = options?.submitProblemReport
     this.openFileAccessSettings = options?.openFileAccessSettings
     this.openExternalUrl = options?.openExternalUrl ?? openSystemBrowser
     this.readSessionBlob = options?.readSessionBlob
@@ -884,45 +816,7 @@ export class ReviewService {
   async close(): Promise<void> {
     this.closed = true
     this.shutdown.abort()
-    this.pendingReportSaves.clear()
     this.htmlManager.close()
-  }
-
-  private pruneReportSaves(): void {
-    const now = Date.now()
-    for (const [key, item] of this.pendingReportSaves.entries()) {
-      if (item.expiresAt <= now) this.pendingReportSaves.delete(key)
-    }
-  }
-
-  private allocateReportSaveToken(
-    rowId: number,
-    sessionId: string,
-    anchor: string,
-    entryId: string,
-    digest: string,
-  ): string {
-    this.pruneReportSaves()
-    for (const [key, item] of this.pendingReportSaves.entries()) {
-      if (item.rowId === rowId && item.sessionId === sessionId && item.entryId === entryId) {
-        this.pendingReportSaves.delete(key)
-      }
-    }
-    if (this.pendingReportSaves.size >= MAX_REPORT_SAVE_TOKENS) {
-      const oldest = this.pendingReportSaves.keys().next().value
-      if (oldest) this.pendingReportSaves.delete(oldest)
-    }
-    const token = randomBytes(32).toString('hex')
-    this.pendingReportSaves.set(token, {
-      token,
-      rowId,
-      sessionId,
-      anchor,
-      entryId,
-      digest,
-      expiresAt: Date.now() + REPORT_SAVE_TTL_MS,
-    })
-    return token
   }
 
   async handle(
@@ -931,7 +825,6 @@ export class ReviewService {
     data: unknown,
   ): Promise<
     | WireReviewResult
-    | WireProblemReportCancelResult
     | WireGenUiPreviewResult
     | WireGenUiHtmlOpenResult
     | WireGenUiHtmlAnswerResult
@@ -950,18 +843,6 @@ export class ReviewService {
 
     if (req.action === 'cancelHtml') {
       return this.htmlManager.cancel({ rowId: id, req })
-    }
-
-    if (req.action === 'cancelProblemReportSave') {
-      this.pruneReportSaves()
-      const saved = this.pendingReportSaves.get(req.saveToken)
-      if (saved) {
-        if (saved.rowId !== id || saved.anchor !== req.anchor || saved.digest !== req.digest) {
-          throw new PreviewError('conflict')
-        }
-        this.pendingReportSaves.delete(req.saveToken)
-      }
-      return { ok: true, cancelled: true, anchor: req.anchor, digest: req.digest }
     }
 
     if (req.action === 'openHtml' || req.action === 'answerHtml') {
@@ -984,16 +865,12 @@ export class ReviewService {
           : undefined
         : entry.kind === 'genui' ||
             entry.kind === 'computer_setup' ||
-            entry.kind === 'problem_report' ||
             entry.kind === 'file_access' ||
             entry.kind === 'bot_work_request'
           ? {
               sessionId,
               generation: this.computer?.generation(sessionId),
               canEnableComputerUse: typeof this.enableComputerUse === 'function',
-              canSubmitProblemReport:
-                !this.remoteWorkspace &&
-                (this.diagnostics !== undefined || typeof this.submitProblemReport === 'function'),
               canOpenFileAccessSettings: typeof this.openFileAccessSettings === 'function',
               canOpenExternalUrl: !this.remoteWorkspace,
               allowLocalHtmlWindow: this.htmlManager.isAllowed(),
@@ -1005,42 +882,6 @@ export class ReviewService {
 
     if (projected.review.digest !== req.digest) {
       throw new PreviewError('conflict')
-    }
-
-    if (req.action === 'completeProblemReportSave') {
-      if (entry.kind !== 'problem_report' || entry.outcome !== null) {
-        throw new PreviewError('operation_restricted')
-      }
-      this.pruneReportSaves()
-      const record = this.pendingReportSaves.get(req.saveToken)
-      if (
-        !record ||
-        record.rowId !== id ||
-        record.sessionId !== sessionId ||
-        record.anchor !== req.anchor ||
-        record.entryId !== entryId ||
-        record.digest !== req.digest
-      ) {
-        throw new PreviewError('conflict')
-      }
-      // Consume synchronously before host RPC so every save token is strictly one-time use.
-      this.pendingReportSaves.delete(req.saveToken)
-      try {
-        await this.context.port.request('sessions.answerReport', {
-          sessionId,
-          entryId,
-          outcome: { kind: 'saved' },
-        })
-        return {
-          ok: true,
-          anchor: req.anchor,
-          decision: 'confirm',
-          digest: req.digest,
-          reportOutcome: 'saved',
-        }
-      } catch (error: unknown) {
-        throw classifyHostError(error)
-      }
     }
 
     if (req.action === 'loadDecisionMedia' || req.action === 'openDecisionHtml') {
@@ -1271,7 +1112,7 @@ export class ReviewService {
       }
     }
     try {
-      const outcome = await this.dispatch(id, sessionId, entryId, entry, projected.review, req)
+      const outcome = await this.dispatch(sessionId, entryId, entry, projected.review, req)
       return {
         ok: true,
         anchor: req.anchor,
@@ -1280,13 +1121,6 @@ export class ReviewService {
         ...(outcome?.openArtifactId !== undefined
           ? { openArtifactId: outcome.openArtifactId }
           : {}),
-        ...(outcome?.reportOutcome !== undefined ? { reportOutcome: outcome.reportOutcome } : {}),
-        ...(outcome?.reportId !== undefined ? { reportId: outcome.reportId } : {}),
-        ...(outcome?.saveToken !== undefined ? { saveToken: outcome.saveToken } : {}),
-        ...(outcome?.zipBase64 !== undefined ? { zipBase64: outcome.zipBase64 } : {}),
-        ...(outcome?.fallbackReason !== undefined
-          ? { fallbackReason: outcome.fallbackReason }
-          : {}),
       }
     } catch (error: unknown) {
       throw classifyHostError(error)
@@ -1294,7 +1128,6 @@ export class ReviewService {
   }
 
   private async dispatch(
-    rowId: number,
     sessionId: string,
     entryId: string,
     entry: ThreadEntry,
@@ -1556,60 +1389,6 @@ export class ReviewService {
         }
         throw new PreviewError('operation_restricted')
       }
-
-      case 'problem_report':
-        if (entry.outcome === null && decision === 'skip') {
-          await this.context.port.request('sessions.answerReport', {
-            sessionId,
-            entryId,
-            outcome: { kind: 'skipped' },
-          })
-          return undefined
-        }
-        if (entry.outcome === null && decision === 'confirm') {
-          if (this.remoteWorkspace) {
-            throw new PreviewError('operation_restricted')
-          }
-          if (typeof this.submitProblemReport === 'function') {
-            await this.submitProblemReport({ sessionId, entryId })
-            return undefined
-          }
-          if (!this.diagnostics) {
-            throw new PreviewError('operation_restricted')
-          }
-          const description = `${entry.title}\n\n${entry.details}`
-          const packaged = await this.diagnostics.submitOrPackageProblemReport({
-            description,
-            sessionId,
-            error: entry.error,
-            reportAccess: this.reportAccess,
-          })
-          if (packaged.kind === 'sent') {
-            await this.context.port.request('sessions.answerReport', {
-              sessionId,
-              entryId,
-              outcome: { kind: 'sent', reportId: packaged.reportId },
-            })
-            return { reportOutcome: 'sent', reportId: packaged.reportId }
-          }
-          if (packaged.kind === 'save_required') {
-            const saveToken = this.allocateReportSaveToken(
-              rowId,
-              sessionId,
-              req.anchor,
-              entryId,
-              req.digest,
-            )
-            return {
-              reportOutcome: 'save_required',
-              saveToken,
-              zipBase64: packaged.zipBase64,
-              ...(packaged.fallbackReason ? { fallbackReason: packaged.fallbackReason } : {}),
-            }
-          }
-          throw new PreviewError('request_failed')
-        }
-        throw new PreviewError('operation_restricted')
 
       case 'ssh_access':
         if (entry.outcome === null) {

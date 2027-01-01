@@ -6,14 +6,12 @@
 // and never leaks raw paths, URLs, or secrets.
 
 import type { HostEvent } from '@shared/agent-host'
-import { defaultStopShortcut } from '@shared/computer-use'
 import {
   DYNAMIC_ISLAND_PLUGIN_ID,
   formatNativePluginBytes,
   isNativePluginId,
   nativePluginLocaleText,
   PROTOCOL_BRIDGE_PLUGIN_ID,
-  REMOTE_DESKTOP_PLUGIN_ID,
   sharesScreen,
   type NativePluginFailureReason,
   type NativePluginId,
@@ -23,7 +21,6 @@ import {
 } from '@shared/native-plugins'
 import type { Platform } from '@shared/platform'
 import { recallText } from '@shared/plugin-recalls'
-import type { RemoteDesktopPermissionKind, RemoteDesktopQuality } from '@shared/remote-desktop'
 import type { IslandStyle } from '@shared/settings'
 import type { LiveNative } from './live-native'
 import type { ServiceContext } from './live-services'
@@ -49,8 +46,6 @@ const DEFER_UPDATE_KEYS = new Set(['action', 'pluginId', 'defer'])
 const ROLLBACK_KEYS = new Set(['action', 'pluginId'])
 const UNINSTALL_KEYS = new Set(['action', 'pluginId', 'confirmed'])
 const UPDATE_SETTINGS_KEYS = new Set(['action', 'pluginId', 'updates', 'planLimits', 'islandStyle'])
-const PROBE_PERMISSIONS_KEYS = new Set(['action', 'pluginId'])
-const REQUEST_PERMISSION_KEYS = new Set(['action', 'pluginId', 'permission'])
 
 export interface WireNativePluginPermissionItem {
   permission: string
@@ -137,26 +132,14 @@ export interface WireNativePlugin {
   recall: WireNativePluginRecall | null
 }
 
-export interface WireRemoteDesktopPermissions {
-  supported: boolean
-  screenRecording: boolean
-  accessibility: boolean
-  permissionsReady: boolean
-}
-
 export interface WireNativeExtSettings {
   islandStyle: IslandStyle
   updatesAlerts: boolean
   planLimitsAlerts: boolean
-  remoteDesktopQuality: RemoteDesktopQuality
-  remoteDesktopAutoLock: boolean
-  remoteDesktopSmartModifiers: boolean
-  remoteDesktopStopShortcut: string
   writable: {
     updatesAlerts: boolean
     planLimitsAlerts: boolean
     islandStyle: boolean
-    remoteDesktop: boolean
   }
 }
 
@@ -194,12 +177,6 @@ type ParsedRequest =
       updates?: boolean
       planLimits?: boolean
       islandStyle?: IslandStyle
-    }
-  | { action: 'nativeext.probePermissions'; pluginId: NativePluginId }
-  | {
-      action: 'nativeext.requestPermission'
-      pluginId: NativePluginId
-      permission: RemoteDesktopPermissionKind
     }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -583,29 +560,6 @@ export class MarketNativeExtensions {
           ...(hasIslandStyle ? { islandStyle: data.islandStyle as IslandStyle } : {}),
         }
       }
-      case 'nativeext.probePermissions': {
-        checkAllowedKeys(data, PROBE_PERMISSIONS_KEYS)
-        const pluginId = parsePluginId(data.pluginId)
-        if (pluginId !== REMOTE_DESKTOP_PLUGIN_ID) {
-          throw new PreviewError('operation_restricted')
-        }
-        return { action: 'nativeext.probePermissions', pluginId }
-      }
-      case 'nativeext.requestPermission': {
-        checkAllowedKeys(data, REQUEST_PERMISSION_KEYS)
-        const pluginId = parsePluginId(data.pluginId)
-        if (pluginId !== REMOTE_DESKTOP_PLUGIN_ID) {
-          throw new PreviewError('operation_restricted')
-        }
-        if (data.permission !== 'screenRecording' && data.permission !== 'accessibility') {
-          throw new PreviewError('invalid_request')
-        }
-        return {
-          action: 'nativeext.requestPermission',
-          pluginId,
-          permission: data.permission,
-        }
-      }
       default:
         throw new PreviewError('invalid_request')
     }
@@ -618,7 +572,7 @@ export class MarketNativeExtensions {
     return this.native
   }
 
-  private projectSettings(platform: Platform): WireNativeExtSettings | null {
+  private projectSettings(_platform: Platform): WireNativeExtSettings | null {
     if (!this.settings) return null
     try {
       const snap = this.settings.snapshot()
@@ -627,16 +581,10 @@ export class MarketNativeExtensions {
         islandStyle: snap.notifications.islandStyle,
         updatesAlerts: snap.notifications.updates === true,
         planLimitsAlerts: snap.notifications.planLimits === true,
-        remoteDesktopQuality: snap.remoteDesktop.defaultQuality,
-        remoteDesktopAutoLock: snap.remoteDesktop.autoLockOnDisconnect === true,
-        remoteDesktopSmartModifiers: snap.remoteDesktop.smartModifierMap !== false,
-        remoteDesktopStopShortcut:
-          sanitizeText(snap.computerUse.stopShortcut, 48) || defaultStopShortcut(platform),
         writable: {
           updatesAlerts: canWriteNotifications,
           planLimitsAlerts: canWriteNotifications,
           islandStyle: canWriteNotifications,
-          remoteDesktop: false,
         },
       }
     } catch {
@@ -689,21 +637,15 @@ export class MarketNativeExtensions {
         pluginId,
         missing: true,
         plugin: null,
-        remoteDesktopPermissions: null,
         settings: this.projectSettings(platform),
       }
     }
     const plugin = projectNativePlugin(raw, locale)
-    const remoteDesktopPermissions =
-      pluginId === REMOTE_DESKTOP_PLUGIN_ID && raw.installState === 'installed'
-        ? await native.probeRemoteDesktopPermissions().catch(() => null)
-        : null
     return {
       action: 'nativeext.detail' as const,
       pluginId,
       missing: false,
       plugin,
-      remoteDesktopPermissions,
       settings: this.projectSettings(platform),
     }
   }
@@ -849,24 +791,6 @@ export class MarketNativeExtensions {
             action: 'nativeext.updateSettings',
             pluginId: req.pluginId,
             settings: this.projectSettings(platform),
-          }
-        }
-        case 'nativeext.probePermissions': {
-          const native = this.requireNative()
-          const permissions = await native.probeRemoteDesktopPermissions()
-          return {
-            action: 'nativeext.probePermissions',
-            pluginId: req.pluginId,
-            remoteDesktopPermissions: permissions,
-          }
-        }
-        case 'nativeext.requestPermission': {
-          const native = this.requireNative()
-          const permissions = await native.requestRemoteDesktopPermission(req.permission)
-          return {
-            action: 'nativeext.requestPermission',
-            pluginId: req.pluginId,
-            remoteDesktopPermissions: permissions,
           }
         }
       }

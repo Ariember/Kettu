@@ -1167,14 +1167,13 @@ try {
   }
 
   // 11. Fork-safe Beta Verification Voting (validation, 404 silent fallback, active minutes,
-  //     snooze, dismiss, approve/block vote with diagnostic report, and no-provider restriction).
+  //     snooze, dismiss, approve/block vote, and no-provider restriction).
   assert.throws(() => parseBetaVoteRequest({ verdict: 'block', reason: '   ' }), {
     code: 'invalid_request',
   })
   assert.deepEqual(parseBetaVoteRequest({ verdict: 'approve', reason: 'ignored' }), {
     verdict: 'approve',
     reason: null,
-    attachReport: false,
   })
 
   const betaProfile = await mkdtemp(join(tmpdir(), 'kettu-desktop-updates-beta-'))
@@ -1215,7 +1214,6 @@ try {
     // With explicit mock beta provider: 404 is silent; active testing gate supports prompt/snooze/vote/dismiss.
     let return404 = true
     const submittedVotes = []
-    const uploadedReports = []
     let currentGate = {
       version: '0.1.3-beta.1',
       isActiveBeta: true,
@@ -1265,7 +1263,6 @@ try {
               myVote: {
                 verdict: input.verdict,
                 reason: input.reason ?? null,
-                reportId: input.reportId ?? null,
                 activeMinutes: input.activeMinutes,
                 updatedAt: '2026-04-04T00:00:00Z',
                 settlementStatus: 'pending',
@@ -1273,10 +1270,6 @@ try {
               },
             }
             return currentGate
-          },
-          submitDiagnosticReport: async (desc) => {
-            uploadedReports.push(desc)
-            return 'KR-TEST01'
           },
         },
       },
@@ -1312,18 +1305,16 @@ try {
     await betaUpdater.handleBeta({ action: 'betaVerification', command: 'snooze', minutes: 10 })
     assert.equal(betaUpdater.snapshot().betaStatus?.showPrompt, false)
 
-    // Block vote attaches diagnostic report and records verdict.
+    // Block vote records verdict and reason.
     const voted = await betaUpdater.handleBeta({
       action: 'betaVerification',
       command: 'vote',
       verdict: 'block',
       reason: 'Renderer freezes on narrow window',
-      attachReport: true,
     })
     assert.equal(voted.status?.myVote?.verdict, 'block')
-    assert.equal(voted.status?.myVote?.reportId, 'KR-TEST01')
-    assert.equal(uploadedReports.length, 1)
     assert.equal(submittedVotes.length, 1)
+    assert.equal('reportId' in submittedVotes[0], false)
     assert.equal(submittedVotes[0].activeMinutes, 2)
 
     // Dismiss persists across reloads.

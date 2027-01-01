@@ -368,7 +368,6 @@ export async function verifyWorkspaceSync({ root, LiveConfigSync, fakeSettings, 
     )
     await verifyCredentials(make, prefs, source.code(), vault)
     await verifyBots(make, prefs, source.code(), vault)
-    await verifyThemes()
     // A host alias that could not be read must never become a deletion.
     const aliases = { 'host-alias:fixture': { kind: 'host_alias' } }
     const unavailableScopes = ['hostsNetwork.hostAliases']
@@ -615,38 +614,4 @@ async function verifyBots(make, prefs, recoveryCode, vault) {
     await source.close()
     await target.close()
   }
-}
-
-async function verifyThemes() {
-  const { reviewedClientPrefs, reviewClientConflict, supportsThemePreference } =
-    await load('live-client-prefs.ts')
-  const availability = new Map([['frost', new Set(['sounds'])]])
-  const prefs = (id, mix) => ({
-    kind: 'client_prefs',
-    fields: { 'appearance.colorTheme': id, 'appearance.themeMix': mix },
-  })
-  const local = prefs('frost', { sounds: 'frost' })
-  const unavailable = prefs('mobile-custom', { sounds: 'mobile-custom' })
-  const peer = prefs('kettu', {})
-  assert.deepEqual(reviewedClientPrefs(local, unavailable, availability), unavailable)
-  assert.deepEqual(
-    reviewClientConflict('fixture', local, unavailable, false, true, availability).conflict.fields,
-    [],
-  )
-  assert.deepEqual(reviewedClientPrefs(local, peer, availability), local)
-  assert.deepEqual(
-    reviewClientConflict('fixture', local, peer, false, true, availability).conflict.fields.sort(),
-    Object.keys(local.fields).sort(),
-  )
-  assert.equal(
-    supportsThemePreference(availability, 'appearance.themeMix', { code: 'frost' }),
-    false,
-  )
-  assert.equal(
-    supportsThemePreference(availability, 'appearance.themeMix', {
-      sounds: 'frost',
-      trayIcon: true,
-    }),
-    true,
-  )
 }

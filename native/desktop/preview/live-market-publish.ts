@@ -86,9 +86,10 @@ import {
 } from '@shared/market-publish-flow'
 import { skillTitle } from '@shared/marketplace'
 import { PortRequestError } from '@shared/port-rpc'
-import { THEME_PACKAGE_MAX_BYTES } from '@shared/themes'
 import type { MarketPublishAsk, MarketPublishChange } from '@shared/thread'
 import type { WireWorkflowEntry } from '@shared/workflow'
+
+const MAX_PUBLISH_ARCHIVE_BYTES = 25 * 1024 * 1024
 import type { ServiceContext } from './live-services'
 import type { LiveSettings } from './live-settings'
 import { isDesktopMarketKind } from './live-market-add'
@@ -1830,7 +1831,7 @@ export class MarketPublish {
           throw new PreviewError('invalid_request')
         }
         const cleaned = data.dataBase64.replace(/\s+/g, '')
-        const maxBase64Len = Math.ceil((THEME_PACKAGE_MAX_BYTES / 3) * 4) + 8
+        const maxBase64Len = Math.ceil((MAX_PUBLISH_ARCHIVE_BYTES / 3) * 4) + 8
         if (cleaned.length > maxBase64Len) {
           throw new PreviewError('text_too_long')
         }
@@ -1840,7 +1841,7 @@ export class MarketPublish {
         const byteSize =
           Math.floor((cleaned.length * 3) / 4) -
           (cleaned.endsWith('==') ? 2 : cleaned.endsWith('=') ? 1 : 0)
-        if (byteSize <= 0 || byteSize > THEME_PACKAGE_MAX_BYTES) {
+        if (byteSize <= 0 || byteSize > MAX_PUBLISH_ARCHIVE_BYTES) {
           throw new PreviewError('text_too_long')
         }
         return { action: 'publish.checkZip', fileName: data.fileName, dataBase64: cleaned }
@@ -3306,12 +3307,12 @@ export class MarketPublish {
             this.requireCloud()
             const info = await lstat(req.path).catch(() => null)
             if (!info?.isFile()) throw new PreviewError('invalid_path')
-            if (!info.size || info.size > THEME_PACKAGE_MAX_BYTES)
+            if (!info.size || info.size > MAX_PUBLISH_ARCHIVE_BYTES)
               throw new PreviewError('text_too_long')
             const bytes = await readFile(req.path).catch(() => {
               throw new PreviewError('invalid_path')
             })
-            if (!bytes.length || bytes.length > THEME_PACKAGE_MAX_BYTES)
+            if (!bytes.length || bytes.length > MAX_PUBLISH_ARCHIVE_BYTES)
               throw new PreviewError('text_too_long')
             return await this.handleCheckZip(id, path.basename(req.path), bytes.toString('base64'))
           }

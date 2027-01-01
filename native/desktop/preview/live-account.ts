@@ -6,8 +6,6 @@ import { dirname, isAbsolute, join } from 'node:path'
 import { isDeepStrictEqual, promisify } from 'node:util'
 import { isPublicMarketplaceRequest } from '@shared/kettu-hosts'
 import type { AccountStatus } from '@shared/account'
-import { submitFailure, type ReportUpload } from '@shared/account-api'
-import type { ReportSubmitFailure } from '@shared/report'
 import type { HostEvent } from '@shared/agent-host'
 import { parseAccountRelayGroups, relayTokenGroups, type RelayGroup } from '@shared/remote/relay'
 import {
@@ -68,10 +66,6 @@ export type AccountRuntime = Pick<DesktopRuntime, 'settings' | 'agentsReady'> &
     hostId?: () => Promise<string | null> | string | null
     autoSync?: AutoSyncEnvironment & { folders?: readonly string[] }
   }
-
-export type ReportAccess = (
-  upload: ReportUpload,
-) => Promise<{ ok: true; id: string } | { ok: false; reason: ReportSubmitFailure }>
 
 export interface AccountDesktopResume {
   revision?: number
@@ -1213,41 +1207,6 @@ export class AccountService {
     const accessToken =
       typeof current?.token === 'string' && current.token.length > 0 ? current.token : null
     return { signedIn: true, accessToken }
-  }
-
-  /** Bound to the sign-in that was current when the user prepared a report. */
-  async reportAccess(): Promise<ReportAccess | null> {
-    if (!this.enabled() || !(await this.ensureLoadedAccount())) return null
-    const owner = this.syncAccountId()
-    if (!owner || !this.enabled()) return null
-    const signal = this.syncAbort.signal
-    const valid = () => !signal.aborted && this.enabled() && owner === this.syncAccountId()
-    const api = new AccountApi(ACCOUNT_URL, (url, init) => {
-      if (!valid() || url !== ACCOUNT_URL + '/api/v1/reports' || init.method !== 'POST') {
-        throw new NotSignedIn()
-      }
-      return this.request(url, {
-        ...init,
-        redirect: 'error',
-        signal: init.signal ? AbortSignal.any([signal, init.signal]) : signal,
-      })
-    })
-    return async (upload) => {
-      if (!valid()) return { ok: false, reason: 'signed_out' }
-      try {
-        const id = await this.withAccessToken(
-          (token) => api.submitReport(token, upload),
-          (error) =>
-            valid() && error instanceof AccountServiceError && error.code === 'unauthorized',
-        )
-        return valid() ? { ok: true, id } : { ok: false, reason: 'signed_out' }
-      } catch (error) {
-        return {
-          ok: false,
-          reason: valid() && !(error instanceof NotSignedIn) ? submitFailure(error) : 'signed_out',
-        }
-      }
-    }
   }
 
   /** Bound to the current signed-in Kettu account for Beta verification status & votes. */

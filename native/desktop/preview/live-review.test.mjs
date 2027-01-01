@@ -28,7 +28,6 @@ export async function verifyLiveReview(
   ReviewService,
   projectReviewEntry,
   PortRequestError,
-  LiveDiagnostics,
 ) {
   // 1. Ordinary thread entries must never be claimed by review projection.
   assert.equal(
@@ -3106,9 +3105,6 @@ export async function verifyLiveReview(
       enableComputerUse: async () => {
         fileCalls.push(['custom.enableComputerUse', {}])
       },
-      submitProblemReport: async (input) => {
-        fileCalls.push(['custom.submitProblemReport', input])
-      },
     },
   )
   const fileAccess = register({
@@ -3173,7 +3169,7 @@ export async function verifyLiveReview(
     ['fileAccess.completeFallback', { sessionId, entryId: 'entry-fa-1' }],
   ])
 
-  // Computer setup & problem report hooks (enabled only when host hook is supplied)
+  // Computer setup hook (enabled only when host hook is supplied)
   const compSetup = register({
     kind: 'computer_setup',
     id: 'entry-cs-1',
@@ -3203,32 +3199,6 @@ export async function verifyLiveReview(
     digest: compSetupWithHook.review.digest,
   })
   assert.deepEqual(fileCalls.at(-1), ['custom.enableComputerUse', {}])
-
-  const probReport = register({
-    kind: 'problem_report',
-    id: 'entry-pr-1',
-    title: 'Host crash',
-    details: 'Stack trace details',
-    error: 'EPIPE',
-    at: 1_900_000_000_000,
-    outcome: null,
-    after: null,
-  })
-  const probWithHook = projectReviewEntry(entries.get(probReport.anchor), {
-    sessionId,
-    generation: undefined,
-    canSubmitProblemReport: true,
-  })
-  await fileService.handle(0, 120, {
-    action: 'decide',
-    anchor: probReport.anchor,
-    decision: 'confirm',
-    digest: probWithHook.review.digest,
-  })
-  assert.deepEqual(fileCalls.at(-1), [
-    'custom.submitProblemReport',
-    { sessionId, entryId: 'entry-pr-1' },
-  ])
   await fileService.close()
 
   // Decision version history & artifact option open without leaking artifactId
@@ -3686,235 +3656,6 @@ export async function verifyLiveReview(
   assert.equal(loadedHtml.decisionHtml, true)
   assert.ok(loadedHtml.document.includes('sandbox="allow-scripts"'))
   await r3Service.close()
-
-  // 13. problem_report end-to-end with LiveDiagnostics + reportAccess (cloud sent,
-  // unsigned-in/offline local save fallback, cancel/failure never fakes success, remote blocked).
-  if (LiveDiagnostics) {
-    const prProfile = await mkdtemp(path.join(tmpdir(), 'gpui-review-pr-'))
-    const diagnostics = new LiveDiagnostics(
-      prProfile,
-      () => ({
-        general: { language: 'en' },
-        appearance: { theme: 'dark', zoom: 1 },
-        terminal: { fontSize: 13 },
-        git: { autoFixMaxFailures: 3 },
-        proxy: { mode: 'system' },
-        updates: { autoUpdateSafeExtensions: true },
-      }),
-      () => 1_900_000_000_000,
-    )
-    try {
-      await diagnostics.start(false)
-      const prEntry = {
-        kind: 'problem_report',
-        id: 'entry-pr-diag-1',
-        title: 'Agent stuck on build',
-        details: 'Process exited with code 137',
-        error: 'OOM killed',
-        at: 1_900_000_000_000,
-        outcome: null,
-        after: null,
-      }
-      const prReg = register(prEntry)
-      const prNoScope = projectReviewEntry(prEntry)
-      const prAllowScope = projectReviewEntry(prEntry, {
-        sessionId,
-        generation: undefined,
-        canSubmitProblemReport: true,
-      })
-      const prDenyScope = projectReviewEntry(prEntry, {
-        sessionId,
-        generation: undefined,
-        canSubmitProblemReport: false,
-      })
-      assert.equal(prNoScope.review.digest, prAllowScope.review.digest)
-      assert.equal(prNoScope.review.digest, prDenyScope.review.digest)
-      assert.deepEqual(
-        prNoScope.review.actions.map((a) => a.id),
-        ['confirm', 'skip'],
-      )
-      assert.deepEqual(
-        prDenyScope.review.actions.map((a) => a.id),
-        ['skip'],
-      )
-      assert.ok(prNoScope.review.rows.some((r) => r.label === 'Includes'))
-
-      // (a) Signed-in cloud submit -> sessions.answerReport({ outcome: { kind: 'sent', reportId } })
-      const prCalls = []
-      const makePrContext = () => ({
-        session: () => sessionId,
-        reviewEntry: (_id, anchor) => entries.get(anchor),
-        port: {
-          request: async (method, params) => {
-            prCalls.push([method, params])
-            return {}
-          },
-        },
-      })
-      const cloudService = new ReviewService(makePrContext(), {
-        diagnostics,
-        reportAccess: async () => async () => ({ ok: true, id: 'KR-7F3K2Q' }),
-      })
-      const sentRes = await cloudService.handle(0, 150, {
-        action: 'decide',
-        anchor: prReg.anchor,
-        decision: 'confirm',
-        digest: prNoScope.review.digest,
-      })
-      assert.deepEqual(sentRes, {
-        ok: true,
-        anchor: prReg.anchor,
-        decision: 'confirm',
-        digest: prNoScope.review.digest,
-        reportOutcome: 'sent',
-        reportId: 'KR-7F3K2Q',
-      })
-      assert.deepEqual(prCalls.at(-1), [
-        'sessions.answerReport',
-        { sessionId, entryId: 'entry-pr-diag-1', outcome: { kind: 'sent', reportId: 'KR-7F3K2Q' } },
-      ])
-      await cloudService.close()
-
-      // (b) Unsigned-in -> save_required (NO answerReport yet) -> completeProblemReportSave -> saved
-      prCalls.length = 0
-      const offlineService = new ReviewService(makePrContext(), {
-        diagnostics,
-        reportAccess: async () => null,
-      })
-      const saveReq = await offlineService.handle(0, 151, {
-        action: 'decide',
-        anchor: prReg.anchor,
-        decision: 'confirm',
-        digest: prNoScope.review.digest,
-      })
-      assert.equal(saveReq.ok, true)
-      assert.equal(saveReq.reportOutcome, 'save_required')
-      assert.equal(saveReq.fallbackReason, 'signed_out')
-      assert.match(saveReq.saveToken, /^[0-9a-f]{64}$/)
-      assert.equal(
-        Buffer.from(saveReq.zipBase64, 'base64').subarray(0, 4).toString('hex'),
-        '504b0304',
-      )
-      assert.equal(prCalls.length, 0, 'save_required must not call sessions.answerReport yet')
-      const savedDone = await offlineService.handle(0, 152, {
-        action: 'completeProblemReportSave',
-        anchor: prReg.anchor,
-        digest: prNoScope.review.digest,
-        saveToken: saveReq.saveToken,
-      })
-      assert.equal(savedDone.reportOutcome, 'saved')
-      assert.deepEqual(prCalls, [
-        [
-          'sessions.answerReport',
-          { sessionId, entryId: 'entry-pr-diag-1', outcome: { kind: 'saved' } },
-        ],
-      ])
-      // One-time token replay must fail closed.
-      await assert.rejects(
-        () =>
-          offlineService.handle(0, 153, {
-            action: 'completeProblemReportSave',
-            anchor: prReg.anchor,
-            digest: prNoScope.review.digest,
-            saveToken: saveReq.saveToken,
-          }),
-        { name: 'PreviewError', code: 'conflict' },
-      )
-      await offlineService.close()
-
-      // (c) Cloud network error -> fallback save_required -> cancelProblemReportSave leaves pending
-      prCalls.length = 0
-      const netFallbackService = new ReviewService(makePrContext(), {
-        diagnostics,
-        reportAccess: async () => async () => ({ ok: false, reason: 'network' }),
-      })
-      const netReq = await netFallbackService.handle(0, 154, {
-        action: 'decide',
-        anchor: prReg.anchor,
-        decision: 'confirm',
-        digest: prNoScope.review.digest,
-      })
-      assert.equal(netReq.reportOutcome, 'save_required')
-      assert.equal(netReq.fallbackReason, 'network')
-      assert.equal(prCalls.length, 0)
-      const cancelled = await netFallbackService.handle(0, 155, {
-        action: 'cancelProblemReportSave',
-        anchor: prReg.anchor,
-        digest: prNoScope.review.digest,
-        saveToken: netReq.saveToken,
-      })
-      assert.deepEqual(cancelled, {
-        ok: true,
-        cancelled: true,
-        anchor: prReg.anchor,
-        digest: prNoScope.review.digest,
-      })
-      assert.equal(prCalls.length, 0, 'cancelled save must never call sessions.answerReport')
-      await assert.rejects(
-        () =>
-          netFallbackService.handle(0, 156, {
-            action: 'completeProblemReportSave',
-            anchor: prReg.anchor,
-            digest: prNoScope.review.digest,
-            saveToken: netReq.saveToken,
-          }),
-        { name: 'PreviewError', code: 'conflict' },
-      )
-      await netFallbackService.close()
-
-      // (d) Hard cloud error (rate_limited) rejects and never fakes success.
-      prCalls.length = 0
-      const failService = new ReviewService(makePrContext(), {
-        diagnostics,
-        reportAccess: async () => async () => ({ ok: false, reason: 'rate_limited' }),
-      })
-      await assert.rejects(
-        () =>
-          failService.handle(0, 157, {
-            action: 'decide',
-            anchor: prReg.anchor,
-            decision: 'confirm',
-            digest: prNoScope.review.digest,
-          }),
-        { name: 'PreviewError', code: 'request_failed' },
-      )
-      assert.equal(prCalls.length, 0)
-      await failService.close()
-
-      // (e) Remote workspace blocks confirm, allows skip -> skipped.
-      prCalls.length = 0
-      const remotePrService = new ReviewService(makePrContext(), {
-        remoteWorkspace: true,
-        diagnostics,
-      })
-      await assert.rejects(
-        () =>
-          remotePrService.handle(0, 158, {
-            action: 'decide',
-            anchor: prReg.anchor,
-            decision: 'confirm',
-            digest: prNoScope.review.digest,
-          }),
-        { name: 'PreviewError', code: 'operation_restricted' },
-      )
-      await remotePrService.handle(0, 159, {
-        action: 'decide',
-        anchor: prReg.anchor,
-        decision: 'skip',
-        digest: prNoScope.review.digest,
-      })
-      assert.deepEqual(prCalls, [
-        [
-          'sessions.answerReport',
-          { sessionId, entryId: 'entry-pr-diag-1', outcome: { kind: 'skipped' } },
-        ],
-      ])
-      await remotePrService.close()
-    } finally {
-      await diagnostics.close()
-      await rm(prProfile, { recursive: true, force: true, maxRetries: 3 })
-    }
-  }
 
   // 14. Full-session Bot entries parity: bot_delivery, bot_dispatch, bot_target_access
   // (folder promote + migration), bot_change (long ROLE.md + open_bot), bot_handoff,
@@ -4773,8 +4514,7 @@ if (import.meta.main) {
     const { ReviewService } = await load('live-review.ts')
     const { projectReviewEntry } = await load('review-entries.ts')
     const { PortRequestError } = await load('../../../src/shared/port-rpc.ts')
-    const { LiveDiagnostics } = await load('live-diagnostics.ts')
-    await verifyLiveReview(ReviewService, projectReviewEntry, PortRequestError, LiveDiagnostics)
+    await verifyLiveReview(ReviewService, projectReviewEntry, PortRequestError)
   })
   console.log('Live review checks passed.')
 }

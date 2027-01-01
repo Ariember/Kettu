@@ -57,7 +57,6 @@ import {
   setNetworkProxy,
   withAgentProxy,
 } from './live-network-preferences'
-import type { ReportAccess } from './live-account'
 import type { LiveDiagnostics } from './live-diagnostics'
 import { RepositoryStar } from './live-github-star'
 import { isArtifactSharingAction, type LiveArtifactSharing } from './live-artifact-sharing'
@@ -79,7 +78,6 @@ import {
 } from './live-agent-setup'
 import { AgentSignIn, resolveTerminalSignIn } from './live-agent-signin'
 import { GoogleAgentLogin } from './live-agent-google'
-import { LiveThemes, isThemeAction } from './live-themes'
 import { ExtensionUpdates, type NativeUpdatesProvider } from './live-extension-updates'
 import { InstalledReleaseNotes } from './live-release-notes'
 import { DesktopUpdates, type DesktopUpdatesRuntime } from './live-desktop-updates'
@@ -634,7 +632,6 @@ function hostFilter(value: unknown): string | null {
 
 export class LiveSettings {
   private activeHostFilter: string | null = null
-  readonly themes: LiveThemes
   readonly notifications = new DesktopNotifications()
   private readonly profile: string
   private readonly file: string
@@ -661,7 +658,6 @@ export class LiveSettings {
   private readonly restoreDisableHandlers = new Set<() => Promise<void>>()
   private readonly cloudListeners = new Set<(enabled: boolean) => void>()
   private readonly remotePowerListeners = new Set<() => void>()
-  private readonly remoteDesktopListeners = new Set<() => void>()
   private readonly sshAutoUpdateListeners = new Set<(enabled: boolean) => void>()
   private readonly updatesPrefsListeners = new Set<() => void>()
   private readonly privacyListeners = new Set<(hideAccount: boolean) => void>()
@@ -674,7 +670,6 @@ export class LiveSettings {
     private launchLocale?: Locale,
   ) {
     this.profile = profile
-    this.themes = new LiveThemes(profile, this)
     this.file = join(profile, 'settings.json')
     this.current = structuredClone(DEFAULT_SETTINGS)
     // Existing profiles without this preference used to have automatic updates off.
@@ -1029,11 +1024,6 @@ export class LiveSettings {
     return () => this.remotePowerListeners.delete(listener)
   }
 
-  onRemoteDesktopChange(listener: () => void): () => void {
-    this.remoteDesktopListeners.add(listener)
-    return () => this.remoteDesktopListeners.delete(listener)
-  }
-
   onSshAutoUpdateChange(listener: (enabled: boolean) => void): () => void {
     this.sshAutoUpdateListeners.add(listener)
     return () => this.sshAutoUpdateListeners.delete(listener)
@@ -1339,7 +1329,6 @@ export class LiveSettings {
   ): Promise<void> {
     if (!this.apply || this.unavailable) throw new PreviewError('operation_restricted')
     const previousRemote = this.current.remote
-    const previousDesktop = this.current.remoteDesktop
     const previousSshUpdates = this.current.remote.autoUpdateSshDaemons
     const previousUpdates = this.current.updates
     const previousHideAccount = this.current.privacy.hideAccount
@@ -1446,20 +1435,6 @@ export class LiveSettings {
           listener()
         } catch {
           writeLog('warn', 'live-service', 'remote_power_notification_failed')
-        }
-      }
-    }
-    if (
-      previousDesktop.shareClipboard !== next.remoteDesktop.shareClipboard ||
-      previousDesktop.autoLockOnDisconnect !== next.remoteDesktop.autoLockOnDisconnect ||
-      previousDesktop.smartModifierMap !== next.remoteDesktop.smartModifierMap ||
-      previousDesktop.defaultQuality !== next.remoteDesktop.defaultQuality
-    ) {
-      for (const listener of [...this.remoteDesktopListeners]) {
-        try {
-          listener()
-        } catch {
-          writeLog('warn', 'live-service', 'remote_desktop_notification_failed')
         }
       }
     }
@@ -1789,7 +1764,6 @@ export class SettingsService {
   private readonly desktop: DesktopPreferences
   private readonly browserConnections?: BrowserConnections
   private readonly unsubscribeExternal?: () => void
-  private readonly unsubscribeThemes?: () => void
   private readonly unsubscribeNotifications?: () => void
   private readonly unsubscribeUpdatesPrefs?: () => void
   private activeTask: {
@@ -1806,7 +1780,6 @@ export class SettingsService {
     private readonly diagnostics?: LiveDiagnostics,
     private readonly computer?: LocalComputer,
     private readonly publishing?: LiveArtifactSharing,
-    private readonly reportAccess?: () => Promise<ReportAccess | null>,
     browserHost?: string,
     native?: NativeUpdatesProvider,
     updatesRuntime?: Partial<DesktopUpdatesRuntime>,
@@ -1824,58 +1797,13 @@ export class SettingsService {
     this.star = new RepositoryStar(ctx)
     this.extensionUpdates = new ExtensionUpdates(ctx, settings, native)
     this.releaseNotes = new InstalledReleaseNotes(ctx.profile, settings)
-    const submitBetaReport =
-      diagnostics && reportAccess
-        ? async (description: string): Promise<string | null> => {
-            if (!ctx.cloud()) return null
-            const prepared = (await diagnostics.handle(
-              {
-                action: 'diagnostics',
-                command: 'prepare',
-                range: 'hour',
-                verbose: false,
-                description,
-              },
-              reportAccess,
-            )) as { id?: number; canSubmit?: boolean; approval?: string } | null
-            if (!prepared || typeof prepared.id !== 'number') return null
-            try {
-              if (!prepared.canSubmit) return null
-              const result = (await diagnostics.handle(
-                {
-                  action: 'diagnostics',
-                  command: 'submit',
-                  id: prepared.id,
-                  ...(prepared.approval ? { approval: prepared.approval } : {}),
-                },
-                reportAccess,
-              )) as { submitted?: string } | null
-              return typeof result?.submitted === 'string' ? result.submitted : null
-            } finally {
-              await diagnostics
-                .handle({ action: 'diagnostics', command: 'drop', id: prepared.id })
-                .catch(() => {})
-            }
-          }
-        : undefined
     this.desktopUpdates = new DesktopUpdates({
       profile: ctx.profile,
       settings,
       runtime: () => {
         const base = settings.desktopUpdatesRuntimeSnapshot()
         if (!base && !updatesRuntime) return null
-        const merged: DesktopUpdatesRuntime = { ...base, ...updatesRuntime }
-        if (
-          merged.betaVerification &&
-          submitBetaReport &&
-          !merged.betaVerification.submitDiagnosticReport
-        ) {
-          merged.betaVerification = {
-            ...merged.betaVerification,
-            submitDiagnosticReport: submitBetaReport,
-          }
-        }
-        return merged
+        return { ...base, ...updatesRuntime }
       },
       onChanged: () => {
         ctx.emit(0, { event: 'desktopUpdate' })
@@ -1913,16 +1841,13 @@ export class SettingsService {
     void publishing?.resume()
     this.desktop = new DesktopPreferences(ctx, settings, computer)
     this.unsubscribeComputer = computer?.listen((event) => this.ctx.emit(0, event))
-    this.unsubscribeDiagnostics = diagnostics?.listen((autoReport) => {
-      this.ctx.emit(0, { event: 'diagnostics', autoReport })
+    this.unsubscribeDiagnostics = diagnostics?.listen(() => {
+      this.ctx.emit(0, { event: 'diagnostics' })
     })
     const source: ExternalChangeSource = this.settings
     this.unsubscribeNotifications = this.settings.notifications?.listen((event) => {
       this.ctx.emit(0, event)
     })
-    this.unsubscribeThemes = this.settings.themes?.listen(() =>
-      this.ctx.emit(0, { event: 'themes' }),
-    )
     this.unsubscribeExternal = source.onExternalChange?.((update) => {
       this.ctx.emit(0, {
         event: 'updated',
@@ -1952,7 +1877,6 @@ export class SettingsService {
     this.unsubscribeNotifications?.()
     this.unsubscribeUpdatesPrefs?.()
     this.unsubscribeExternal?.()
-    this.unsubscribeThemes?.()
   }
 
   receive(event: HostEvent): void {
@@ -2606,10 +2530,6 @@ export class SettingsService {
       await this.agentsReady()
       return this.agentControls.handle(action, data)
     }
-    if (isThemeAction(action)) {
-      if (action !== 'themeState' && action !== 'themeAssets') await this.agentsReady()
-      return this.settings.themes.handle(data)
-    }
     const isAgentAction =
       typeof action === 'string' &&
       (action === 'agentPage' ||
@@ -2678,10 +2598,7 @@ export class SettingsService {
     }
     if (action === 'diagnostics') {
       if (!this.diagnostics) throw new PreviewError('operation_restricted')
-      if (data.command === 'submit' && (!this.ctx.cloud() || !this.reportAccess)) {
-        throw new PreviewError('operation_restricted')
-      }
-      return this.diagnostics.handle(data, this.ctx.cloud() ? this.reportAccess : undefined)
+      return this.diagnostics.handle(data)
     }
     if (action === 'networkProxy' || action === 'browserProxy') {
       if (Object.keys(data).length !== 1) throw new PreviewError('unexpected_field')

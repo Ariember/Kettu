@@ -972,141 +972,6 @@ export async function verifyLiveHosting(deps) {
       await service.close()
     }
 
-    // 6. options.native attach/unbind lifecycle: only on real listening, sync unbind on
-    //    failure/port-change/stop/close, fresh router & closed old ports on port change,
-    //    and strictly no auto-sharing or extra attach on invite.
-    {
-      const profile = path.join(root, 'native-lifecycle-profile')
-      await mkdir(profile)
-      const events = []
-      const routers = []
-      const activeRouters = new Set()
-      let bindMode = 'fail'
-      const ctrl = {
-        applies: [],
-        stops: 0,
-        current: null,
-        onBind: (port) => {
-          if (bindMode === 'fail') return { state: 'failed', port, reason: 'port_in_use' }
-          return { state: 'listening', port, addresses: [{ host: '192.168.1.99', port }] }
-        },
-      }
-      const native = {
-        attach(router) {
-          const idx = routers.length + 1
-          routers.push(router)
-          activeRouters.add(router)
-          events.push(`attach:${idx}`)
-          let unbound = false
-          return () => {
-            assert.equal(unbound, false, 'unbind must not be called twice for the same attach')
-            unbound = true
-            activeRouters.delete(router)
-            events.push(`unbind:${idx}`)
-          }
-        },
-      }
-
-      const service = new HostingService(createCtx(profile, []), createFakeAgentHost().host, {
-        cipher: makeTestCipher(),
-        createListener: createMockListenerFactory(ctrl),
-        writeLog: () => {},
-        native,
-      })
-      cleanups.push(() => service.close())
-
-      // Lazy status and failed initial bind must never attach native.
-      await service.handle(0, ++token, { action: 'status' })
-      assert.deepEqual(events, [])
-      const failedStart = await service.handle(0, ++token, {
-        action: 'start',
-        confirmed: true,
-        port: 56001,
-      })
-      assert.equal(failedStart.state, 'failed')
-      assert.deepEqual(events, [], 'failed bind must not attach native')
-
-      // Same-port retry succeeding attaches once; idempotent start & invite do not re-attach or auto-share.
-      bindMode = 'ok'
-      const listening1 = await service.handle(0, ++token, {
-        action: 'start',
-        confirmed: true,
-        port: 56001,
-      })
-      assert.equal(listening1.state, 'listening')
-      assert.deepEqual(events, ['attach:1'])
-      assert.equal(activeRouters.size, 1)
-      assert.equal(routers[0], ctrl.current.options.server.dataLaneRouter)
-
-      await service.handle(0, ++token, { action: 'start', confirmed: true, port: 56001 })
-      await service.handle(0, ++token, { action: 'invite' })
-      assert.deepEqual(events, ['attach:1'], 'idempotent start and invite must not re-attach')
-
-      // Runtime transition to failed synchronously unbinds; recovery to listening re-attaches.
-      ctrl.current.setStatus({ state: 'failed', port: 56001, reason: 'other' })
-      assert.deepEqual(events, ['attach:1', 'unbind:1'])
-      assert.equal(activeRouters.size, 0)
-      ctrl.current.setStatus({
-        state: 'listening',
-        port: 56001,
-        addresses: [{ host: '192.168.1.99', port: 56001 }],
-      })
-      assert.deepEqual(events, ['attach:1', 'unbind:1', 'attach:2'])
-      assert.equal(activeRouters.size, 1)
-
-      // Port change synchronously unbinds old router and binds a fresh server/router (no old connection reuse).
-      const oldServer = ctrl.current.options.server
-      const listening2 = await service.handle(0, ++token, {
-        action: 'start',
-        confirmed: true,
-        port: 56002,
-      })
-      assert.equal(listening2.state, 'listening')
-      assert.equal(listening2.port, 56002)
-      assert.deepEqual(events, ['attach:1', 'unbind:1', 'attach:2', 'unbind:2', 'attach:3'])
-      assert.notEqual(
-        ctrl.current.options.server,
-        oldServer,
-        'port change must replace RemoteServer so old connections cannot be reused',
-      )
-      assert.notEqual(routers[2], routers[1], 'port change must attach a fresh dataLaneRouter')
-
-      // Port change to a failing port unbinds previous attachment and stays unbound.
-      bindMode = 'fail'
-      const failedPortChange = await service.handle(0, ++token, {
-        action: 'start',
-        confirmed: true,
-        port: 56003,
-      })
-      assert.equal(failedPortChange.state, 'failed')
-      assert.deepEqual(events, [
-        'attach:1',
-        'unbind:1',
-        'attach:2',
-        'unbind:2',
-        'attach:3',
-        'unbind:3',
-      ])
-      assert.equal(activeRouters.size, 0)
-
-      // Recover to listening, then stop() synchronously unbinds.
-      bindMode = 'ok'
-      await service.handle(0, ++token, { action: 'start', confirmed: true, port: 56003 })
-      assert.deepEqual(events.slice(-1), ['attach:4'])
-      await service.handle(0, ++token, { action: 'stop' })
-      assert.deepEqual(events.slice(-1), ['unbind:4'])
-      assert.equal(activeRouters.size, 0)
-
-      // Start again, then close() synchronously invokes unbind before awaiting close() and is idempotent.
-      await service.handle(0, ++token, { action: 'start', confirmed: true, port: 56004 })
-      assert.deepEqual(events.slice(-1), ['attach:5'])
-      const closing = service.close()
-      assert.deepEqual(events.slice(-1), ['unbind:5'], 'close() must call unbind synchronously')
-      assert.equal(activeRouters.size, 0)
-      await closing
-      await service.close()
-      assert.equal(events.length, 10)
-    }
     await verifyInboundRelay(deps, root, cleanups)
     await verifyLoopbackPairing(deps, root, cleanups)
     await verifyWebPushAndAdmin(deps, root, cleanups)
@@ -1711,9 +1576,6 @@ async function verifyInboundRelay(deps, root, cleanups) {
   await send('measure')
   await configure('addRelay', ownUrl + '#key=' + ownKey)
   await waitFor(() => own.hosts.size === 1, { label: 'self-hosted control connection' })
-  await waitFor(() => desktopRoutes.size === 1, {
-    label: 'private relay permits separate sharing approval',
-  })
   const withOwn = await status()
   const ownSlot = withOwn.relay.pools.find(({ slot }) => slot.startsWith('own:')).slot
   const editRelay = (params) =>
@@ -1787,7 +1649,6 @@ async function verifyInboundRelay(deps, root, cleanups) {
   await configure('removeRelay', ownSlot.slice(4))
   await waitFor(() => own.hosts.size === 0, { label: 'remove self-hosted relay' })
   await assert.rejects(() => configure('move', ownSlot, 'official'), { code: 'conflict' })
-  assert.equal(desktopRoutes.size, 0, 'removing the only video route revokes sharing')
   assert.equal(existsSync(path.join(profile, 'remote', 'relay-access-key.json')), false)
   // On a deliberate change, the last cloud connection must deliver the new
   // route to an already paired phone before the relay is disconnected.
@@ -1883,9 +1744,6 @@ async function verifyInboundRelay(deps, root, cleanups) {
   await assert.rejects(() => send('invite'), { code: 'host_start_failed' })
   await send('measure')
   await waitFor(() => premium.hosts.size === 1, { label: 'pinned premium registration' })
-  await waitFor(() => desktopRoutes.size === 1, {
-    label: 'verified premium route permits sharing approval',
-  })
   assert.ok([...network.pins.values()].includes(region.pin))
   assert.equal(main.hosts.size, 0)
   const premiumPool = (await status()).relay.pools.find(({ slot }) => slot === 'official')
@@ -1919,7 +1777,6 @@ async function verifyInboundRelay(deps, root, cleanups) {
   assert.ok((await status()).relay.pools.every(({ slot }) => !slot.startsWith('own:')))
   assert.equal(premium.hosts.size, 1)
   assert.equal(main.hosts.size, 1)
-  assert.equal(desktopRoutes.size, 1)
 
   // Teardown must stop accepting relay connections before an in-flight
   // probe settles. A late successful probe cannot restore a removed route.

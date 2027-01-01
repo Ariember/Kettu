@@ -1,10 +1,7 @@
 // Host-only projection for the optional workspace collections. There is
 // no renderer-selected path, key, host, shell or remote port in this interface.
-import { THEME_MIX_PARTS, themeHasMixPart, type ThemeMixPart } from '@shared/themes'
-import type { ThemeAvailability } from './live-client-prefs'
 import type { ConfigSyncDomain, SyncConflictCopy } from '@shared/config-sync'
 import type { HostConfigSyncBridge, SyncUnavailableScope } from '@shared/config-sync-bridge'
-import type { ThemeStore } from '../../../src/host-services/themes'
 import { isScopeUnavailable } from '../../../src/host-services/sync/manager'
 import { DesktopLocalSyncAdapter } from '../../../src/host-services/sync/local-adapter'
 import type {
@@ -54,7 +51,6 @@ export interface SecretSync {
 }
 export interface WorkspaceSync {
   supported: readonly Collection[]
-  readThemeAvailability?(): Promise<ThemeAvailability>
   keepBoth?(conflict: SyncConflictCopy, check: () => void): Promise<void>
   create(
     choices: CollectionChoices,
@@ -96,7 +92,6 @@ function matchesRecord(domain: ConfigSyncDomain, key: string, value: unknown): b
   const {
     kind,
     id,
-    themeId,
     layer,
     botId,
     projectKey,
@@ -121,10 +116,6 @@ function matchesRecord(domain: ConfigSyncDomain, key: string, value: unknown): b
       return kind === 'kettu_builtin'
         ? key === '_kettu-builtin'
         : kind === 'server' && named && key === 'server:' + id
-    case 'themes':
-      return kind === 'tweak'
-        ? typeof themeId === 'string' && key === 'tweak:' + themeId
-        : (kind === 'catalog' || kind === 'custom') && named && key === id
     case 'workflows':
       return named && key === id
     case 'commands-roles':
@@ -218,28 +209,11 @@ export function createWorkspaceSync(
   const networkSupport = network?.hostSyncSupport(runtime)
   const supported = collections.filter((name) => {
     if (name === 'secrets') return !!secrets?.secretSyncSupported(runtime)
-    if (name === 'themes') return !!runtime.settings.themes
     if (name === 'hostsNetwork' || name === 'sshBookmarks') return !!networkSupport?.[name]
     return !scopes[name] || !!runtime.configSync
   })
-  const readThemeAvailability = runtime.settings.themes
-    ? async () =>
-        runtime.settings.themes.withSyncStore(async (store) => {
-          const result = new Map<string, Set<ThemeMixPart>>()
-          for (const id of store.installedIds()) {
-            const theme = store.effectiveTheme(id)
-            if (theme)
-              result.set(
-                id,
-                new Set(THEME_MIX_PARTS.filter((part) => themeHasMixPart(theme, part))),
-              )
-          }
-          return result
-        })
-    : undefined
   return {
     supported,
-    readThemeAvailability,
     describeHostChange: network?.describeHostChange,
     async keepBoth(conflict, check) {
       check()
@@ -302,15 +276,6 @@ export function createWorkspaceSync(
         check()
         const host = await readHost()
         const input: LocalSyncInput = { unavailableScopes: host?.unavailableScopes }
-        if (choices.themes) {
-          await settings.themes.withSyncStore(async (store) => {
-            check()
-            input.themes = await store.syncInputs()
-            input.themeTweaks = await store.syncTweakInputs()
-            input.failedThemeIds = store.failedThemeIds()
-            if (input.failedThemeIds.length) throw new PreviewError('request_failed')
-          })
-        }
         if (choices.skills) {
           input.skills = {
             disabledBuiltinSkills: file.marketplace.disabledBuiltinSkills ?? [],
@@ -397,7 +362,7 @@ export function createWorkspaceSync(
           verifyDocuments = await checkDocuments(runtime.profile, local, [])
         }
         const reviewed = await settings.readTrustedSnapshot()
-        const apply = async (themes?: ThemeStore) => {
+        const apply = async () => {
           check()
           let warned = false
           const desktop = new DesktopLocalSyncAdapter({
@@ -410,7 +375,6 @@ export function createWorkspaceSync(
               removeOwnRelay: unavailable,
               useOwnRelay: unavailable,
             },
-            themes,
             agentHost: bridge,
             hostIdentity: { getSelf: () => owner },
             isBotPersonasBackupOnly: () => !!choices.botPersonasBackupOnly,
@@ -435,11 +399,7 @@ export function createWorkspaceSync(
             throw new PreviewError('request_failed')
           return result
         }
-        const ordinary = changed.length
-          ? changed.some((v) => v.domain === 'themes')
-            ? await settings.themes.withSyncStore((store) => apply(store))
-            : await apply()
-          : undefined
+        const ordinary = changed.length ? await apply() : undefined
         check()
         if (verifyDocuments) {
           await verifyDocuments()

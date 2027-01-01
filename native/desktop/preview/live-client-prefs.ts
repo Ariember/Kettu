@@ -1,6 +1,5 @@
 // The mobile clients consume one derived preferences object. Only the same
 // approved, typed keys as the desktop operation may participate in a review.
-import { BUILTIN_THEME_ID, THEME_MIX_PARTS, type ThemeMixPart } from '@shared/themes'
 import { isHarnessId } from '@shared/agents'
 import { encodeSyncItemId } from '@shared/config-sync'
 import { validateSettingsPatch } from '../../../src/host-services/settings-schema'
@@ -14,45 +13,6 @@ import { PreviewError } from './protocol'
 export const CLIENT_PREFS_ID = 'prefs:default'
 export const CLIENT_PREFS_WIRE_ID = encodeSyncItemId(CLIENT_PREFS_ID)
 const LOCAL_KEYS = CLIENT_PREFS_KEYS
-export type ThemeAvailability = ReadonlyMap<string, ReadonlySet<ThemeMixPart>>
-
-// A desktop that cannot render a peer's selected theme must preserve it in
-// the vault. Mix is replaced as a whole by the settings schema.
-export function supportsThemePreference(
-  themes: ThemeAvailability | undefined,
-  key: string,
-  value: unknown,
-): boolean {
-  if (key === 'appearance.colorTheme') {
-    return (
-      !!themes && typeof value === 'string' && (value === BUILTIN_THEME_ID || themes.has(value))
-    )
-  }
-  if (key !== 'appearance.themeMix') return true
-  return (
-    !!themes &&
-    record(value) &&
-    Object.entries(value).every(([part, id]) => {
-      if (part === 'appIcon' || part === 'trayIcon') return typeof id === 'boolean'
-      const name = THEME_MIX_PARTS.find((key) => key === part)
-      return (
-        !!name && typeof id === 'string' && (id === 'builtin' || themes.get(id)?.has(name) === true)
-      )
-    })
-  )
-}
-
-function canReplace(
-  themes: ThemeAvailability | undefined,
-  key: string,
-  value: unknown,
-  remote: Record<string, unknown>,
-): boolean {
-  return (
-    supportsThemePreference(themes, key, value) &&
-    (!Object.hasOwn(remote, key) || supportsThemePreference(themes, key, remote[key]))
-  )
-}
 const LOCAL_FIELDS = new Set<string>(LOCAL_KEYS)
 
 export interface ClientConflict {
@@ -125,11 +85,10 @@ export function clientFields(raw: unknown): Record<string, unknown> {
 export function reviewedClientPrefs(
   local: PortableClientPrefsItem,
   baseline: unknown,
-  themes?: ThemeAvailability,
 ): PortableClientPrefsItem {
   const fields = baseline == null ? {} : clientFields(baseline)
   for (const [key, value] of Object.entries(clientFields(local))) {
-    if (canReplace(themes, key, value, fields)) fields[key] = value
+    fields[key] = value
   }
   return { kind: 'client_prefs', fields }
 }
@@ -140,14 +99,12 @@ export function reviewClientConflict(
   remote: unknown,
   usage: boolean,
   clientOnly = false,
-  themes?: ThemeAvailability,
 ): PendingClientReview {
   const localFields = clientFields(local)
   const remoteFields = remote === null ? {} : clientFields(remote)
   const fields = LOCAL_KEYS.filter(
     (key) =>
       Object.hasOwn(localFields, key) &&
-      canReplace(themes, key, localFields[key], remoteFields) &&
       (!Object.hasOwn(remoteFields, key) ||
         computeSyncChecksum(localFields[key]) !== computeSyncChecksum(remoteFields[key])),
   )

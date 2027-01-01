@@ -348,7 +348,6 @@ export interface HostingServiceOptions extends HostingRelayOptions {
   now?: () => number
   ttlMs?: number
   resumeMs?: number
-  native?: HostingNativeBridge | undefined
 }
 
 type SnapshotBody = Omit<WireHostingSnapshot, 'revision'>
@@ -1476,23 +1475,7 @@ export class HostingService {
     }
   }
 
-  private attachNativeSync(active: ActiveHosting, boundPort: number | null): void {
-    const native = this.options.native
-    if (!native) return
-    try {
-      const unbind = native.attach(active.server.dataLaneRouter)
-      if (typeof unbind !== 'function') {
-        this.logWriter('error', 'hosting', 'hosting_native_attach_failed')
-        return
-      }
-      active.unbindNative = unbind
-      active.boundPort = boundPort
-    } catch {
-      this.logWriter('error', 'hosting', 'hosting_native_attach_failed')
-      active.unbindNative = null
-      active.boundPort = null
-    }
-  }
+  private attachNativeSync(_active: ActiveHosting, _boundPort: number | null): void {}
 
   private syncNativeAttachment(active: ActiveHosting): void {
     if (this.closed || this.active !== active) {

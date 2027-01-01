@@ -96,7 +96,7 @@ export async function verifyFreshSync({
     }
     const service = new LiveConfigSync(deps)
     const status = () => service.handle({ action: 'syncStatus' })
-    const starter = { settings: scene !== 'mobile', clientPrefs: scene === 'mobile', themes: false }
+    const starter = { settings: scene !== 'mobile', clientPrefs: scene === 'mobile' }
     const run = (state, scope) =>
       service.handle({
         action: 'syncEnableFresh',
@@ -107,7 +107,6 @@ export async function verifyFreshSync({
     try {
       const before = await status()
       assert.equal(before.state, 'no-key')
-      assert.equal(before.freshThemes, false)
       assert.equal(vault.statusCalls, 0)
       for (const invalid of [
         { ...starter, secrets: true },
@@ -115,12 +114,9 @@ export async function verifyFreshSync({
         { ...starter, autoTrustHandoff: true },
         { ...starter, relayPush: true },
         { ...starter, settings: 'yes' },
-        { settings: false, clientPrefs: false, themes: false },
+        { settings: false, clientPrefs: false },
       ])
         await assert.rejects(() => run(before, invalid), { code: 'invalid_request' })
-      await assert.rejects(() => run(before, { ...starter, themes: true }), {
-        code: 'operation_restricted',
-      })
       assert.equal(vault.statusCalls, 0)
       if (scene === 'occupied') vault.seed('settings', 'general', new Uint8Array([1, 2, 3]))
       if (scene === 'account') {

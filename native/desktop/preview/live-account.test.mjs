@@ -43,8 +43,6 @@ export async function verifyLiveAccount(AccountService, LiveConfigSync) {
   const opened = []
   const requests = []
   const instances = []
-  let submitGate
-  let malformedReport = false
   const avatarPath =
     '/api/v1/avatars/aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.png'
   const avatarBody =
@@ -101,21 +99,6 @@ export async function verifyLiveAccount(AccountService, LiveConfigSync) {
       const pathname = new URL(url).pathname
       requests.push(pathname)
       if (offline) throw new Error(hidden)
-      if (pathname === '/api/v1/reports') {
-        assert.equal(init.method, 'POST')
-        assert.equal(init.redirect, 'error')
-        assert.ok(init.headers.authorization === 'Bearer ' + hidden + '-access')
-        assert.equal(init.body.get('description'), 'Example report')
-        assert.deepEqual(
-          Array.from(new Uint8Array(await init.body.get('bundle').arrayBuffer())),
-          [80, 75, 3, 4],
-        )
-        if (submitGate) {
-          submitGate.entered.resolve()
-          await submitGate.resume.promise
-        }
-        return Response.json({ id: malformedReport ? hidden : 'KR-7F3K2Q', private: hidden })
-      }
       if (pathname === '/api/oauth/token') {
         if (exchangeGate) {
           exchangeGate.entered.resolve()
@@ -255,7 +238,6 @@ export async function verifyLiveAccount(AccountService, LiveConfigSync) {
     assert.equal(first.account.state, 'signed-out')
     assert.deepEqual(first.agents, [{ id: 'codex', name: 'Codex', state: 'unchecked' }])
     assert.equal(first.cloud, false)
-    assert.equal(await service.reportAccess(), null)
     const unavailableSharing = await service.sharingAccess()
     assert.equal(unavailableSharing.account(), null)
     await assert.rejects(
@@ -520,20 +502,6 @@ export async function verifyLiveAccount(AccountService, LiveConfigSync) {
     assert.equal(new URL(sharing.base).protocol, 'https:')
     assert.deepEqual(sharing.account(), { id: hidden, email: 'dev@example.test' })
     const beforeSharing = frames.length
-    const submit = await service.reportAccess()
-    const upload = {
-      description: 'Example report',
-      version: '0',
-      platform: 'test',
-      bundle: new Uint8Array([80, 75, 3, 4]),
-    }
-    assert.deepEqual(verifyPublic(await submit(upload)), { ok: true, id: 'KR-7F3K2Q' })
-    malformedReport = true
-    assert.equal(verifyPublic(await submit(upload)).ok, false)
-    malformedReport = false
-    submitGate = { entered: Promise.withResolvers(), resume: Promise.withResolvers() }
-    const inflightReport = submit(upload)
-    await submitGate.entered.promise
     assert.equal(await sharing.withToken(async (token) => token === hidden + '-access'), true)
     assert.equal(frames.length, beforeSharing)
     const gate = { entered: Promise.withResolvers(), resume: Promise.withResolvers() }
@@ -548,10 +516,6 @@ export async function verifyLiveAccount(AccountService, LiveConfigSync) {
     cloud = false
     requests.length = 0
     gate.resume.resolve()
-    submitGate.resume.resolve()
-    assert.deepEqual(await inflightReport, { ok: false, reason: 'signed_out' })
-    assert.deepEqual(await submit(upload), { ok: false, reason: 'signed_out' })
-    submitGate = undefined
     await assert.rejects(inflightSharing, { name: 'NotSignedIn' })
     assert.equal(sharing.account(), null)
     await assert.rejects(

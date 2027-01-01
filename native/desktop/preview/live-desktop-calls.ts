@@ -1,5 +1,5 @@
 // Internal AgentHost <-> live-service desktop call boundary for GPUI.
-// Keep agent settings and theme calls inside the host. UI events use separate projections.
+// Keep agent settings calls inside the host. UI events use separate projections.
 import { harnessOf, isAgentId, type AgentId } from '@shared/agents'
 import { BROWSER_UNAVAILABLE, type BrowserCallAnswer } from '@shared/browser'
 import {
@@ -11,11 +11,9 @@ import type {
   HostToMain,
   SettingsCallAnswer,
   SettingsSnapshot,
-  ThemeCallAnswer,
 } from '@shared/host-control'
 import { validateSettingsPatch } from '../../../src/host-services/settings-schema'
 import { DEFAULT_SETTINGS, type SettingsFile } from '@shared/settings'
-import { BUILTIN_THEME_ID } from '@shared/themes'
 import type { AgentHost } from '../../../src/agent-host/host'
 import { isLoopbackHost, readOsSystemProxy } from '../../../src/agent-host/proxy-resolve'
 import {
@@ -42,7 +40,7 @@ import { PreviewError } from './protocol'
 
 export type DesktopCallHost = Pick<
   AgentHost,
-  'browserResult' | 'openBrowserResult' | 'settingsResult' | 'themeResult'
+  'browserResult' | 'openBrowserResult' | 'settingsResult'
 > &
   Partial<
     Pick<
@@ -92,10 +90,6 @@ const MAX_PROXY_URL_LENGTH = 2048
 const MAX_TRASH_ERROR_LENGTH = 240
 
 export interface LiveSettingsBridge {
-  themes?: {
-    list(): Promise<ThemeCallAnswer>
-    answerCall?(call: unknown): Promise<ThemeCallAnswer>
-  }
   snapshot(): SettingsFile
   trustedSnapshot?(): SettingsFile
   readTrustedSnapshot?(): Promise<SettingsFile>
@@ -366,10 +360,6 @@ export function answerUnboundDesktopCall(host: DesktopCallHost, message: HostToM
       if (!Number.isSafeInteger(message.callId)) return
       callSafely(() => host.settingsResult(message.callId, { error: 'settings_unavailable' }))
       break
-    case 'host:theme-call':
-      if (!Number.isSafeInteger(message.callId)) return
-      callSafely(() => host.themeResult(message.callId, { error: 'themes_unavailable' }))
-      break
     case 'host:resolve-proxy':
       if (!Number.isSafeInteger(message.callId)) return
       callSafely(() => host.proxyResult?.(message.callId, null))
@@ -507,10 +497,6 @@ export class LiveDesktopCalls {
         if (!Number.isSafeInteger(message.callId)) return
         this.handleSettingsCall(host, message.callId, message.call)
         break
-      case 'host:theme-call':
-        if (!Number.isSafeInteger(message.callId)) return
-        this.handleThemeCall(host, message.callId, message.call)
-        break
       case 'host:resolve-proxy':
         if (!Number.isSafeInteger(message.callId)) return
         this.handleResolveProxy(host, message.callId, message.url)
@@ -543,26 +529,6 @@ export class LiveDesktopCalls {
       }
     }
     this.pending.set(key, () => settle({ error: 'settings_unavailable' }))
-    return settle
-  }
-
-  private createThemeSettler(
-    host: DesktopCallHost,
-    callId: number,
-  ): (answer: ThemeCallAnswer) => void {
-    const key = `theme:${callId}:${++this.seq}`
-    let settled = false
-    const settle = (answer: ThemeCallAnswer): void => {
-      if (settled) return
-      settled = true
-      this.pending.delete(key)
-      try {
-        host.themeResult(callId, answer)
-      } catch {
-        // Ignore disconnected host errors.
-      }
-    }
-    this.pending.set(key, () => settle({ error: 'themes_unavailable' }))
     return settle
   }
 
@@ -1305,48 +1271,6 @@ export class LiveDesktopCalls {
       return
     }
     settle({ error: 'invalid_settings_call' })
-  }
-
-  private handleThemeCall(host: DesktopCallHost, callId: number, call: unknown): void {
-    const settle = this.createThemeSettler(host, callId)
-    if (this.closed) {
-      settle({ error: 'themes_unavailable' })
-      return
-    }
-    if (this.settings.themes?.answerCall) {
-      const task = this.settings.themes
-        .answerCall(call)
-        .then(settle, () => settle({ error: 'themes_unavailable' }))
-      this.inFlight.add(task)
-      void task.finally(() => this.inFlight.delete(task))
-      return
-    }
-    if (isPlainObject(call) && call.kind === 'list' && Object.keys(call).length === 1) {
-      if (this.settings.themes) {
-        const task = this.settings.themes
-          .list()
-          .then(settle, () => settle({ error: 'themes_unavailable' }))
-        this.inFlight.add(task)
-        void task.finally(() => this.inFlight.delete(task))
-        return
-      }
-      settle({
-        result: {
-          kind: 'list',
-          chosen: BUILTIN_THEME_ID,
-          themes: [
-            {
-              id: BUILTIN_THEME_ID,
-              name: 'Kettu',
-              active: true,
-              source: 'builtin',
-            },
-          ],
-        },
-      })
-      return
-    }
-    settle({ error: 'themes_unavailable' })
   }
 
   async close(): Promise<void> {

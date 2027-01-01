@@ -8,7 +8,6 @@ import {
 import { PreviewError } from './protocol'
 
 export const collections = [
-  'themes',
   'skills',
   'mcp',
   'workflows',
@@ -30,7 +29,6 @@ export function isCollection(name: unknown): name is Collection {
 }
 
 const domainNames: Record<Collection, ConfigSyncDomain> = {
-  themes: 'themes',
   skills: 'skills',
   mcp: 'mcp',
   workflows: 'workflows',

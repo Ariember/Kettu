@@ -1,43 +1,22 @@
-// The journal contains operational metadata only. Explicitly selected, redacted
-// session attachments are confined to a temporary, local-only report.
-import { randomUUID } from 'node:crypto'
+// The journal contains operational metadata only: service names, outcomes and,
+// while detailed records are on, action names and timing.
 import { constants } from 'node:fs'
 import { lstat, mkdir, open, readdir, rename, unlink } from 'node:fs/promises'
 import inspector from 'node:inspector'
 import { join } from 'node:path'
 import { openInspector } from '@shared/log/debug-inspector'
 import { LOG_LIMITS } from '@shared/log/process-log'
-import {
-  localReportExtras,
-  reportText,
-  reportWindowImage,
-  type ReportSources,
-} from './live-report-extras'
-import type { ReportAccess } from './live-account'
-import { reportListing, zipReport, type ReportContent } from '@shared/log/report-bundle'
-import {
-  REPORT_ID,
-  REPORT_SUBMIT_FAILURES,
-  rangeBounds,
-  RECORDING_MAX_MS,
-  REPORT_DESCRIPTION_MAX,
-  type ReportRange,
-  type ReportRangeName,
-} from '@shared/report'
-import type { SettingsFile } from '@shared/settings'
-import { version } from '../../../package.json'
-import { nodeSystemNameForRun } from '../../../src/host-services/system-name'
 import { services, type ServiceName } from './live-protocol'
 import { PreviewError } from './protocol'
 
 const DAY_MS = 24 * 60 * 60 * 1000
 const LOG_BYTES = 1024 * 1024
-const MAX_ARCHIVE_BYTES = 8 * LOG_BYTES
 const RECORDS = /^(verbose-)?gpui-(\d{4}-\d{2}-\d{2})(\.1)?\.log$/
 const ENABLED = 'detailed-until.json'
 const NEXT_DEBUG = 'debug-once.json'
 const DEBUG_PORTS = 'debug-ports.json'
 const SERVICE_NAMES = new Set<string>([...services, 'desktop'])
+
 const ACTIONS = new Set([
   'get',
   'patch',
@@ -82,30 +61,6 @@ interface JournalEntry {
 
 function matches(record: Record<string, unknown>, keys: string[]): boolean {
   return Object.keys(record).every((key) => keys.includes(key))
-}
-
-// Validate again when reading a journal. A local file edited since the last
-// launch is data, never an arbitrary string to echo into a report.
-function parseEntry(line: string): JournalEntry {
-  const raw: unknown = JSON.parse(line)
-  if (!raw || typeof raw !== 'object') throw new PreviewError('request_failed')
-  const { at, service, ok, action, ms } = raw as Record<string, unknown>
-  if (
-    typeof at !== 'number' ||
-    !Number.isSafeInteger(at) ||
-    typeof service !== 'string' ||
-    !SERVICE_NAMES.has(service) ||
-    typeof ok !== 'boolean'
-  ) {
-    throw new PreviewError('request_failed')
-  }
-  return {
-    at,
-    service,
-    ok,
-    ...(typeof action === 'string' && ACTIONS.has(action) ? { action } : {}),
-    ...(typeof ms === 'number' && Number.isSafeInteger(ms) && ms >= 0 ? { ms } : {}),
-  }
 }
 
 async function regular(path: string) {
@@ -165,27 +120,9 @@ async function writeOwned(path: string, body: string, append = false): Promise<v
   }
 }
 
-interface Prepared {
-  id: number
-  files: Map<string, string>
-  zip: Uint8Array
-  expires: number
-  access: ReportAccess | null
-  system: string
-  description: string
-  approval?: string
-}
-
-export type ProblemReportPackageResult =
-  | { kind: 'sent'; reportId: string }
-  | { kind: 'save_required'; zipBase64: string; size: number; fallbackReason?: string }
-  | { kind: 'failed'; reason: 'too_large' | 'rate_limited' | 'failed' }
-
 export class LiveDiagnostics {
   private readonly folder: string
   private verboseUntil = 0
-  private recording: { from: number; to: number } | null = null
-  private recorded: ReportRange | null = null
   private expiry?: ReturnType<typeof setTimeout>
   private flushTimer?: ReturnType<typeof setTimeout>
   private readonly queue = new Map<string, string[]>()
@@ -194,27 +131,23 @@ export class LiveDiagnostics {
   private initialized = false
   private debugFailed = false
   private port: number | null = null
-  private prepared?: Prepared
-  private sources?: ReportSources
-  private generation = 0
-  private notify?: (autoReport: boolean) => void
+  private notify?: () => void
   private disposed = false
 
   constructor(
     profile: string,
-    private readonly settings: () => SettingsFile,
     private readonly now: () => number = Date.now,
   ) {
     this.folder = join(profile, 'logs')
   }
 
-  get journalState(): 'available' | 'recording' | 'unavailable' {
+  get journalState(): 'available' | 'unavailable' {
     if (!this.initialized || this.disposed || this.failed) return 'unavailable'
-    return this.recording ? 'recording' : 'available'
+    return 'available'
   }
 
-  // Coordinate the storage page with log rotation, recordings and report
-  // preparation. The host verifies the profile lock before calling this hook.
+  // Coordinate the storage page with log rotation. The host verifies the
+  // profile lock before calling this hook.
   withRotatedLogs<T>(profile: string, operation: () => Promise<T>): Promise<T> {
     return this.serialize(async () => {
       if (this.journalState !== 'available' || join(profile, 'logs') !== this.folder)
@@ -225,11 +158,7 @@ export class LiveDiagnostics {
     })
   }
 
-  bindReportSources(sources: ReportSources) {
-    this.sources = sources
-  }
-
-  listen(fn: (autoReport: boolean) => void): () => void {
+  listen(fn: () => void): () => void {
     this.notify = fn
     return () => {
       if (this.notify === fn) this.notify = undefined
@@ -288,8 +217,8 @@ export class LiveDiagnostics {
       this.record('desktop', 'start', true, 0)
       this.schedule()
     } catch {
-      // Diagnostics must not block opening an existing profile. The Settings
-      // page exposes failure and never reports a successful recording.
+      // Logs must not block opening an existing profile. The Settings page
+      // exposes the failure.
       this.failed = true
       if (debug) this.debugFailed = true
     }
@@ -307,7 +236,7 @@ export class LiveDiagnostics {
       if (lines.length >= LOG_LIMITS.linesPerMinute) this.scheduleFlush(0)
     }
     queue('gpui-' + day + '.log', entry)
-    if (this.verboseUntil > at || (this.recording && at < this.recording.to)) {
+    if (this.verboseUntil > at) {
       queue('verbose-gpui-' + day + '.log', {
         ...entry,
         ms: Math.max(0, Math.round(elapsed)),
@@ -322,7 +251,7 @@ export class LiveDiagnostics {
     this.flushTimer = setTimeout(() => {
       void this.serialize(() => this.flush()).catch(() => {
         this.failed = true
-        this.notify?.(false)
+        this.notify?.()
       })
     }, delay)
     this.flushTimer.unref()
@@ -374,11 +303,7 @@ export class LiveDiagnostics {
     clearTimeout(this.expiry)
     if (this.disposed) return
     const now = this.now()
-    const next = Math.min(
-      this.recording?.to ?? Infinity,
-      this.verboseUntil || Infinity,
-      (Math.floor(now / DAY_MS) + 1) * DAY_MS,
-    )
+    const next = Math.min(this.verboseUntil || Infinity, (Math.floor(now / DAY_MS) + 1) * DAY_MS)
     this.expiry = setTimeout(
       () => {
         void this.serialize(async () => {
@@ -388,7 +313,7 @@ export class LiveDiagnostics {
           this.schedule()
         }).catch(() => {
           this.failed = true
-          this.notify?.(false)
+          this.notify?.()
         })
       },
       Math.max(1, next - now),
@@ -397,215 +322,13 @@ export class LiveDiagnostics {
   }
 
   private async expire(): Promise<void> {
-    const now = this.now()
-    const auto = this.recording !== null && this.recording.to <= now
-    const detailed = this.verboseUntil !== 0 && this.verboseUntil <= now
-    if (auto) {
-      this.recorded = { kind: 'span', ...this.recording! }
-      this.recording = null
-    }
-    if (detailed) {
-      this.verboseUntil = 0
-      await removeOwned(join(this.folder, ENABLED))
-    }
-    if (this.prepared && this.prepared.expires <= now) this.prepared = undefined
-    if (auto || detailed) this.notify?.(auto)
+    if (this.verboseUntil === 0 || this.verboseUntil > this.now()) return
+    this.verboseUntil = 0
+    await removeOwned(join(this.folder, ENABLED))
+    this.notify?.()
   }
 
-  private async collectBundle(
-    requested: ReportRange,
-    verbose: boolean,
-    description: string,
-    extras: { titles: boolean; messages: boolean; screenshot?: Uint8Array },
-    context?: { sessionId: string; error?: string | null },
-  ): Promise<{
-    files: Map<string, string>
-    payload: Map<string, ReportContent>
-    zip: Uint8Array
-    system: string
-    summary: string
-  }> {
-    const { from, to } = rangeBounds(requested, this.now())
-    await this.flush()
-    const settings = this.settings()
-    const files = new Map<string, string>()
-    const system = reportText(await nodeSystemNameForRun())
-    const summary = reportText(description.trim().slice(0, REPORT_DESCRIPTION_MAX))
-    files.set('description.txt', summary + '\n')
-    const pretty = (data: unknown) => JSON.stringify(data, null, 2) + '\n'
-    files.set(
-      'about.json',
-      pretty({
-        version,
-        system,
-        runtime: 'GPUI',
-        from,
-        to,
-      }),
-    )
-    files.set(
-      'settings.json',
-      pretty({
-        language: settings.general.language,
-        theme: settings.appearance.theme,
-        zoom: settings.appearance.zoom,
-        terminalSize: settings.terminal.fontSize,
-        autoFixMaxFailures: settings.git.autoFixMaxFailures,
-        proxyMode: settings.proxy.mode,
-        autoUpdateSafeExtensions: settings.updates.autoUpdateSafeExtensions,
-      }),
-    )
-    if (context) {
-      files.set(
-        'context.json',
-        pretty({
-          sessionId: reportText(context.sessionId),
-          ...(context.error ? { error: reportText(context.error) } : {}),
-        }),
-      )
-    }
-    localReportExtras(files, this.sources, { ...extras, from, to })
-    for (const name of (await readdir(this.folder)).sort()) {
-      const match = RECORDS.exec(name)
-      if (!match || (match[1] && !verbose)) continue
-      const day = Date.parse(match[2])
-      if (day > to || day + DAY_MS < from) continue
-      const body = await readOwned(join(this.folder, name))
-      const lines = (body ?? '')
-        .split('\n')
-        .filter(Boolean)
-        .map(parseEntry)
-        .filter((row) => row.at >= from && row.at <= to)
-      if (lines.length)
-        files.set('logs/' + name, lines.map((line) => JSON.stringify(line)).join('\n') + '\n')
-    }
-    const payload = new Map<string, ReportContent>(files)
-    if (extras.screenshot) payload.set('screenshot.png', extras.screenshot)
-    const zip = await zipReport(payload)
-    return { files, payload, zip, system, summary }
-  }
-
-  private async prepare(
-    range: ReportRangeName | 'recording',
-    verbose: boolean,
-    description: string,
-    extras: { titles: boolean; messages: boolean; screenshot?: Uint8Array },
-    reportAccess?: () => Promise<ReportAccess | null>,
-  ) {
-    const requested = range === 'recording' ? this.recorded : { kind: range }
-    if (!requested) throw new PreviewError('invalid_request')
-    const { files, payload, zip, system, summary } = await this.collectBundle(
-      requested,
-      verbose,
-      description,
-      extras,
-    )
-    if (zip.length > MAX_ARCHIVE_BYTES) throw new PreviewError('request_failed')
-    const id = ++this.generation
-    const localOnly = extras.titles || extras.messages || !!extras.screenshot
-    const access = localOnly ? null : ((await reportAccess?.()) ?? null)
-    if (this.disposed) throw new PreviewError('operation_restricted')
-    const approval = access ? randomUUID() : undefined
-    this.prepared = {
-      id,
-      files,
-      zip,
-      expires: this.now() + 60 * 60 * 1000,
-      access,
-      description: summary,
-      approval,
-      system,
-    }
-    return {
-      id,
-      files: reportListing(payload),
-      size: zip.length,
-      localOnly,
-      canSubmit: Boolean(access),
-      ...(approval ? { approval } : {}),
-    }
-  }
-
-  /**
-   * Packages a session `problem_report` entry (1-hour non-verbose bundle, no private extras)
-   * without disturbing any open Settings report editor. Submits directly when cloud access is
-   * available; falls back to returning the ZIP archive for local save when unsigned-in or offline.
-   */
-  submitOrPackageProblemReport(input: {
-    description: string
-    sessionId: string
-    error?: string | null
-    reportAccess?: () => Promise<ReportAccess | null>
-  }): Promise<ProblemReportPackageResult> {
-    return this.serialize(async () => {
-      if (this.disposed) throw new PreviewError('operation_restricted')
-      if (this.failed) throw new PreviewError('request_failed')
-      const description = input.description.trim()
-      if (!description) throw new PreviewError('invalid_request')
-      await this.directory()
-      await this.expire()
-      const { zip, system, summary } = await this.collectBundle(
-        { kind: 'hour' },
-        false,
-        description,
-        { titles: false, messages: false },
-        { sessionId: input.sessionId, error: input.error },
-      )
-      if (zip.length > MAX_ARCHIVE_BYTES) {
-        return { kind: 'failed', reason: 'too_large' }
-      }
-      let upload: ReportAccess | null = null
-      if (input.reportAccess) {
-        try {
-          upload = (await input.reportAccess()) ?? null
-        } catch {
-          upload = null
-        }
-      }
-      if (this.disposed) throw new PreviewError('operation_restricted')
-      if (!upload) {
-        return {
-          kind: 'save_required',
-          zipBase64: Buffer.from(zip).toString('base64'),
-          size: zip.length,
-          fallbackReason: 'signed_out',
-        }
-      }
-      const result = await upload({
-        bundle: new Uint8Array(zip),
-        description: summary,
-        platform: system,
-        version,
-      })
-      if (this.disposed) throw new PreviewError('operation_restricted')
-      if (result.ok && REPORT_ID.test(result.id)) {
-        return { kind: 'sent', reportId: result.id }
-      }
-      if (
-        !result.ok &&
-        (result.reason === 'network' ||
-          result.reason === 'signed_out' ||
-          result.reason === 'unauthorized')
-      ) {
-        return {
-          kind: 'save_required',
-          zipBase64: Buffer.from(zip).toString('base64'),
-          size: zip.length,
-          fallbackReason: result.reason,
-        }
-      }
-      const reason =
-        !result.ok && (result.reason === 'too_large' || result.reason === 'rate_limited')
-          ? result.reason
-          : 'failed'
-      return { kind: 'failed', reason }
-    })
-  }
-
-  handle(
-    data: Record<string, unknown>,
-    reportAccess?: () => Promise<ReportAccess | null>,
-  ): Promise<unknown> {
+  handle(data: Record<string, unknown>): Promise<unknown> {
     return this.serialize(async () => {
       if (this.disposed) throw new PreviewError('operation_restricted')
       const { command } = data
@@ -637,18 +360,6 @@ export class LiveDiagnostics {
         case 'status':
           check()
           break
-        case 'start':
-          check()
-          if (this.recording) throw new PreviewError('invalid_request')
-          this.recording = { from: this.now(), to: this.now() + RECORDING_MAX_MS }
-          this.recorded = null
-          break
-        case 'stop':
-          check()
-          if (!this.recording) throw new PreviewError('invalid_request')
-          this.recorded = { kind: 'span', from: this.recording.from, to: this.now() }
-          this.recording = null
-          break
         case 'details': {
           check('enabled')
           if (typeof data.enabled !== 'boolean') throw new PreviewError('invalid_request')
@@ -664,113 +375,15 @@ export class LiveDiagnostics {
         }
         case 'delete':
           check()
-          if (this.recording) throw new PreviewError('operation_restricted')
           await this.flush()
           await this.prune(true)
-          this.prepared = undefined
           break
         case 'prepareDebug':
           check()
-          if (this.port || this.recording) throw new PreviewError('operation_restricted')
+          if (this.port) throw new PreviewError('operation_restricted')
           await removeOwned(join(this.folder, NEXT_DEBUG))
           await writeOwned(join(this.folder, NEXT_DEBUG), String(this.now() + 60_000))
           break
-        case 'prepare':
-          check('range', 'verbose', 'description', 'titles', 'messages', 'screenshot', 'confirmed')
-          if (
-            data.range !== 'hour' &&
-            data.range !== 'today' &&
-            data.range !== 'twoDays' &&
-            data.range !== 'recording'
-          ) {
-            throw new PreviewError('invalid_request')
-          }
-          if (
-            typeof data.verbose !== 'boolean' ||
-            typeof data.description !== 'string' ||
-            !data.description.trim() ||
-            (data.titles !== undefined && typeof data.titles !== 'boolean') ||
-            (data.messages !== undefined && typeof data.messages !== 'boolean') ||
-            (data.confirmed !== undefined && typeof data.confirmed !== 'boolean') ||
-            data.description.length > REPORT_DESCRIPTION_MAX
-          )
-            throw new PreviewError('invalid_request')
-          return this.prepare(
-            data.range,
-            data.verbose,
-            data.description,
-            {
-              titles: data.titles === true,
-              messages: data.messages === true,
-              ...(data.screenshot !== undefined && {
-                screenshot: reportWindowImage(data.screenshot),
-              }),
-            },
-            reportAccess,
-          )
-        case 'submit': {
-          check('id', 'approval', 'confirmed')
-          const report = this.prepared
-          if (!report || data.id !== report.id) throw new PreviewError('not_found')
-          if (data.confirmed !== undefined && typeof data.confirmed !== 'boolean')
-            throw new PreviewError('invalid_request')
-          if (!report.access || (data.approval !== undefined && data.approval !== report.approval))
-            throw new PreviewError('operation_restricted')
-          const submit = report.access
-          report.access = null
-          report.approval = undefined
-          const result = await submit({
-            bundle: new Uint8Array(report.zip),
-            description: report.description,
-            platform: report.system,
-            version,
-          })
-          if (this.disposed || this.prepared !== report)
-            throw new PreviewError('operation_restricted')
-          if (result.ok && REPORT_ID.test(result.id)) return { submitted: result.id }
-          return {
-            failed:
-              !result.ok && REPORT_SUBMIT_FAILURES.includes(result.reason)
-                ? result.reason
-                : 'failed',
-          }
-        }
-        case 'preview':
-        case 'archive':
-        case 'drop': {
-          const report = this.prepared
-          if (!report || data.id !== report.id) throw new PreviewError('not_found')
-          if (command === 'preview') {
-            check('id', 'file', 'offset')
-            const text = typeof data.file === 'string' ? report.files.get(data.file) : undefined
-            const offset = data.offset
-            if (
-              text === undefined ||
-              typeof offset !== 'number' ||
-              !Number.isSafeInteger(offset) ||
-              offset < 0 ||
-              offset % 4096 !== 0 ||
-              offset > text.length
-            )
-              throw new PreviewError('invalid_request')
-            // A boundary in the middle of a surrogate pair belongs to the
-            // following page, so every decoded GPUI frame is valid UTF-8.
-            const boundary = (n: number) => {
-              const ch = text.charCodeAt(n)
-              return ch >= 0xdc00 && ch <= 0xdfff ? n - 1 : n
-            }
-            const end = boundary(offset + 4096)
-            return {
-              text: text.slice(boundary(offset), end),
-              more: end < text.length,
-              ...(report.approval && { approval: report.approval }),
-            }
-          }
-          check('id')
-          if (command === 'archive') return { zip: Buffer.from(report.zip).toString('base64') }
-          this.prepared = undefined
-          break
-        }
         default:
           throw new PreviewError('invalid_request')
       }
@@ -779,8 +392,6 @@ export class LiveDiagnostics {
         failed: false,
         folder: this.folder,
         verboseUntil: this.verboseUntil,
-        recordingUntil: this.recording?.to ?? 0,
-        recorded: !!this.recorded,
         inspectorPort: this.port,
         debugFailed: this.debugFailed,
       }
@@ -794,8 +405,6 @@ export class LiveDiagnostics {
     clearTimeout(this.expiry)
     clearTimeout(this.flushTimer)
     this.notify = undefined
-    this.prepared = undefined
-    this.sources = undefined
     if (this.port) inspector.close()
     await this.serialize(async () => {
       if (this.port) {

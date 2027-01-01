@@ -620,39 +620,6 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
       assert.deepEqual(cleared.snapshot().atLimit, {})
       assert.equal(cleared.snapshot().agents.antigravity.autoCompactThreshold, 75)
     }
-    // User preferences round-trip independently of the local sharing permission.
-    {
-      const dir = join(profile, 'remote-desktop-preferences')
-      await mkdir(dir)
-      const prefs = new LiveSettings(dir, 'en')
-      await prefs.load()
-      await prefs.bind(async () => {})
-      const edit = (remoteDesktop) =>
-        prefs.handle(0, 1, { action: 'patch', patch: { remoteDesktop } })
-      const changedKeys = []
-      const unsubscribe = prefs.onRemoteDesktopChange(() => {
-        changedKeys.push(prefs.snapshot().remoteDesktop.shareClipboard)
-      })
-      const values = {
-        defaultQuality: 'crisp',
-        autoLockOnDisconnect: true,
-        shareClipboard: false,
-        smartModifierMap: false,
-      }
-      for (const [key, value] of Object.entries(values)) {
-        const changed = await edit({ [key]: value })
-        assert.equal(changed.remoteDesktop[key], value)
-        assert.equal(prefs.snapshot().remoteDesktop[key], value)
-      }
-      await assert.rejects(edit({ enabled: true }), { code: 'unexpected_field' })
-      await assert.rejects(edit({ defaultQuality: 'invalid' }), { code: 'invalid_request' })
-      assert.deepEqual(changedKeys, [true, true, false, false])
-      unsubscribe()
-      const reopened = new LiveSettings(dir, 'en')
-      await reopened.load()
-      assert.deepEqual((await reopened.handle(0, 2, { action: 'get' })).remoteDesktop, values)
-      assert.equal(reopened.snapshot().remoteDesktop.enabled, false)
-    }
     // Only next-message suggestions start enabled. Explicit changes must reach
     // the running host and survive the next launch.
     {
@@ -1679,7 +1646,7 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
       zoom: 1.25,
       alwaysOnTop: true,
       sidebarAutoFollow: false,
-      sidebarOrder: ['usage', 'artifacts', 'routines', 'marketplace', 'overview', 'remoteDesktop'],
+      sidebarOrder: ['usage', 'artifacts', 'routines', 'marketplace', 'overview'],
       sidebarArrangement: 'flat',
       sidebarHidden: ['usage'],
       toolbarLeft: ['pin', 'activity'],
@@ -4315,7 +4282,7 @@ export async function verifyLiveSettings(LiveSettings, LiveClient) {
       assert.equal(loadedSnap.appearance.textSize, 15)
       assert.equal(loadedSnap.appearance.codeSize, 11)
       assert.equal(loadedSnap.appearance.zoom, 1.1)
-      assert.equal(loadedSnap.appearance.sidebarOrder.includes('remoteDesktop'), true)
+      assert.equal(loadedSnap.appearance.sidebarOrder.includes('overview'), true)
       assert.equal(loadedSnap.appearance.toolbarRight.includes('activity'), true)
       assert.equal(loadedSnap.bots.maxConcurrent, 2)
       assert.equal(loadedSnap.terminal.shellPath, undefined)

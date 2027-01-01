@@ -32,7 +32,6 @@ import {
   type ProxyHealthStatus,
   type ProxyTestParams,
 } from '@shared/proxy-health'
-import { REPORT_ORIGINS, type ReportOrigin } from '@shared/report'
 import { withHostSettings, type HostSettingsPart } from '@shared/remote/host-admin'
 import { DEFAULT_SETTINGS, type SettingsFile } from '@shared/settings'
 import { mergeSettings, validateSettingsPatch } from '../../../src/host-services/settings-schema'
@@ -57,7 +56,6 @@ import {
   projectAgentPanel,
   projectClaudeSettings,
   projectCodebuddySettings,
-  projectDraftReport,
   projectHarnessProgram,
   projectImportableSessions,
   projectProxyHealth,
@@ -67,7 +65,6 @@ import {
   type WireAgentsOverview,
   type WireClaudeSettingsState,
   type WireCodebuddySettingsState,
-  type WireDraftReport,
   type WireHarnessProgram,
   type WireProxyHealth,
   type WireProxyTestResult,
@@ -92,7 +89,6 @@ export const AGENT_CONTROL_ACTIONS = [
   'agentPinModel',
   'agentReorderPinnedModels',
   'agentReorderAgents',
-  'agentDraftReport',
   'agentRevealPlace',
   'agentSetEnv',
   'agentSetPiPermissionModes',
@@ -741,49 +737,6 @@ export class LiveAgentControls {
     return buildAgentsOverview(this.port, this.settings.snapshot())
   }
 
-  async draftReport(data: Record<string, unknown>): Promise<WireDraftReport> {
-    checkAllowedKeys(data, ['action', 'origin', 'sessionId', 'agentId', 'error', 'language'])
-    let origin: ReportOrigin | null = null
-    if (data.origin !== undefined && data.origin !== null) {
-      if (
-        typeof data.origin !== 'string' ||
-        !(REPORT_ORIGINS as readonly string[]).includes(data.origin)
-      ) {
-        throw new PreviewError('invalid_request')
-      }
-      origin = data.origin as ReportOrigin
-    }
-    const sessionId =
-      data.sessionId === undefined || data.sessionId === null
-        ? null
-        : asNonEmptyString(data.sessionId, 200)
-    const agentId =
-      data.agentId === undefined || data.agentId === null ? null : asAgentId(data.agentId)
-    let errorText: string | null = null
-    if (data.error !== undefined && data.error !== null) {
-      if (typeof data.error !== 'string' || data.error.length > 4096) {
-        throw new PreviewError('invalid_request')
-      }
-      errorText = safeShortText(data.error, 4096)
-    }
-    const language =
-      data.language === undefined || data.language === null
-        ? 'en'
-        : asNonEmptyString(data.language, 32, false)
-    try {
-      const result = await this.port.request('agents.draftReport', {
-        origin,
-        sessionId,
-        agentId,
-        error: errorText,
-        language,
-      })
-      return projectDraftReport(result)
-    } catch (error) {
-      throw mapAgentHostError(error, 'request_failed')
-    }
-  }
-
   async revealPlace(data: Record<string, unknown>): Promise<{ ok: true }> {
     checkAllowedKeys(data, ['action', 'agentId', 'placeId'])
     const agentId = asAgentId(data.agentId)
@@ -1006,8 +959,6 @@ export class LiveAgentControls {
         return this.reorderPinnedModels(data)
       case 'agentReorderAgents':
         return this.reorderAgents(data)
-      case 'agentDraftReport':
-        return this.draftReport(data)
       case 'agentRevealPlace':
         return this.revealPlace(data)
       case 'agentSetEnv':

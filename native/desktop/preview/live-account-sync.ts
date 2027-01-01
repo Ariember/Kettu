@@ -399,11 +399,6 @@ export function projectWireSyncSnapshot(raw: unknown): WireSyncSnapshot {
       throw new PreviewError('request_failed')
     }
   }
-  if (raw.freshThemes !== undefined) {
-    if (snapshot.hasKey || snapshot.state !== 'no-key' || typeof raw.freshThemes !== 'boolean')
-      throw new PreviewError('request_failed')
-    snapshot.freshThemes = raw.freshThemes
-  }
   if (raw.statistics !== undefined) {
     const stats = raw.statistics
     if (

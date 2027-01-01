@@ -453,7 +453,7 @@ export async function verifyLiveAdminStorage(AdminService) {
     const owner = {
       profile,
       journal: {
-        journalState: 'recording',
+        journalState: 'unavailable',
         async withRotatedLogs(dir, operation) {
           assert.equal(dir, profile)
           assert.equal(journalLock, false)
@@ -476,17 +476,11 @@ export async function verifyLiveAdminStorage(AdminService) {
     }
     const bound = new AdminService(makeCtx(profile), { storageOwner: owner })
     const boundScan = () => bound.handle(0, ++token, { action: 'storageScan' })
-    const recording = assertNoPathOrSecretLeak(await boundScan(), forbidden)
-    const journal = recording.scan.categories.find((c) => c.id === 'rotatedLogs')
+    const unavailable = assertNoPathOrSecretLeak(await boundScan(), forbidden)
+    const journal = unavailable.scan.categories.find((c) => c.id === 'rotatedLogs')
     assert.equal(journal.cleanable, false)
-    assert.equal(journal.disabledReason, 'recording')
+    assert.equal(journal.disabledReason, 'no_process_log_dir')
     assert.equal(journal.bytes, rotatedBytes)
-    owner.journal.journalState = 'unavailable'
-    const unavailable = await boundScan()
-    assert.equal(
-      unavailable.scan.categories.find((c) => c.id === 'rotatedLogs').disabledReason,
-      'no_process_log_dir',
-    )
     owner.journal.journalState = 'available'
     const firstOwned = assertNoPathOrSecretLeak(await boundScan(), forbidden)
     assert.equal(firstOwned.scan.cleanableBytes, rotatedBytes + searchBytes)

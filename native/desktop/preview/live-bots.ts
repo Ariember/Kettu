@@ -3335,21 +3335,6 @@ export function projectTranscriptEntries(entries: readonly ThreadEntry[]): WireT
         })
         break
       }
-      case 'problem_report': {
-        const title = cleanSingleLine(entry.title, 140) || 'Problem report'
-        const outcome = entry.outcome ? cleanSingleLine(entry.outcome.kind, 32) : null
-        out.push({
-          kind: 'interactive',
-          interactiveKind: 'problem_report',
-          id,
-          title,
-          text: cleanSingleLine(entry.details, 220) || title,
-          status: outcome ?? 'pending',
-          ...(entry.outcome === null ? { needsFullSession: true } : {}),
-          at: optNonNegInt(entry.at),
-        })
-        break
-      }
       case 'market_publish': {
         const title =
           cleanSingleLine(entry.item.name || entry.item.slug, 140) || 'Marketplace publish'

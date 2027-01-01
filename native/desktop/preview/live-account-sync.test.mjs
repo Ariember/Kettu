@@ -50,7 +50,7 @@ export async function verifyLiveAccountSync(mod) {
   ])
     assert.throws(() => validateSyncWireRequest(invalid), invalidReq)
 
-  const starter = { settings: true, clientPrefs: true, themes: false }
+  const starter = { settings: true, clientPrefs: true }
   const fresh = { action: 'syncEnableFresh', revision: 3, confirmed: true, starter }
   assert.equal(validateSyncWireRequest(fresh), 'syncEnableFresh')
   for (const change of [

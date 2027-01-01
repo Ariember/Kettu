@@ -48,7 +48,6 @@ import {
   type MarketPublishEntry,
   type McpChangeEntry,
   type MemoryWriteEntry,
-  type ProblemReportEntry,
   type ProjectHooksEntry,
   type ProjectMcpEntry,
   type RemoteDelegationEntry,
@@ -300,7 +299,6 @@ export type WireReviewKind =
   | 'computer_setup'
   | 'browser_origin'
   | 'file_access'
-  | 'problem_report'
   | 'project_hooks'
   | 'bot_target_access'
   | 'bot_ssh_access'
@@ -2177,72 +2175,6 @@ function projectFileAccess(
     actions,
   }
   return { title: 'Protected file access', body: buildBody(review), review }
-}
-
-function projectProblemReport(
-  entry: ProblemReportEntry,
-  scope?: ComputerReviewScope,
-): ProjectedReviewEntry {
-  const pending = entry.outcome === null
-  const rows: WireReviewRow[] = []
-  pushRow(rows, 'Report', sanitizeLine(entry.title, MAX_VALUE_CHARS) || 'Problem report')
-  if (entry.error)
-    pushRow(rows, 'Error', sanitizeLine(entry.error, MAX_VALUE_CHARS), { mono: true })
-  if (pending) {
-    pushRow(rows, 'Includes', 'App info, recent logs, session & agent IDs')
-  }
-  if (entry.outcome?.kind === 'sent') {
-    pushRow(rows, 'Report ID', entry.outcome.reportId, { mono: true })
-  }
-  const detailsRes = sanitizeMultiline(entry.details, MAX_PREVIEW_CHARS)
-  const canSubmit = pending && scope?.canSubmitProblemReport !== false && !detailsRes.truncated
-
-  const status: WireReviewStatus = pending
-    ? 'pending'
-    : entry.outcome?.kind === 'skipped'
-      ? 'declined'
-      : 'applied'
-
-  const review: WireReview = {
-    kind: 'problem_report',
-    status,
-    digest: computeDigest({
-      kind: entry.kind,
-      id: entry.id,
-      title: entry.title,
-      details: entry.details,
-      error: entry.error,
-      outcome: entry.outcome,
-    }),
-    risk: pending ? 'caution' : 'info',
-    summary: pending
-      ? canSubmit
-        ? 'Drafted diagnostic report ready to send or save locally.'
-        : 'Diagnostic report packaging is unavailable here; you can skip.'
-      : entry.outcome?.kind === 'sent'
-        ? `Sent (${entry.outcome.reportId})`
-        : entry.outcome?.kind === 'saved'
-          ? 'Saved locally'
-          : 'Not sent',
-    rows,
-    ...(detailsRes.text ? { preview: detailsRes.text } : {}),
-    actions: canSubmit
-      ? [
-          { id: 'confirm', style: 'primary' },
-          { id: 'skip', style: 'secondary' },
-        ]
-      : pending
-        ? [{ id: 'skip', style: 'secondary' }]
-        : [],
-    ...(pending && !canSubmit
-      ? {
-          unsupported: detailsRes.truncated
-            ? ('incomplete_scope' as const)
-            : ('unsupported_kind' as const),
-        }
-      : {}),
-  }
-  return { title: 'Problem report', body: buildBody(review), review }
 }
 
 function projectBotTargetAccess(entry: BotTargetAccessEntry): ProjectedReviewEntry {
@@ -4216,7 +4148,6 @@ export interface ComputerReviewScope {
   sessionId: string
   generation: number | undefined
   canEnableComputerUse?: boolean
-  canSubmitProblemReport?: boolean
   canOpenFileAccessSettings?: boolean
   canOpenExternalUrl?: boolean
   allowLocalHtmlWindow?: boolean
@@ -4268,8 +4199,6 @@ export function projectReviewEntry(
       return projectBrowserOrigin(entry)
     case 'file_access':
       return projectFileAccess(entry, scope)
-    case 'problem_report':
-      return projectProblemReport(entry, scope)
     case 'project_hooks':
       return projectProjectHooks(entry)
     case 'bot_target_access':

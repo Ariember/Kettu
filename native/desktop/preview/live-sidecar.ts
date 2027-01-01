@@ -156,7 +156,6 @@ export interface Resume {
   direct?: DirectResume
   archives?: ArchiveResume
   searchArchives?: unknown
-  nativeThemeIcons?: string[]
   git?: GitResume
   worktrees?: unknown
   sshRevision?: number
@@ -224,15 +223,6 @@ export function parseResume(line: string): Resume {
     throw new Error('Invalid desktop SSH revision')
   if (value.worktrees !== undefined) validateWorktreesResume(value.worktrees)
   if (value.searchArchives !== undefined) validateSearchArchives(value.searchArchives)
-  if (
-    value.nativeThemeIcons !== undefined &&
-    (!Array.isArray(value.nativeThemeIcons) ||
-      value.nativeThemeIcons.length > 4096 ||
-      value.nativeThemeIcons.some(
-        (name) => typeof name !== 'string' || !/^[A-Za-z0-9]{1,96}$/.test(name),
-      ))
-  )
-    throw new Error('Invalid desktop theme icons')
   const archives = value.archives
   if (archives !== undefined) {
     if (!archives || Array.isArray(archives) || typeof archives !== 'object')

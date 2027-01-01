@@ -503,11 +503,6 @@ export class LiveClient {
     // A first prompt must see its original binding and a freshly validated model.
     await Promise.all([...this.pending.values(), ...this.checkTasks])
     await this.services.restoreDesktop(resume)
-    if (resume.nativeThemeIcons && !this.remote && this.settingsRef) {
-      // The native built-in manifest has generation 1. Initialize the theme
-      // store before replaying the first edit or asset request.
-      await this.settingsRef.themes.handle({ action: 'themeState', icons: resume.nativeThemeIcons })
-    }
   }
 
   async start(resume?: Resume): Promise<void> {

@@ -58,7 +58,6 @@ const DISPLAY_ORDER: readonly StorageCategoryId[] = [
 
 export type WireStorageDisabledReason =
   | 'no_process_log_dir'
-  | 'recording'
   | 'no_updater_owner'
   | 'no_online_index_rebuild'
   | 'protected_history'
@@ -282,15 +281,12 @@ export function parseGpuiCleanCategories(
   return valid as GpuiCleanableStorageCategoryId[]
 }
 
-function disabledReasonFor(
-  id: StorageCategoryId,
-  owner?: StorageOwner,
-): WireStorageDisabledReason | null {
+function disabledReasonFor(id: StorageCategoryId): WireStorageDisabledReason | null {
   switch (id) {
     case 'caches':
       return null
     case 'rotatedLogs':
-      return owner?.journal?.journalState === 'recording' ? 'recording' : 'no_process_log_dir'
+      return 'no_process_log_dir'
     case 'staleUpdates':
       return 'no_updater_owner'
     case 'searchIndex':
@@ -341,7 +337,7 @@ export function projectStorageScan(raw: unknown, owner?: StorageOwner): WireStor
     const isProtected = id === 'threads'
     const isCleanable = enabled(id, owner)
     const rebuilds = id === 'searchIndex'
-    const disabledReason = isCleanable ? null : disabledReasonFor(id, owner)
+    const disabledReason = isCleanable ? null : disabledReasonFor(id)
 
     if (isProtected) protectedBytes += bytes
     else if (isCleanable) cleanableBytes += bytes

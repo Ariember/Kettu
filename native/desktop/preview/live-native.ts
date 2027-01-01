@@ -1,9 +1,7 @@
-// Local desktop sharing and protocol-bridge callback coordinator for GPUI `--live` mode.
-// Reuses ClientNativePluginHost, protocol-bridge, manifest verification primitives, and
-// RemoteDesktopHostService with strict official Ed25519 signature re-verification on every
-// read/start/callback, zero constructor I/O, no persisted sharing toggle, no dev/env binary
-// overrides, no auto-download/auto-enable, and immediate synchronous cutoff on stop, unbind,
-// permission loss, helper failure, or shutdown.
+// Protocol-bridge and native-plugin callback coordinator for GPUI `--live` mode.
+// Reuses ClientNativePluginHost, protocol-bridge, and manifest verification primitives with
+// strict official Ed25519 signature re-verification on every read/callback, zero constructor I/O,
+// no dev/env binary overrides, and no auto-download/auto-enable.
 import { lstat, readFile } from 'node:fs/promises'
 import { hostname } from 'node:os'
 import { isAbsolute, join } from 'node:path'
@@ -16,35 +14,23 @@ import type { IslandState } from '@shared/island'
 import type { Locale } from '@shared/locale'
 import { writeLog, type LogLevel } from '@shared/log/process-log'
 import {
-  compareNativePluginVersions,
   DYNAMIC_ISLAND_PLUGIN_ID,
   isNativePluginCompatible,
   isNativePluginId,
   isSafeNativeBinaryName,
   PROTOCOL_BRIDGE_PLUGIN_ID,
-  REMOTE_DESKTOP_PLUGIN_ID,
   type NativePluginId,
   type NativePluginInstallProgress,
   type NativePluginManifestEntry,
   type NativePluginRecord,
-  type NativePluginRunState,
   type NativePluginsSnapshot,
   type SignedNativePluginChannelManifest,
   type SignedReleaseManifest,
 } from '@shared/native-plugins'
 import type { PluginRecallList } from '@shared/plugin-recalls'
-import { PortRequestError } from '@shared/port-rpc'
 import type { Platform } from '@shared/platform'
 import { protocolBridgeFile, type ProtocolBridgeFailureCode } from '@shared/protocol-bridge'
 import { normalizeDeviceName } from '@shared/remote/device'
-import {
-  REMOTE_DESKTOP_IPC_PROTOCOL_VERSION,
-  type RemoteDesktopIndicatorState,
-  type RemoteDesktopMode,
-  type RemoteDesktopPermissionKind,
-  type RemoteDesktopSettings,
-} from '@shared/remote-desktop'
-import type { RemoteDesktopOwnClipboard } from '@shared/remote-desktop-clipboard'
 import type { UpdateStatus } from '@shared/updates'
 import { version as PACKAGE_VERSION } from '../../../package.json'
 import type { AgentHost } from '../../../src/agent-host/host'
@@ -73,9 +59,7 @@ import { readJsonFile, writeFileAtomic } from '../../../src/host-services/json-f
 import {
   ClientNativePluginHost,
   createDynamicIslandManifestEntry,
-  createRemoteDesktopManifestEntry,
   DEFAULT_DYNAMIC_ISLAND_VERSION,
-  DEFAULT_REMOTE_DESKTOP_VERSION,
   type NativePluginDriver,
   type NativePluginLogger,
 } from '../../../src/host-services/native-plugins/host'
@@ -100,15 +84,8 @@ import {
   protocolBridgeFailure,
   registerProtocolBridge,
 } from '../../../src/host-services/native-plugins/protocol-bridge'
-import {
-  RemoteDesktopHostService,
-  type RemoteDesktopCaller,
-} from '../../../src/host-services/remote-desktop/host-service'
-import type { RemoteDesktopPluginBridge } from '../../../src/host-services/remote-desktop/plugin-bridge'
-import type { RemoteServer } from '../../../src/remote-host/server'
-import type { ServiceContext } from './live-services'
 import type { LiveSettings } from './live-settings'
-import { PreviewError, toSafeErrorCode } from './protocol'
+import { PreviewError } from './protocol'
 
 const NATIVE_PLUGINS_DIR = 'native-plugins'
 const REGISTRY_FILE = 'registry.json'
@@ -118,26 +95,6 @@ const SIGNED_MANIFEST_CACHE_FILE = '.signed-manifest.json'
 const PROTOCOL_BRIDGE_PROTOCOL_VERSION = 1
 const PLACEHOLDER_SHA256 = '0'.repeat(64)
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/
-const MAX_CONTROLLER_CHARS = 128
-
-const STATUS_KEYS = new Set(['action'])
-const INSTALL_KEYS = new Set(['action', 'confirmed', 'revision'])
-const START_KEYS = new Set(['action', 'confirmed', 'revision'])
-const STOP_KEYS = new Set(['action'])
-
-const OFFICIAL_REMOTE_DESKTOP_PERMISSIONS: ReadonlySet<string> = new Set([
-  'remote.hosts',
-  'remote.stream',
-  'desktop.control',
-])
-
-const LOCAL_CALLER: RemoteDesktopCaller = {
-  kind: 'local',
-  deviceId: 'local',
-  deviceName: 'This computer',
-  via: 'local',
-  role: 'owner',
-}
 
 const SILENT_PLUGIN_LOGGER: NativePluginLogger = {
   info: () => {},
@@ -159,8 +116,6 @@ export type ProtocolBridgeCallHost = Pick<
   'protocolBridgeResult' | 'protocolBridgeProgress'
 >
 
-export type WireSharingState = 'off' | 'installing' | 'starting' | 'ready' | 'sharing' | 'failed'
-
 import type {
   WireProviderBridgeState,
   WireProviderBridgeReason,
@@ -168,45 +123,11 @@ import type {
 } from './live-provider-bridge'
 export type { WireProviderBridgeState, WireProviderBridgeSnapshot }
 
-export type WireSharingReason =
-  | 'unsupported'
-  | 'not_installed'
-  | 'not_listening'
-  | 'offline'
-  | 'permissions_required'
-  | 'version_mismatch'
-  | 'signature_invalid'
-  | 'verification_failed'
-  | 'install_failed'
-  | 'download_failed'
-
-export interface WireSharingSnapshot {
-  revision: number
-  supported: boolean
-  listening: boolean
-  installed: boolean
-  enabled: boolean
-  permissionsReady: boolean
-  viewerCount: number
-  controller?: string
-  mode?: RemoteDesktopMode
-  state: WireSharingState
-  progress?: number
-  reason?: WireSharingReason
-}
-
 export type NativeLogCode =
   | 'sharing_profile_invalid'
   | 'sharing_registry_corrupt'
   | 'sharing_manifest_invalid'
-  | 'sharing_install_failed'
-  | 'sharing_install_aborted'
-  | 'sharing_disable_failed'
-  | 'sharing_start_failed'
-  | 'sharing_permissions_missing'
   | 'sharing_version_mismatch'
-  | 'sharing_helper_crashed'
-  | 'sharing_stop_failed'
   | 'protocol_bridge_not_installed'
   | 'protocol_bridge_untrusted'
   | 'protocol_bridge_integrity_failed'
@@ -218,13 +139,11 @@ export type NativeLogCode =
 export type NativeLogWriter = (level: LogLevel, source: 'sharing', code: NativeLogCode) => void
 
 export interface LiveNativeOptions {
-  clipboard?: RemoteDesktopOwnClipboard
   platform?: NodeJS.Platform
   arch?: string
   appVersion?: string
   fetcher?: NativePluginFetcher
   keys?: readonly string[]
-  bridge?: RemoteDesktopPluginBridge
   drivers?: readonly NativePluginDriver[]
   recalls?: () => Promise<PluginRecallList | null>
   now?: () => number
@@ -232,8 +151,6 @@ export interface LiveNativeOptions {
   writeLog?: NativeLogWriter
   protocolBridgeVersion?: string
   hostProtocolVersion?: (id: NativePluginId) => number | null
-  /** Test-only hook to simulate a failure when disabling the plugin after install. */
-  disableAfterInstall?: (host: ClientNativePluginHost) => Promise<void>
   /** Test-only or platform override for spawning the macOS Dynamic Island helper. */
   islandSpawn?: (resolveBinary: () => string | null) => Promise<HelperProcess | null>
   /** Optional custom or disabled (`null`) Dynamic Island JSON snapshot writer. */
@@ -261,16 +178,9 @@ export interface LiveNativeOptions {
   islandLog?: IslandLog
 }
 
-type SnapshotBody = Omit<WireSharingSnapshot, 'revision'>
 type ProviderBridgeSnapshotBody = Omit<WireProviderBridgeSnapshot, 'revision'>
 
-type ParsedSharingRequest =
-  | { action: 'status' }
-  | { action: 'install'; revision: number }
-  | { action: 'start'; revision: number }
-  | { action: 'stop' }
-
-type ActiveInstallKind = 'remote-desktop' | 'protocol-bridge' | 'native-plugin'
+type ActiveInstallKind = 'protocol-bridge' | 'native-plugin'
 
 type CachedSignedManifest = SignedNativePluginChannelManifest | SignedReleaseManifest
 
@@ -311,57 +221,6 @@ function hasControlOrSurrogate(value: string): boolean {
   return /[\p{Cc}\ud800-\udfff]/u.test(value)
 }
 
-function checkAllowedKeys(data: Record<string, unknown>, allowed: ReadonlySet<string>): void {
-  for (const key of Object.keys(data)) {
-    if (!allowed.has(key)) throw new PreviewError('unexpected_field')
-  }
-}
-
-function requirePositiveInt(value: unknown): number {
-  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) {
-    throw new PreviewError('invalid_request')
-  }
-  return value
-}
-
-function parseSharingRequest(data: unknown): ParsedSharingRequest {
-  if (!isRecord(data) || !Object.hasOwn(data, 'action') || typeof data.action !== 'string') {
-    throw new PreviewError('invalid_request')
-  }
-  switch (data.action) {
-    case 'status':
-      checkAllowedKeys(data, STATUS_KEYS)
-      return { action: 'status' }
-    case 'install':
-      checkAllowedKeys(data, INSTALL_KEYS)
-      if (!Object.hasOwn(data, 'confirmed') || data.confirmed !== true) {
-        throw new PreviewError('invalid_request')
-      }
-      return { action: 'install', revision: requirePositiveInt(data.revision) }
-    case 'start':
-      checkAllowedKeys(data, START_KEYS)
-      if (!Object.hasOwn(data, 'confirmed') || data.confirmed !== true) {
-        throw new PreviewError('invalid_request')
-      }
-      return { action: 'start', revision: requirePositiveInt(data.revision) }
-    case 'stop':
-      checkAllowedKeys(data, STOP_KEYS)
-      return { action: 'stop' }
-    default:
-      throw new PreviewError('invalid_request')
-  }
-}
-
-function sanitizeLabel(raw: unknown, maxChars: number): string | undefined {
-  if (typeof raw !== 'string') return undefined
-  const cleaned = raw
-    .replace(/[\p{Cc}\ud800-\udfff]/gu, ' ')
-    .trim()
-    .replace(/\s+/g, ' ')
-  if (!cleaned) return undefined
-  return cleaned.length > maxChars ? cleaned.slice(0, maxChars) : cleaned
-}
-
 function validateProfileRoot(profile: string): string {
   if (
     typeof profile !== 'string' ||
@@ -372,14 +231,6 @@ function validateProfileRoot(profile: string): string {
     throw new PreviewError('operation_restricted')
   }
   return profile
-}
-
-function isRemoteDesktopPlatformSupported(platform: NodeJS.Platform, arch: string): boolean {
-  return (platform === 'darwin' || platform === 'win32') && (arch === 'arm64' || arch === 'x64')
-}
-
-function expectedRemoteDesktopBinaryName(platform: NodeJS.Platform): string {
-  return platform === 'win32' ? 'kettu-remote-desktop.exe' : 'kettu-remote-desktop'
 }
 
 function isAbortError(error: unknown): boolean {
@@ -463,20 +314,6 @@ function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> 
   })
 }
 
-function mapRunStateFailureToReason(runState: NativePluginRunState): WireSharingReason | null {
-  if (runState.state !== 'failed') return null
-  switch (runState.reason) {
-    case 'protocol':
-      return 'version_mismatch'
-    case 'untrusted':
-      return 'signature_invalid'
-    case 'missing':
-      return 'not_installed'
-    case 'crashed':
-      return 'install_failed'
-  }
-}
-
 function mapInstallErrorToReason(error: unknown): WireProviderBridgeReason {
   if (error instanceof NativePluginError) {
     switch (error.code) {
@@ -496,30 +333,9 @@ function mapInstallErrorToReason(error: unknown): WireProviderBridgeReason {
   return 'install_failed'
 }
 
-function mapStartErrorToReason(error: unknown, runState?: NativePluginRunState): WireSharingReason {
-  const fromRunState = runState ? mapRunStateFailureToReason(runState) : null
-  if (fromRunState && fromRunState !== 'install_failed') {
-    return fromRunState
-  }
-  if (error instanceof PortRequestError) {
-    if (
-      error.code === 'conflict' ||
-      (isRecord(error.data) && error.data.reason === 'version_mismatch')
-    ) {
-      return 'version_mismatch'
-    }
-    if (error.code === 'forbidden') return 'permissions_required'
-    if (error.code === 'unsupported') return 'unsupported'
-  }
-  if (error instanceof NativePluginError) {
-    return mapInstallErrorToReason(error)
-  }
-  return fromRunState ?? 'install_failed'
-}
-
 function validateVerifiedEntryCompatibility(
   entry: NativePluginManifestEntry,
-  pluginId: typeof REMOTE_DESKTOP_PLUGIN_ID | typeof PROTOCOL_BRIDGE_PLUGIN_ID,
+  pluginId: typeof PROTOCOL_BRIDGE_PLUGIN_ID,
   installedVersion: string,
   options: {
     appVersion: string
@@ -540,41 +356,21 @@ function validateVerifiedEntryCompatibility(
   if (entry.binaryName !== options.expectedBinaryName) {
     return { ok: false, reason: 'verification_failed' }
   }
-
-  if (pluginId === PROTOCOL_BRIDGE_PLUGIN_ID) {
-    if (entry.version !== options.pinnedProtocolBridgeVersion) {
-      return { ok: false, reason: 'version_mismatch' }
-    }
-    if (
-      PROTOCOL_BRIDGE_PROTOCOL_VERSION < entry.minProtocolVersion ||
-      PROTOCOL_BRIDGE_PROTOCOL_VERSION > entry.maxProtocolVersion
-    ) {
-      return { ok: false, reason: 'version_mismatch' }
-    }
-  } else {
-    if (
-      typeof options.hostProtocolVersion === 'number' &&
-      (options.hostProtocolVersion < entry.minProtocolVersion ||
-        options.hostProtocolVersion > entry.maxProtocolVersion)
-    ) {
-      return { ok: false, reason: 'version_mismatch' }
-    }
-    if (
-      entry.minKettuVersion &&
-      options.appVersion &&
-      options.appVersion !== '0.0.0' &&
-      compareNativePluginVersions(options.appVersion, entry.minKettuVersion) < 0
-    ) {
-      return { ok: false, reason: 'version_mismatch' }
-    }
+  if (entry.version !== options.pinnedProtocolBridgeVersion) {
+    return { ok: false, reason: 'version_mismatch' }
   }
-
+  if (
+    PROTOCOL_BRIDGE_PROTOCOL_VERSION < entry.minProtocolVersion ||
+    PROTOCOL_BRIDGE_PROTOCOL_VERSION > entry.maxProtocolVersion
+  ) {
+    return { ok: false, reason: 'version_mismatch' }
+  }
   return { ok: true, entry }
 }
 
 function matchCachedSignedManifest(
   raw: unknown,
-  pluginId: typeof REMOTE_DESKTOP_PLUGIN_ID | typeof PROTOCOL_BRIDGE_PLUGIN_ID,
+  pluginId: typeof PROTOCOL_BRIDGE_PLUGIN_ID,
   installedVersion: string,
   options: {
     keys?: readonly string[]
@@ -615,14 +411,10 @@ function matchCachedSignedManifest(
   }
 
   // Release-scoped signed manifest (v1). Protocol bridge may reuse an official release manifest
-  // from an earlier Kettu version when the pinned bridge version did not change; RD requires
-  // matching kettuVersion.
+  // from an earlier Kettu version when the pinned bridge version did not change.
   if (Object.hasOwn(raw, 'kettuVersion') || Object.hasOwn(raw, 'plugins')) {
     const verified = verifyReleaseManifest(raw, {
       keys: options.keys,
-      ...(pluginId === REMOTE_DESKTOP_PLUGIN_ID
-        ? { expectedKettuVersion: options.appVersion }
-        : {}),
     })
     if (!verified.ok) {
       if (verified.reason === 'untrusted') return { ok: false, reason: 'signature_invalid' }
@@ -647,7 +439,6 @@ export class LiveNative {
   private readonly platform: NodeJS.Platform
   private readonly arch: string
   private readonly appVersion: string
-  private readonly supported: boolean
   private readonly bridgeSupported: boolean
   private readonly protocolBridgeVersion: string
   private readonly now: () => number
@@ -659,35 +450,8 @@ export class LiveNative {
 
   private pluginHost: ClientNativePluginHost | null = null
   private pluginHostReady: Promise<void> | null = null
-  private remoteDesktop: RemoteDesktopHostService | null = null
-  private remoteDesktopDriver: NativePluginDriver | null = null
-  private unsubRemoteDesktop: (() => void) | null = null
-  private unsubRunState: (() => void) | null = null
 
-  private attachedRouter: RemoteServer['dataLaneRouter'] | null = null
-  private attachmentToken = 0
-  private unregisterDataLane: (() => void) | null = null
-
-  // In-memory only: always off on launch, never persisted to settings.json or registry.json.
-  private sharingEnabled = false
-  private phase: WireSharingState = 'off'
-  private installProgress: number | undefined
-  private failureReason: WireSharingReason | undefined
-  private verifiedRemoteDesktop: VerifiedInstalledComponent | null = null
-  private diskReason: ComponentFailureReason | undefined
-
-  private operationGen = 0
   private activeInstallKind: ActiveInstallKind | null = null
-  private installAbort: AbortController | null = null
-  private installInFlight: Promise<void> | null = null
-  private startInFlight: Promise<void> | null = null
-  private teardownQueue: Promise<void> = Promise.resolve()
-
-  private revision = 0
-  private resumedSharing?: { revision: number; sha256: string; attachment: number }
-  private lastBody: SnapshotBody | null = null
-  private suppressEmit = false
-  private readonly subscribers = new Set<(snapshot: WireSharingSnapshot) => void>()
 
   // Independent state for the official protocol-bridge installer (`providerBridge` service).
   private bridgePhase: WireProviderBridgeState = 'idle'
@@ -725,14 +489,13 @@ export class LiveNative {
   constructor(
     private readonly profile: string,
     private readonly settings: Pick<LiveSettings, 'snapshot'> &
-      Partial<Pick<LiveSettings, 'applyExternalPatch' | 'locale' | 'onRemoteDesktopChange'>>,
+      Partial<Pick<LiveSettings, 'applyExternalPatch' | 'locale'>>,
     private readonly options: LiveNativeOptions = {},
   ) {
     // Pure in-memory initialization: strictly zero filesystem, network, or subprocess I/O.
     this.platform = options.platform ?? process.platform
     this.arch = options.arch ?? process.arch
     this.appVersion = options.appVersion ?? PACKAGE_VERSION
-    this.supported = isRemoteDesktopPlatformSupported(this.platform, this.arch)
     this.protocolBridgeVersion = options.protocolBridgeVersion ?? PROTOCOL_BRIDGE_VERSION
     this.bridgeSupported = isNativePluginCompatible(
       createProtocolBridgeManifestEntry(this.appVersion, this.platform, this.arch),
@@ -741,18 +504,14 @@ export class LiveNative {
     )
     this.now = options.now ?? Date.now
     this.logWriter = options.writeLog ?? defaultLogWriter
-    this.hostProtocolVersionFn =
-      options.hostProtocolVersion ??
-      ((id) => (id === REMOTE_DESKTOP_PLUGIN_ID ? REMOTE_DESKTOP_IPC_PROTOCOL_VERSION : null))
+    this.hostProtocolVersionFn = options.hostProtocolVersion ?? (() => null)
   }
 
   private nativePluginsDir(): string {
     return join(validateProfileRoot(this.profile), NATIVE_PLUGINS_DIR)
   }
 
-  private signedManifestCachePath(
-    pluginId: typeof REMOTE_DESKTOP_PLUGIN_ID | typeof PROTOCOL_BRIDGE_PLUGIN_ID,
-  ): string {
+  private signedManifestCachePath(pluginId: typeof PROTOCOL_BRIDGE_PLUGIN_ID): string {
     return join(this.nativePluginsDir(), pluginId, SIGNED_MANIFEST_CACHE_FILE)
   }
 
@@ -761,17 +520,6 @@ export class LiveNative {
     return {
       downloadSource: snap.updates.source,
       cloudEnabled: snap.cloud.enabled,
-    }
-  }
-
-  private remoteDesktopSettings(): RemoteDesktopSettings {
-    const snap = this.settings.snapshot().remoteDesktop
-    return {
-      enabled: !this.closed && (this.sharingEnabled || this.phase === 'starting'),
-      shareClipboard: !this.closed && this.sharingEnabled && snap.shareClipboard,
-      smartModifierMap: snap.smartModifierMap,
-      autoLockOnDisconnect: snap.autoLockOnDisconnect,
-      defaultQuality: snap.defaultQuality,
     }
   }
 
@@ -1077,7 +825,6 @@ export class LiveNative {
   }
 
   private activeInstallSignal(): AbortSignal | undefined {
-    if (this.activeInstallKind === 'remote-desktop') return this.installAbort?.signal
     if (this.activeInstallKind === 'protocol-bridge') return this.bridgeInstallAbort?.signal
     if (this.activeInstallKind === 'native-plugin') return this.nativePluginInstallAbort?.signal
     return undefined
@@ -1115,43 +862,6 @@ export class LiveNative {
     }
   }
 
-  private ensureRemoteDesktopService(): RemoteDesktopHostService {
-    if (this.remoteDesktop) return this.remoteDesktop
-    const verifiedProgram = () => this.verifiedRemoteDesktop?.binaryPath ?? null
-    const service = new RemoteDesktopHostService({
-      supported: this.supported,
-      platform: this.platform,
-      getSettings: () => this.remoteDesktopSettings(),
-      clipboard: this.options.clipboard,
-      getComputerUseEnabled: () =>
-        !this.closed && this.settings.snapshot().computerUse?.enabled === true,
-      getAllowRemoteAgentAutomation: () =>
-        !this.closed && this.settings.snapshot().computerUse?.allowRemoteAgentAutomation === true,
-      getHostName: () => this.resolveHostName(),
-      get program() {
-        return verifiedProgram()
-      },
-      onIndicatorChange: () => {
-        this.handleRemoteDesktopRuntimeUpdate()
-      },
-      socketDir: join(this.nativePluginsDir(), '.sockets'),
-      ...(this.options.bridge ? { bridge: this.options.bridge } : {}),
-      log: SILENT_PLUGIN_LOGGER,
-    })
-    const driver = service.createNativePluginDriver()
-    this.unsubRunState =
-      driver.onRunStateChange?.((runState) => {
-        this.handleHelperRunState(runState)
-      }) ?? null
-    this.remoteDesktop = service
-    this.unsubRemoteDesktop =
-      this.settings.onRemoteDesktopChange?.(() => {
-        service.onSettingsChanged(this.remoteDesktopSettings())
-      }) ?? null
-    this.remoteDesktopDriver = driver
-    return service
-  }
-
   private async ensurePluginHostReady(): Promise<ClientNativePluginHost> {
     const baseDir = this.nativePluginsDir()
     const baseCheck = await checkSafePath(baseDir, 'dir')
@@ -1166,16 +876,10 @@ export class LiveNative {
     }
 
     if (!this.pluginHost) {
-      const rdService = this.ensureRemoteDesktopService()
-      const rdEntry = createRemoteDesktopManifestEntry(
-        DEFAULT_REMOTE_DESKTOP_VERSION,
-        this.platform,
-        this.arch,
-      )
       const islandEntry = createDynamicIslandManifestEntry(DEFAULT_DYNAMIC_ISLAND_VERSION)
-      // Restrict catalog to official Tier 3 plugins (Remote Desktop, Dynamic Island on macOS,
-      // and Protocol Bridge). Return empty string (non-nullish) from bundledSource so
-      // ClientNativePluginHost never falls back to unverified local dev binaries.
+      // Restrict catalog to official Tier 3 plugins (Dynamic Island on macOS and Protocol Bridge).
+      // Return empty string (non-nullish) from bundledSource so ClientNativePluginHost never falls
+      // back to unverified local dev binaries.
       const host = new ClientNativePluginHost({
         baseDir,
         appVersion: this.appVersion,
@@ -1187,8 +891,8 @@ export class LiveNative {
         fetcher: this.createAbortableFetcher(),
         bundledSource: () => '',
         legacyDynamicIslandEnabled: () => false,
-        initialCatalog: [rdEntry, islandEntry],
-        channelPluginIds: [REMOTE_DESKTOP_PLUGIN_ID, DYNAMIC_ISLAND_PLUGIN_ID],
+        initialCatalog: [islandEntry],
+        channelPluginIds: [DYNAMIC_ISLAND_PLUGIN_ID],
         hostProtocolVersion: (id) => this.hostProtocolVersionFn(id),
         ...(this.options.recalls ? { recalls: this.options.recalls } : {}),
         log: SILENT_PLUGIN_LOGGER,
@@ -1199,7 +903,6 @@ export class LiveNative {
         platform: this.platform,
         arch: this.arch,
       })
-      host.registerDriver(this.remoteDesktopDriver ?? rdService.createNativePluginDriver())
       if (!this.hasCustomDriver(DYNAMIC_ISLAND_PLUGIN_ID)) {
         host.registerDriver(this.createDynamicIslandDriver())
       }
@@ -1217,10 +920,7 @@ export class LiveNative {
       this.pluginHostReady = (async () => {
         await host.init()
         // Scrub any pre-existing on-disk enabled=true so a prior/external registry flag can
-        // never persist or auto-enable Remote Desktop or Protocol Bridge.
-        if (host.isEnabled(REMOTE_DESKTOP_PLUGIN_ID)) {
-          await host.setEnabled(REMOTE_DESKTOP_PLUGIN_ID, false)
-        }
+        // never persist or auto-enable Protocol Bridge.
         if (host.isEnabled(PROTOCOL_BRIDGE_PLUGIN_ID)) {
           await host.setEnabled(PROTOCOL_BRIDGE_PLUGIN_ID, false)
         }
@@ -1234,7 +934,7 @@ export class LiveNative {
   }
 
   private async writeCachedSignedManifest(
-    pluginId: typeof REMOTE_DESKTOP_PLUGIN_ID | typeof PROTOCOL_BRIDGE_PLUGIN_ID,
+    pluginId: typeof PROTOCOL_BRIDGE_PLUGIN_ID,
     manifest: CachedSignedManifest,
   ): Promise<void> {
     const manifestPath = this.signedManifestCachePath(pluginId)
@@ -1255,7 +955,7 @@ export class LiveNative {
   }
 
   private async verifyRegistryDisabledOnDisk(
-    pluginId: typeof REMOTE_DESKTOP_PLUGIN_ID | typeof PROTOCOL_BRIDGE_PLUGIN_ID,
+    pluginId: typeof PROTOCOL_BRIDGE_PLUGIN_ID,
   ): Promise<boolean> {
     const registryPath = join(this.nativePluginsDir(), REGISTRY_FILE)
     const regCheck = await checkSafePath(registryPath, 'file')
@@ -1275,7 +975,7 @@ export class LiveNative {
    * optional entry Ed25519 binary signature against the actual file bytes on disk.
    */
   private async inspectInstalledComponent(
-    pluginId: typeof REMOTE_DESKTOP_PLUGIN_ID | typeof PROTOCOL_BRIDGE_PLUGIN_ID,
+    pluginId: typeof PROTOCOL_BRIDGE_PLUGIN_ID,
   ): Promise<DiskInspectionResult> {
     let baseDir: string
     try {
@@ -1336,10 +1036,7 @@ export class LiveNative {
       return { kind: 'corrupt', reason: 'verification_failed' }
     }
 
-    const expectedBinary =
-      pluginId === REMOTE_DESKTOP_PLUGIN_ID
-        ? expectedRemoteDesktopBinaryName(this.platform)
-        : protocolBridgeFile(this.platform as Platform)
+    const expectedBinary = protocolBridgeFile(this.platform as Platform)
     if (binaryName !== expectedBinary) {
       return { kind: 'corrupt', reason: 'verification_failed' }
     }
@@ -1437,13 +1134,6 @@ export class LiveNative {
       }
     }
 
-    const grantedPermissions =
-      pluginId === REMOTE_DESKTOP_PLUGIN_ID
-        ? (signedEntry.permissions ?? []).filter((perm) =>
-            OFFICIAL_REMOTE_DESKTOP_PERMISSIONS.has(perm),
-          )
-        : []
-
     return {
       kind: 'ok',
       component: {
@@ -1452,44 +1142,8 @@ export class LiveNative {
         binaryPath,
         sha256: verified.sha256,
         sizeBytes: verified.sizeBytes,
-        permissions: grantedPermissions,
+        permissions: [],
       },
-    }
-  }
-
-  private async refreshInstalledStateFromDisk(): Promise<void> {
-    if (!this.supported) {
-      this.verifiedRemoteDesktop = null
-      this.diskReason = undefined
-      return
-    }
-    const inspected = await this.inspectInstalledComponent(REMOTE_DESKTOP_PLUGIN_ID)
-    const isDiskFailure =
-      this.phase === 'failed' &&
-      (this.failureReason === 'not_installed' ||
-        this.failureReason === 'signature_invalid' ||
-        this.failureReason === 'verification_failed' ||
-        this.failureReason === 'version_mismatch')
-    if (inspected.kind === 'ok') {
-      this.verifiedRemoteDesktop = inspected.component
-      this.diskReason = undefined
-      if (isDiskFailure) {
-        this.phase = 'off'
-        this.failureReason = undefined
-      }
-    } else if (inspected.kind === 'missing') {
-      this.verifiedRemoteDesktop = null
-      this.diskReason = undefined
-      if (isDiskFailure && this.failureReason !== 'not_installed') {
-        this.phase = 'off'
-        this.failureReason = undefined
-      }
-    } else {
-      this.verifiedRemoteDesktop = null
-      this.diskReason = inspected.reason
-      if (isDiskFailure) {
-        this.failureReason = inspected.reason
-      }
     }
   }
 
@@ -1596,182 +1250,6 @@ export class LiveNative {
     }
   }
 
-  private buildBody(): SnapshotBody {
-    const listening = !this.closed && this.attachedRouter !== null
-    const installed = this.supported && this.verifiedRemoteDesktop !== null
-    const active =
-      this.supported &&
-      listening &&
-      installed &&
-      this.sharingEnabled &&
-      this.unregisterDataLane !== null
-
-    let permissionsReady = false
-    if (installed) {
-      if (this.platform === 'win32') {
-        permissionsReady = true
-      } else if (this.remoteDesktop) {
-        permissionsReady = this.remoteDesktop.getStatus().permissionsReady
-      }
-    }
-
-    let viewerCount = 0
-    let controller: string | undefined
-    let mode: RemoteDesktopMode | undefined
-    if (active && this.remoteDesktop) {
-      const status = this.remoteDesktop.getStatus()
-      viewerCount = Math.max(0, Math.floor(status.viewerCount))
-      if (viewerCount > 0) {
-        const indicator: RemoteDesktopIndicatorState | null = this.remoteDesktop.getIndicatorState()
-        const rawName = indicator?.deviceName ?? status.activeController?.deviceName
-        controller = sanitizeLabel(rawName, MAX_CONTROLLER_CHARS)
-        mode = indicator?.mode ?? (status.activeController ? 'control' : 'view')
-      }
-    }
-
-    let state: WireSharingState
-    if (this.phase === 'installing') {
-      state = 'installing'
-    } else if (this.phase === 'starting') {
-      state = 'starting'
-    } else if (active) {
-      state = viewerCount > 0 ? 'sharing' : 'ready'
-    } else if (this.phase === 'failed') {
-      state = 'failed'
-    } else {
-      state = 'off'
-    }
-
-    const reason: WireSharingReason | undefined =
-      state === 'failed'
-        ? (this.failureReason ?? 'install_failed')
-        : state === 'off'
-          ? !this.supported
-            ? 'unsupported'
-            : this.diskReason
-          : undefined
-
-    const progress =
-      state === 'installing' && typeof this.installProgress === 'number'
-        ? Math.max(0, Math.min(100, Math.round(this.installProgress)))
-        : undefined
-
-    return {
-      supported: this.supported,
-      listening,
-      installed,
-      enabled: active,
-      permissionsReady,
-      viewerCount,
-      ...(controller !== undefined ? { controller } : {}),
-      ...(mode !== undefined ? { mode } : {}),
-      state,
-      ...(progress !== undefined ? { progress } : {}),
-      ...(reason !== undefined ? { reason } : {}),
-    }
-  }
-
-  private commitSnapshot(alwaysIncrement: boolean): WireSharingSnapshot | null {
-    const body = this.buildBody()
-    if (!alwaysIncrement && this.lastBody && isDeepStrictEqual(this.lastBody, body)) {
-      return null
-    }
-    this.lastBody = body
-    return {
-      revision: ++this.revision,
-      ...body,
-    }
-  }
-
-  private emitIfChanged(): void {
-    if (this.closed || this.suppressEmit) return
-    const snapshot = this.commitSnapshot(false)
-    if (!snapshot) return
-    for (const listener of [...this.subscribers]) {
-      try {
-        listener(snapshot)
-      } catch {
-        // Isolate subscriber errors from runtime state transitions.
-      }
-    }
-  }
-
-  private revokeDataLaneSync(): void {
-    const unregister = this.unregisterDataLane
-    this.unregisterDataLane = null
-    if (!unregister) return
-    try {
-      unregister()
-    } catch {
-      this.logWriter('warn', 'sharing', 'sharing_stop_failed')
-    }
-  }
-
-  private enqueueTeardown(
-    reason: 'host_disconnected' | 'disabled' | 'plugin_stopped',
-  ): Promise<void> {
-    const run = async (): Promise<void> => {
-      const rd = this.remoteDesktop
-      if (!rd) return
-      try {
-        await rd.disconnectAll(reason)
-      } catch {
-        this.logWriter('warn', 'sharing', 'sharing_stop_failed')
-      }
-      try {
-        await this.remoteDesktopDriver?.stop()
-      } catch {
-        this.logWriter('warn', 'sharing', 'sharing_stop_failed')
-      }
-    }
-    const next = this.teardownQueue.then(run, run)
-    this.teardownQueue = next.then(
-      () => undefined,
-      () => undefined,
-    )
-    return next
-  }
-
-  private handleRemoteDesktopRuntimeUpdate(): void {
-    if (this.closed) return
-    if (this.sharingEnabled && this.remoteDesktop) {
-      const status = this.remoteDesktop.getStatus()
-      if (this.platform === 'darwin' && !status.permissionsReady) {
-        this.operationGen++
-        this.revokeDataLaneSync()
-        this.sharingEnabled = false
-        this.phase = 'failed'
-        this.failureReason = 'permissions_required'
-        this.logWriter('warn', 'sharing', 'sharing_permissions_missing')
-        void this.enqueueTeardown('disabled')
-      }
-    }
-    this.emitIfChanged()
-  }
-
-  private handleHelperRunState(runState: NativePluginRunState): void {
-    if (this.closed) return
-    if (!this.sharingEnabled) return
-    if (runState.state === 'failed' || runState.state === 'off') {
-      this.operationGen++
-      this.revokeDataLaneSync()
-      this.sharingEnabled = false
-      this.phase = 'failed'
-      this.failureReason = mapRunStateFailureToReason(runState) ?? 'install_failed'
-      this.logWriter('warn', 'sharing', 'sharing_helper_crashed')
-      void this.enqueueTeardown('plugin_stopped')
-      this.emitIfChanged()
-    }
-  }
-
-  /** Subscribes to pushed sharing snapshots (`token = 0`). */
-  subscribe(listener: (snapshot: WireSharingSnapshot) => void): () => void {
-    this.subscribers.add(listener)
-    return () => {
-      this.subscribers.delete(listener)
-    }
-  }
-
   /** Subscribes to pushed provider-bridge snapshots (`token = 0`). */
   subscribeProviderBridge(listener: (snapshot: WireProviderBridgeSnapshot) => void): () => void {
     this.bridgeSubscribers.add(listener)
@@ -1811,12 +1289,8 @@ export class LiveNative {
   private isAnyNativeInstallBusy(): boolean {
     return (
       this.activeInstallKind !== null ||
-      this.installInFlight !== null ||
       this.bridgeInstallInFlight !== null ||
       this.nativePluginOpInFlight !== null ||
-      this.startInFlight !== null ||
-      this.phase === 'installing' ||
-      this.phase === 'starting' ||
       this.bridgePhase === 'installing'
     )
   }
@@ -1952,30 +1426,7 @@ export class LiveNative {
 
     let resultRecord: NativePluginRecord | null = null
     const run = (async (): Promise<void> => {
-      if (id === REMOTE_DESKTOP_PLUGIN_ID) {
-        const selected = await this.fetchVerifiedRemoteDesktopEntry(host, controller.signal)
-        if (!selected.ok) {
-          throw new PreviewError(
-            selected.reason === 'signature_invalid' ? 'operation_restricted' : 'request_failed',
-          )
-        }
-        await host.install(REMOTE_DESKTOP_PLUGIN_ID, onProgress, acceptRecall)
-        const disableFn =
-          this.options.disableAfterInstall ??
-          ((h: ClientNativePluginHost) =>
-            h.setEnabled(REMOTE_DESKTOP_PLUGIN_ID, false).then(() => {}))
-        await disableFn(host)
-        const persistedDisabled = await this.verifyRegistryDisabledOnDisk(REMOTE_DESKTOP_PLUGIN_ID)
-        if (!persistedDisabled) {
-          throw new PreviewError('request_failed')
-        }
-        await this.writeCachedSignedManifest(REMOTE_DESKTOP_PLUGIN_ID, selected.rawManifest)
-        await this.refreshInstalledStateFromDisk()
-        if (!this.verifiedRemoteDesktop) {
-          throw new PreviewError('request_failed')
-        }
-        this.emitIfChanged()
-      } else if (id === PROTOCOL_BRIDGE_PLUGIN_ID) {
+      if (id === PROTOCOL_BRIDGE_PLUGIN_ID) {
         const selected = await this.fetchVerifiedProtocolBridgeEntry(host, controller.signal)
         if (!selected.ok) {
           throw new PreviewError(
@@ -2048,18 +1499,6 @@ export class LiveNative {
       throw new PreviewError('not_found')
     }
 
-    if (id === REMOTE_DESKTOP_PLUGIN_ID) {
-      if (!enabled && (this.sharingEnabled || this.phase === 'starting')) {
-        await this.stop()
-      }
-      if (enabled) {
-        await this.refreshInstalledStateFromDisk()
-        if (!this.verifiedRemoteDesktop) {
-          throw new PreviewError('operation_restricted')
-        }
-      }
-    }
-
     try {
       return await host.setEnabled(id, enabled, acceptRecall)
     } catch (error) {
@@ -2085,12 +1524,6 @@ export class LiveNative {
     const current = host.get(id)
     if (!current || current.installState !== 'installed') {
       throw new PreviewError('not_found')
-    }
-    if (id === REMOTE_DESKTOP_PLUGIN_ID) {
-      await this.refreshInstalledStateFromDisk()
-      if (!this.verifiedRemoteDesktop) {
-        throw new PreviewError('operation_restricted')
-      }
     }
     try {
       return await host.restart(id)
@@ -2145,21 +1578,7 @@ export class LiveNative {
 
     let updated: NativePluginRecord | null = null
     const run = (async (): Promise<void> => {
-      if (id === REMOTE_DESKTOP_PLUGIN_ID) {
-        if (this.sharingEnabled || this.phase === 'starting') {
-          await this.stop()
-        }
-        const selected = await this.fetchVerifiedRemoteDesktopEntry(host, controller.signal)
-        if (!selected.ok) {
-          throw new PreviewError(
-            selected.reason === 'signature_invalid' ? 'operation_restricted' : 'request_failed',
-          )
-        }
-        updated = await host.update(REMOTE_DESKTOP_PLUGIN_ID, onProgress)
-        await this.writeCachedSignedManifest(REMOTE_DESKTOP_PLUGIN_ID, selected.rawManifest)
-        await this.refreshInstalledStateFromDisk()
-        this.emitIfChanged()
-      } else if (id === PROTOCOL_BRIDGE_PLUGIN_ID) {
+      if (id === PROTOCOL_BRIDGE_PLUGIN_ID) {
         const selected = await this.fetchVerifiedProtocolBridgeEntry(host, controller.signal)
         if (!selected.ok) {
           throw new PreviewError(
@@ -2226,15 +1645,9 @@ export class LiveNative {
     if (!current || current.installState !== 'installed') {
       throw new PreviewError('not_found')
     }
-    if (id === REMOTE_DESKTOP_PLUGIN_ID && (this.sharingEnabled || this.phase === 'starting')) {
-      await this.stop()
-    }
     try {
       const rolled = await host.rollback(id)
-      if (id === REMOTE_DESKTOP_PLUGIN_ID) {
-        await this.refreshInstalledStateFromDisk()
-        this.emitIfChanged()
-      } else if (id === PROTOCOL_BRIDGE_PLUGIN_ID) {
+      if (id === PROTOCOL_BRIDGE_PLUGIN_ID) {
         await this.refreshProtocolBridgeStateFromDisk()
         this.emitBridgeIfChanged()
       }
@@ -2255,11 +1668,7 @@ export class LiveNative {
     if (this.closed) throw new PreviewError('operation_restricted')
     if (!host.get(id)) throw new PreviewError('not_found')
 
-    if (id === REMOTE_DESKTOP_PLUGIN_ID) {
-      await this.stop()
-      this.verifiedRemoteDesktop = null
-      this.diskReason = undefined
-    } else if (id === PROTOCOL_BRIDGE_PLUGIN_ID) {
+    if (id === PROTOCOL_BRIDGE_PLUGIN_ID) {
       await this.cancelProviderBridgeInstall()
       this.verifiedProtocolBridge = null
       this.bridgeDiskReason = undefined
@@ -2267,9 +1676,7 @@ export class LiveNative {
 
     try {
       const removed = await host.uninstall(id)
-      if (id === REMOTE_DESKTOP_PLUGIN_ID) {
-        this.emitIfChanged()
-      } else if (id === PROTOCOL_BRIDGE_PLUGIN_ID) {
+      if (id === PROTOCOL_BRIDGE_PLUGIN_ID) {
         this.emitBridgeIfChanged()
       }
       return removed
@@ -2278,72 +1685,6 @@ export class LiveNative {
         throw new PreviewError('not_found')
       }
       throw new PreviewError('request_failed')
-    }
-  }
-
-  /** Probes macOS/Windows Remote Desktop permissions without exposing host internals. */
-  async probeRemoteDesktopPermissions(): Promise<{
-    supported: boolean
-    screenRecording: boolean
-    accessibility: boolean
-    permissionsReady: boolean
-  } | null> {
-    if (this.closed || !this.supported) return null
-    await this.refreshInstalledStateFromDisk()
-    if (this.closed || !this.verifiedRemoteDesktop) return null
-    const rd = this.ensureRemoteDesktopService()
-    try {
-      const status = (await rd.handleRequest(
-        LOCAL_CALLER,
-        'remoteDesktop.probePermissions',
-        {},
-      )) as {
-        permissions?: { screenRecording?: boolean; accessibility?: boolean }
-        permissionsReady?: boolean
-      }
-      return {
-        supported: true,
-        screenRecording: status?.permissions?.screenRecording === true,
-        accessibility: status?.permissions?.accessibility === true,
-        permissionsReady: status?.permissionsReady === true,
-      }
-    } catch {
-      const fallback = rd.getStatus()
-      return {
-        supported: true,
-        screenRecording: fallback.permissions.screenRecording,
-        accessibility: fallback.permissions.accessibility,
-        permissionsReady: fallback.permissionsReady,
-      }
-    }
-  }
-
-  /** Opens macOS System Settings for a Remote Desktop permission grant. */
-  async requestRemoteDesktopPermission(permission: RemoteDesktopPermissionKind): Promise<{
-    supported: boolean
-    screenRecording: boolean
-    accessibility: boolean
-    permissionsReady: boolean
-  } | null> {
-    if (this.closed || !this.supported || this.platform !== 'darwin') {
-      throw new PreviewError('operation_restricted')
-    }
-    await this.refreshInstalledStateFromDisk()
-    if (this.closed || !this.verifiedRemoteDesktop) {
-      throw new PreviewError('not_found')
-    }
-    const rd = this.ensureRemoteDesktopService()
-    const status = (await rd.handleRequest(LOCAL_CALLER, 'remoteDesktop.requestPermission', {
-      permission,
-    })) as {
-      permissions?: { screenRecording?: boolean; accessibility?: boolean }
-      permissionsReady?: boolean
-    }
-    return {
-      supported: true,
-      screenRecording: status?.permissions?.screenRecording === true,
-      accessibility: status?.permissions?.accessibility === true,
-      permissionsReady: status?.permissionsReady === true,
     }
   }
 
@@ -2499,11 +1840,8 @@ export class LiveNative {
       const startGen = this.bridgeOperationGen
       const work = (async (): Promise<BridgeResolveResult> => {
         // Wait for any unrelated native install touching shared registry.json before inspecting.
-        while (this.installInFlight !== null || this.nativePluginOpInFlight !== null) {
-          await Promise.allSettled([
-            this.installInFlight ?? Promise.resolve(),
-            this.nativePluginOpInFlight ?? Promise.resolve(),
-          ])
+        while (this.nativePluginOpInFlight !== null) {
+          await Promise.allSettled([this.nativePluginOpInFlight ?? Promise.resolve()])
           if (this.closed) {
             return {
               path: null,
@@ -2595,359 +1933,12 @@ export class LiveNative {
     }
   }
 
-  /**
-   * Attaches an actively listening `RemoteServer['dataLaneRouter']`. Does not register
-   * remote desktop data lanes until the user explicitly confirms `start`.
-   * Returns a synchronous, idempotent unbind callback that immediately blocks new connections,
-   * drops listening state, disables sharing, and tears down active sessions in the background.
-   */
-  attach(router: RemoteServer['dataLaneRouter']): () => void {
-    if (this.closed) {
-      return () => {}
-    }
-
-    // Switching routers synchronously cuts off any active sharing on the previous router.
-    if (this.attachedRouter !== null) {
-      this.detachCurrentRouterSync(false)
-    }
-
-    const token = ++this.attachmentToken
-    this.attachedRouter = router
-    if (this.phase === 'failed' && this.failureReason === 'not_listening') {
-      this.phase = 'off'
-      this.failureReason = undefined
-    }
-    this.emitIfChanged()
-
-    let unbound = false
-    return () => {
-      if (unbound) return
-      unbound = true
-      if (this.attachmentToken !== token) return
-      this.detachCurrentRouterSync(true)
-    }
-  }
-
-  private detachCurrentRouterSync(emit: boolean): void {
-    this.attachedRouter = null
-    const wasActive =
-      this.sharingEnabled || this.unregisterDataLane !== null || this.phase === 'starting'
-    this.revokeDataLaneSync()
-    if (wasActive) {
-      this.operationGen++
-      this.sharingEnabled = false
-      if (this.phase === 'starting' || this.phase === 'ready' || this.phase === 'sharing') {
-        this.phase = 'off'
-        this.failureReason = undefined
-      }
-      void this.enqueueTeardown('host_disconnected')
-    }
-    if (emit) this.emitIfChanged()
-  }
-
-  // Private broker handoff only. No helper or data stream may start until the
-  // original confirmed request is replayed on this exact listening router.
-  resumeSharing(revision: number, sha256: string): void {
-    if (this.closed || !this.attachedRouter || this.sharingEnabled || this.revision > revision)
-      return
-    this.revision = revision
-    this.resumedSharing = { revision, sha256, attachment: this.attachmentToken }
-  }
-
-  /** Read-only status inspection: strictly zero network requests and zero helper startup. */
-  async status(): Promise<WireSharingSnapshot> {
-    if (this.closed) throw new PreviewError('operation_restricted')
-    if (this.phase !== 'installing' && this.phase !== 'starting' && !this.sharingEnabled) {
-      await this.refreshInstalledStateFromDisk()
-    }
-    if (this.closed) throw new PreviewError('operation_restricted')
-    return this.commitSnapshot(true)!
-  }
-
-  private isSharingInstallBusy(): boolean {
-    return (
-      this.activeInstallKind !== null ||
-      this.installInFlight !== null ||
-      this.bridgeInstallInFlight !== null ||
-      this.startInFlight !== null ||
-      this.phase === 'installing' ||
-      this.phase === 'starting'
-    )
-  }
-
   private isBridgeInstallBusy(): boolean {
     return (
       this.activeInstallKind !== null ||
-      this.installInFlight !== null ||
       this.bridgeInstallInFlight !== null ||
       this.bridgePhase === 'installing'
     )
-  }
-
-  /**
-   * Explicitly installs the official signed Remote Desktop component after user confirmation.
-   * Serialized, interruptible by `stop()`, caches the raw Ed25519-signed manifest for future
-   * offline re-verification, enforces non-silent post-install disable on disk, and leaves
-   * sharing disabled (`off`) after completion.
-   */
-  async install(revision: number): Promise<WireSharingSnapshot> {
-    if (this.closed) throw new PreviewError('operation_restricted')
-    if (this.revision === 0 || revision !== this.revision) {
-      throw new PreviewError('conflict')
-    }
-    if (this.isSharingInstallBusy()) {
-      throw new PreviewError('session_busy')
-    }
-    if (this.sharingEnabled) {
-      throw new PreviewError('conflict')
-    }
-
-    if (!this.supported) {
-      this.phase = 'failed'
-      this.failureReason = 'unsupported'
-      return this.commitSnapshot(true)!
-    }
-
-    await this.refreshInstalledStateFromDisk()
-    if (this.closed) throw new PreviewError('operation_restricted')
-    if (this.isSharingInstallBusy()) {
-      throw new PreviewError('session_busy')
-    }
-    if (this.sharingEnabled || revision !== this.revision || this.verifiedRemoteDesktop !== null) {
-      throw new PreviewError('conflict')
-    }
-
-    const gen = ++this.operationGen
-    const aborted = (): boolean => this.closed || gen !== this.operationGen
-    const controller = new AbortController()
-    this.activeInstallKind = 'remote-desktop'
-    this.installAbort = controller
-    this.phase = 'installing'
-    this.installProgress = 0
-    this.failureReason = undefined
-    this.diskReason = undefined
-    this.emitIfChanged()
-
-    const run = (async (): Promise<void> => {
-      const host = await this.ensurePluginHostReady()
-      if (aborted()) return
-
-      const selected = await this.fetchVerifiedRemoteDesktopEntry(host, controller.signal)
-      if (aborted()) return
-      if (!selected.ok) {
-        this.phase = 'failed'
-        this.installProgress = undefined
-        this.failureReason = selected.reason
-        this.logWriter(
-          'warn',
-          'sharing',
-          selected.reason === 'version_mismatch'
-            ? 'sharing_version_mismatch'
-            : 'sharing_install_failed',
-        )
-        return
-      }
-
-      const onProgress = (progress: NativePluginInstallProgress): void => {
-        if (aborted() || this.phase !== 'installing') return
-        const pct = Math.max(0, Math.min(100, Math.round(progress.percent)))
-        if (this.installProgress !== pct) {
-          this.installProgress = pct
-          this.emitIfChanged()
-        }
-      }
-
-      this.suppressEmit = true
-      try {
-        await host.install(REMOTE_DESKTOP_PLUGIN_ID, (progress) => {
-          this.suppressEmit = false
-          onProgress(progress)
-          this.suppressEmit = true
-        })
-      } finally {
-        this.suppressEmit = false
-      }
-
-      // Never leave enabled=true persisted in registry.json; surface disable failure explicitly.
-      const disableFn =
-        this.options.disableAfterInstall ??
-        ((h: ClientNativePluginHost) =>
-          h.setEnabled(REMOTE_DESKTOP_PLUGIN_ID, false).then(() => {}))
-      try {
-        await disableFn(host)
-        const persistedDisabled = await this.verifyRegistryDisabledOnDisk(REMOTE_DESKTOP_PLUGIN_ID)
-        if (!persistedDisabled) {
-          throw new NativePluginError('io', 'Failed to persist disabled state after install')
-        }
-      } catch {
-        this.logWriter('error', 'sharing', 'sharing_disable_failed')
-        await this.enqueueTeardown('disabled')
-        if (aborted()) return
-        this.verifiedRemoteDesktop = null
-        this.phase = 'failed'
-        this.installProgress = undefined
-        this.failureReason = 'install_failed'
-        return
-      }
-
-      if (aborted()) return
-
-      try {
-        await this.writeCachedSignedManifest(REMOTE_DESKTOP_PLUGIN_ID, selected.rawManifest)
-      } catch {
-        this.logWriter('error', 'sharing', 'sharing_install_failed')
-        if (aborted()) return
-        this.verifiedRemoteDesktop = null
-        this.phase = 'failed'
-        this.installProgress = undefined
-        this.failureReason = 'install_failed'
-        return
-      }
-
-      if (aborted()) return
-
-      await this.refreshInstalledStateFromDisk()
-      if (aborted()) return
-
-      if (this.verifiedRemoteDesktop === null) {
-        this.phase = 'failed'
-        this.installProgress = undefined
-        this.failureReason = this.diskReason ?? 'verification_failed'
-        this.logWriter('warn', 'sharing', 'sharing_install_failed')
-        return
-      }
-
-      this.phase = 'off'
-      this.installProgress = undefined
-      this.failureReason = undefined
-    })()
-
-    this.installInFlight = run
-    try {
-      await run
-    } catch (error) {
-      if (aborted() || isAbortError(error) || controller.signal.aborted) {
-        this.logWriter('info', 'sharing', 'sharing_install_aborted')
-        if (this.closed) throw new PreviewError('operation_restricted')
-        return {
-          revision: this.revision,
-          ...this.buildBody(),
-        }
-      }
-      this.phase = 'failed'
-      this.installProgress = undefined
-      this.failureReason = mapInstallErrorToReason(error)
-      this.logWriter('warn', 'sharing', 'sharing_install_failed')
-    } finally {
-      if (this.activeInstallKind === 'remote-desktop') this.activeInstallKind = null
-      if (this.installInFlight === run) this.installInFlight = null
-      if (this.installAbort === controller) this.installAbort = null
-    }
-
-    if (this.closed) throw new PreviewError('operation_restricted')
-    if (aborted()) {
-      return {
-        revision: this.revision,
-        ...this.buildBody(),
-      }
-    }
-    return this.commitSnapshot(true)!
-  }
-
-  private async fetchVerifiedRemoteDesktopEntry(
-    host: ClientNativePluginHost,
-    signal: AbortSignal,
-  ): Promise<
-    | { ok: true; entry: NativePluginManifestEntry; rawManifest: CachedSignedManifest }
-    | { ok: false; reason: WireSharingReason }
-  > {
-    const fetcher = this.createAbortableFetcher()
-    const route = this.downloadRoute()
-    const hostProtocol = this.hostProtocolVersionFn(REMOTE_DESKTOP_PLUGIN_ID)
-
-    let channelNetworkError: NativePluginError | null = null
-    try {
-      const { manifest } = await fetchSignedChannelManifest({
-        pluginId: REMOTE_DESKTOP_PLUGIN_ID,
-        appVersion: this.appVersion,
-        route,
-        keys: this.options.keys,
-        platform: this.platform,
-        arch: this.arch,
-        fetcher,
-        signal,
-      })
-      const compatible = selectCompatibleChannelRelease(manifest, {
-        platform: this.platform,
-        arch: this.arch,
-        headlessOnly: false,
-        hostProtocolVersion: hostProtocol,
-        appVersion: this.appVersion,
-      })
-      if (!compatible) {
-        return { ok: false, reason: 'version_mismatch' }
-      }
-      if (!compatible.official || compatible.sha256.toLowerCase() === PLACEHOLDER_SHA256) {
-        return { ok: false, reason: 'signature_invalid' }
-      }
-      const applied = host.applySignedChannelManifest(manifest)
-      if (!applied) {
-        return { ok: false, reason: 'version_mismatch' }
-      }
-      return { ok: true, entry: applied, rawManifest: manifest }
-    } catch (error) {
-      if (signal.aborted || isAbortError(error)) throw error
-      if (error instanceof NativePluginError && error.code === 'untrusted') {
-        return { ok: false, reason: 'signature_invalid' }
-      }
-      if (error instanceof NativePluginError && error.code === 'network') {
-        channelNetworkError = error
-      }
-    }
-
-    // Fallback to the release-scoped signed manifest when the independent channel is unavailable.
-    try {
-      const { manifest } = await fetchSignedReleaseManifest({
-        kettuVersion: this.appVersion,
-        route,
-        keys: this.options.keys,
-        platform: this.platform,
-        arch: this.arch,
-        fetcher,
-        signal,
-      })
-      const matching = manifest.plugins.find(
-        (entry) =>
-          entry.id === REMOTE_DESKTOP_PLUGIN_ID &&
-          isNativePluginCompatible(entry, this.platform, this.arch, { headlessOnly: false }),
-      )
-      if (!matching) {
-        return { ok: false, reason: 'version_mismatch' }
-      }
-      if (!matching.official || matching.sha256.toLowerCase() === PLACEHOLDER_SHA256) {
-        return { ok: false, reason: 'signature_invalid' }
-      }
-      if (
-        typeof hostProtocol === 'number' &&
-        (hostProtocol < matching.minProtocolVersion || hostProtocol > matching.maxProtocolVersion)
-      ) {
-        return { ok: false, reason: 'version_mismatch' }
-      }
-      host.registerEntry(matching, { signed: true })
-      return { ok: true, entry: matching, rawManifest: manifest }
-    } catch (error) {
-      if (signal.aborted || isAbortError(error)) throw error
-      if (error instanceof NativePluginError && error.code === 'untrusted') {
-        return { ok: false, reason: 'signature_invalid' }
-      }
-      if (error instanceof NativePluginError && error.code === 'invalid') {
-        return { ok: false, reason: 'version_mismatch' }
-      }
-      if (channelNetworkError || (error instanceof NativePluginError && error.code === 'network')) {
-        return { ok: false, reason: 'offline' }
-      }
-      return { ok: false, reason: mapInstallErrorToReason(error) }
-    }
   }
 
   /** Read-only protocol-bridge inspection: strictly zero network and zero process startup. */
@@ -3378,212 +2369,17 @@ export class LiveNative {
     }
   }
 
-  /**
-   * Starts local desktop sharing only with a direct, premium or private hosting route,
-   * the official signed component is cryptographically verified on disk against its cached
-   * signed manifest, and the user explicitly confirmed this session against the current revision.
-   */
-  async start(revision: number): Promise<WireSharingSnapshot> {
-    if (this.closed) throw new PreviewError('operation_restricted')
-    if (this.revision === 0 || revision !== this.revision) {
-      throw new PreviewError('conflict')
-    }
-    if (
-      this.installInFlight !== null ||
-      this.startInFlight !== null ||
-      this.phase === 'installing' ||
-      this.phase === 'starting'
-    ) {
-      throw new PreviewError('session_busy')
-    }
-    if (this.sharingEnabled && this.unregisterDataLane !== null) {
-      return this.commitSnapshot(true)!
-    }
-
-    if (!this.supported) {
-      this.phase = 'failed'
-      this.failureReason = 'unsupported'
-      return this.commitSnapshot(true)!
-    }
-
-    const router = this.attachedRouter
-    if (!router) {
-      this.phase = 'failed'
-      this.failureReason = 'not_listening'
-      return this.commitSnapshot(true)!
-    }
-
-    const resumed = this.resumedSharing
-    await this.refreshInstalledStateFromDisk()
-    if (this.closed) throw new PreviewError('operation_restricted')
-    if (this.attachedRouter !== router || revision !== this.revision) {
-      throw new PreviewError('conflict')
-    }
-    if (
-      resumed?.revision === revision &&
-      (resumed.attachment !== this.attachmentToken ||
-        resumed.sha256 !== this.verifiedRemoteDesktop?.sha256)
-    ) {
-      this.phase = 'failed'
-      this.failureReason = 'verification_failed'
-      this.emitIfChanged()
-      throw new PreviewError('conflict')
-    }
-    this.resumedSharing = undefined
-    if (!this.verifiedRemoteDesktop) {
-      this.phase = 'failed'
-      this.failureReason = this.diskReason ?? 'not_installed'
-      return this.commitSnapshot(true)!
-    }
-
-    const gen = ++this.operationGen
-    const aborted = (): boolean =>
-      this.closed || gen !== this.operationGen || this.attachedRouter !== router
-    this.phase = 'starting'
-    this.failureReason = undefined
-    this.emitIfChanged()
-
-    const rdService = this.ensureRemoteDesktopService()
-    const installedSnapshot = this.verifiedRemoteDesktop
-
-    const run = (async (): Promise<void> => {
-      try {
-        await rdService.handleRequest(LOCAL_CALLER, 'remoteDesktop.probePermissions', {})
-      } catch (error) {
-        await this.enqueueTeardown('plugin_stopped')
-        if (aborted()) return
-        const reason = mapStartErrorToReason(error, this.remoteDesktopDriver?.getRunState())
-        if (reason === 'version_mismatch' || reason === 'signature_invalid') {
-          this.verifiedRemoteDesktop = null
-          this.diskReason = reason
-          this.logWriter(
-            'warn',
-            'sharing',
-            reason === 'version_mismatch' ? 'sharing_version_mismatch' : 'sharing_manifest_invalid',
-          )
-        } else {
-          this.logWriter('warn', 'sharing', 'sharing_start_failed')
-        }
-        this.phase = 'failed'
-        this.failureReason = reason
-        return
-      }
-
-      if (aborted()) {
-        await this.enqueueTeardown('host_disconnected')
-        return
-      }
-
-      const liveStatus = rdService.getStatus()
-      // Verify the helper's reported version if available against the verified installed version.
-      const bridgeVersion = this.options.bridge?.state.version ?? null
-      if (bridgeVersion && bridgeVersion !== installedSnapshot.version) {
-        await this.enqueueTeardown('plugin_stopped')
-        if (aborted()) return
-        this.verifiedRemoteDesktop = null
-        this.diskReason = 'version_mismatch'
-        this.phase = 'failed'
-        this.failureReason = 'version_mismatch'
-        this.logWriter('warn', 'sharing', 'sharing_version_mismatch')
-        return
-      }
-
-      if (!liveStatus.permissionsReady) {
-        await this.enqueueTeardown('disabled')
-        if (aborted()) return
-        this.phase = 'failed'
-        this.failureReason = 'permissions_required'
-        this.logWriter('warn', 'sharing', 'sharing_permissions_missing')
-        return
-      }
-
-      // Final synchronous re-check right before enabling Data Lane registration.
-      if (aborted()) {
-        await this.enqueueTeardown('host_disconnected')
-        return
-      }
-
-      this.sharingEnabled = true
-      this.unregisterDataLane = rdService.registerDataLane(router)
-      this.phase = 'ready'
-      this.failureReason = undefined
-    })()
-
-    this.startInFlight = run
-    try {
-      await run
-    } finally {
-      if (this.startInFlight === run) this.startInFlight = null
-    }
-
-    if (this.closed) throw new PreviewError('operation_restricted')
-    if (gen !== this.operationGen) {
-      return {
-        revision: this.revision,
-        ...this.buildBody(),
-      }
-    }
-    return this.commitSnapshot(true)!
-  }
-
-  /**
-   * Immediately disconnects all active remote viewers without turning off local desktop sharing
-   * or revoking Data Lane registration. Safe and idempotent across stop/revocation races.
-   */
-  async disconnectAllViewers(): Promise<WireSharingSnapshot> {
-    if (this.closed) throw new PreviewError('operation_restricted')
-    const rd = this.remoteDesktop
-    if (rd) {
-      await rd.handleRequest(LOCAL_CALLER, 'remoteDesktop.disconnectAll', {})
-    }
-    if (this.closed) throw new PreviewError('operation_restricted')
-    this.emitIfChanged()
-    return this.commitSnapshot(true)!
-  }
-
-  /**
-   * Immediately stops desktop sharing, revokes Data Lane registration, aborts any in-flight
-   * install/start, disconnects all viewers/controllers, and stops the helper. Never requires
-   * confirmation and never throws on helper teardown errors.
-   */
-  async stop(): Promise<WireSharingSnapshot> {
-    if (this.closed) throw new PreviewError('operation_restricted')
-    this.operationGen++
-
-    const abort = this.installAbort
-    this.installAbort = null
-    abort?.abort()
-
-    this.revokeDataLaneSync()
-    this.sharingEnabled = false
-    this.phase = 'off'
-    this.installProgress = undefined
-    this.failureReason = undefined
-
-    await this.enqueueTeardown('host_disconnected')
-    if (this.closed) throw new PreviewError('operation_restricted')
-    return this.commitSnapshot(true)!
-  }
-
-  /** Idempotently shuts down sharing, cancels installs, settles bridge calls, and disposes hosts. */
+  /** Idempotently shuts down installs, settles bridge calls, and disposes hosts. */
   close(): Promise<void> {
     return (this.closingPromise ??= this.closeOnce())
   }
 
   private async closeOnce(): Promise<void> {
     this.closed = true
-    this.unsubRemoteDesktop?.()
-    this.unsubRemoteDesktop = null
-    this.operationGen++
     this.bridgeOperationGen++
-    this.subscribers.clear()
     this.bridgeSubscribers.clear()
     this.bridgeProgressListeners.clear()
     this.nativePluginSubscribers.clear()
-
-    const abort = this.installAbort
-    this.installAbort = null
-    abort?.abort()
 
     const bridgeAbort = this.bridgeInstallAbort
     this.bridgeInstallAbort = null
@@ -3593,13 +2389,6 @@ export class LiveNative {
     this.nativePluginInstallAbort = null
     nativeAbort?.abort()
 
-    this.attachedRouter = null
-    this.attachmentToken++
-    this.revokeDataLaneSync()
-    this.sharingEnabled = false
-    this.phase = 'off'
-    this.installProgress = undefined
-    this.failureReason = undefined
     this.bridgePhase = 'idle'
     this.bridgeInstallProgress = undefined
     this.bridgeFailureReason = undefined
@@ -3615,26 +2404,14 @@ export class LiveNative {
     }
     this.pendingBridgeCalls.clear()
 
-    this.unsubRunState?.()
-    this.unsubRunState = null
     this.unsubNativePlugins?.()
     this.unsubNativePlugins = null
 
     await Promise.allSettled([
-      this.installInFlight ?? Promise.resolve(),
       this.bridgeInstallInFlight ?? Promise.resolve(),
       this.bridgeEnsureInFlight ?? Promise.resolve(),
       this.nativePluginOpInFlight ?? Promise.resolve(),
-      this.startInFlight ?? Promise.resolve(),
-      this.teardownQueue,
     ])
-
-    const rd = this.remoteDesktop
-    this.remoteDesktop = null
-    this.remoteDesktopDriver = null
-    if (rd) {
-      await rd.dispose().catch(() => {})
-    }
 
     const plugins = this.pluginHost
     this.pluginHost = null
@@ -3655,57 +2432,6 @@ export class LiveNative {
     if (island) {
       await island.stopAndWait().catch(() => {})
       island.quit()
-    }
-  }
-}
-
-export class SharingService {
-  private closed = false
-  private closingPromise: Promise<void> | null = null
-  private readonly unsubscribe: () => void
-
-  constructor(
-    private readonly ctx: ServiceContext,
-    private readonly native: LiveNative,
-  ) {
-    this.unsubscribe = this.native.subscribe((snapshot) => {
-      if (!this.closed) {
-        this.ctx.emit(0, snapshot)
-      }
-    })
-  }
-
-  async handle(id: number, _token: number, data: unknown): Promise<unknown> {
-    if (this.closed) throw new PreviewError('operation_restricted')
-    if (id !== 0) throw new PreviewError('invalid_session_id')
-    const request = parseSharingRequest(data)
-    try {
-      switch (request.action) {
-        case 'status':
-          return await this.native.status()
-        case 'install':
-          return await this.native.install(request.revision)
-        case 'start':
-          return await this.native.start(request.revision)
-        case 'stop':
-          return await this.native.stop()
-      }
-    } catch (error) {
-      throw new PreviewError(toSafeErrorCode(error, 'request_failed'))
-    }
-  }
-
-  close(): Promise<void> {
-    return (this.closingPromise ??= this.closeOnce())
-  }
-
-  private async closeOnce(): Promise<void> {
-    this.closed = true
-    this.unsubscribe()
-    try {
-      await this.native.stop()
-    } catch {
-      // LiveNative may already be closed during outer shutdown.
     }
   }
 }

@@ -86,7 +86,6 @@ import {
   isRowlessCall,
 } from '../../../src/agent-host/plan-tool'
 import { CARD_TOOLS } from '../../../src/agent-host/reply-cards/tools'
-import { REPORT_TOOL, REPORT_TOOLS } from '../../../src/agent-host/report-tool'
 import { ROUTINE_TOOLS } from '../../../src/agent-host/routines/tools'
 import { SERVICE_NAME } from '../../../src/agent-host/service-name'
 import {
@@ -198,7 +197,6 @@ export type GrantGate =
   | 'host_market_signed_in'
   | 'host_mcp_library'
   | 'host_reply_cards_on'
-  | 'host_reports'
   | 'host_routines'
   | 'host_sessions'
   | 'host_settings'
@@ -322,7 +320,6 @@ export interface NativeToolCatalog {
     guideTool: string
     planTool: string
     suggestTool: string
-    reportTool: string
     listSkillsTool: string
   }
   tools: CatalogTool[]
@@ -556,7 +553,6 @@ const RUNTIME_CHECKS_REQUIRED: readonly RuntimeGrantCheck[] = [
       'host_market_signed_in',
       'host_mcp_library',
       'host_reply_cards_on',
-      'host_reports',
       'host_routines',
       'host_sessions',
       'host_settings',
@@ -779,7 +775,6 @@ function buildToolGrantPolicies(
   assign(SUGGEST_TOOLS, ['session_suggest_mode_tool'])
   assign(FILE_ACCESS_TOOLS, ['host_file_access'])
   assign(PLAN_TOOLS, ['session_plan_enabled'])
-  assign(REPORT_TOOLS, ['host_reports'])
   assign(ARTIFACT_TOOLS, ['host_artifacts'])
   assign(DATA_TOOLS, ['host_artifact_data'])
   assign(SESSION_TOOLS, ['host_sessions', 'session_role'], 'session')
@@ -1306,7 +1301,6 @@ export function buildNativeToolCatalog(): NativeToolCatalog {
       guideTool: GUIDE_TOOL,
       planTool: PLAN_TOOL,
       suggestTool: SUGGEST_TOOL,
-      reportTool: REPORT_TOOL,
       listSkillsTool: LIST_SKILLS,
     },
     tools,

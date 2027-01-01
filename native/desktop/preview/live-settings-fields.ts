@@ -56,10 +56,6 @@ export const desktopFields = {
   workflow: ['enabled', 'maxWorkingSteps', 'defaultStepAgent', 'customModels', 'customModelTiers'],
   appearance: [
     'theme',
-    'colorTheme',
-    'themeMix',
-    'themeComponents',
-    'trustInKettuLook',
     'macSyncAppBundleIcon',
     'trayWidgets',
     'appIcon',
@@ -139,6 +135,5 @@ export const desktopFields = {
   usage: ['fromComputer', 'sidebar', 'limits', 'tokenUnit', 'turnDisplay', 'indicators'],
   cloud: ['enabled', 'marketplaceCatalog'],
   cli: ['agents'],
-  remoteDesktop: ['defaultQuality', 'autoLockOnDisconnect', 'smartModifierMap', 'shareClipboard'],
   onboarding: ['done', 'step'],
 } satisfies { [K in keyof SettingsFile]?: (keyof SettingsFile[K])[] }

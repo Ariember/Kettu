@@ -291,12 +291,6 @@ const port = {
       case 'agents.setPinnedModels':
         pinnedByAgent[params.agentId] = [...params.models]
         return
-      case 'agents.draftReport':
-        return {
-          draft: 'Proxy connection refused while starting Codex.',
-          agent: 'Claude Code',
-          fallbackFrom: 'Codex',
-        }
       case 'agents.details':
         return {
           config: [
@@ -633,21 +627,6 @@ assert.deepEqual(
   reorderedAgents.agents.slice(0, 3).map((a) => a.id),
   ['pi', 'codex', 'claude-code'],
 )
-
-// 12. Draft report.
-const draft = await controls.handle('agentDraftReport', {
-  action: 'agentDraftReport',
-  origin: 'error',
-  sessionId: null,
-  agentId: 'codex',
-  error: 'ECONNREFUSED',
-  language: 'en',
-})
-assert.deepEqual(draft, {
-  draft: 'Proxy connection refused while starting Codex.',
-  agent: 'Claude Code',
-  fallbackFrom: 'Codex',
-})
 
 // 13. Agent program inspection, custom binary selection (including Node scripts), reset, and use-found.
 for (const action of [

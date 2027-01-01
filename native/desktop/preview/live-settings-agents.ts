@@ -471,12 +471,6 @@ export interface WireAgentSessionsPage {
   nextCursor: string | null
 }
 
-export interface WireDraftReport {
-  draft: string | null
-  agent: string | null
-  fallbackFrom: string | null
-}
-
 export interface WireAgentsOverview {
   agents: WireSettingsAgent[]
   harnesses: WireHarness[]
@@ -925,18 +919,6 @@ export function projectImportableSessions(
           .filter((entry): entry is WireImportableSession => entry !== null)
       : [],
     nextCursor: safeText(result.nextCursor, 512),
-  }
-}
-
-export function projectDraftReport(raw: {
-  draft: string | null
-  agent: string | null
-  fallbackFrom?: string | null
-}): WireDraftReport {
-  return {
-    draft: safeText(raw.draft, 1500),
-    agent: safeText(raw.agent, 80),
-    fallbackFrom: safeText(raw.fallbackFrom ?? null, 80),
   }
 }
 

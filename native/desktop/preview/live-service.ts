@@ -53,7 +53,6 @@ import { ArtifactError } from '../../../src/agent-host/artifacts/store'
 import { answerUnboundMarketCall, LiveMarketCalls, type MarketCallHost } from './live-market-calls'
 import { LiveMcpInstall } from './live-mcp-install'
 import { LiveNative } from './live-native'
-import { remoteClipboard } from './live-rd-clipboard'
 import { HostingNotificationFeed } from './live-hosting-notifications'
 import { answerUnboundRemoteCall, LiveRemoteCalls, type RemoteCallHost } from './live-remote-calls'
 import { RemoteHub } from './live-remote-hub'
@@ -377,7 +376,7 @@ export async function startLiveService(
     const syncPower = () => power.setRemote(settings.snapshot().remote)
     syncPower()
     unsubscribePower = settings.onRemotePowerChange(syncPower)
-    diagnostics = new LiveDiagnostics(profile.dir, () => settings.snapshot())
+    diagnostics = new LiveDiagnostics(profile.dir)
     computer = new LocalComputer(settings)
     const showListeners = new Set<() => void>()
     const showKettu = () => {
@@ -432,8 +431,7 @@ export async function startLiveService(
     marketCalls = new LiveMarketCalls()
     terminalBinding = new LiveTerminalBinding()
     deviceHost = new LiveDeviceHost(profile.dir, () => settings.locale())
-    const clipboard = remoteClipboard()
-    native = new LiveNative(profile.dir, settings, { clipboard })
+    native = new LiveNative(profile.dir, settings)
     hostingNotifications = new HostingNotificationFeed()
     const worker = (name: string, workerData: unknown): Worker => {
       const thread = new Worker(bundle(name), { workerData, stdout: true, stderr: true })
@@ -717,11 +715,6 @@ export async function startLiveService(
         })
       },
     })
-    diagnostics.bindReportSources({
-      sessions: () => (host ? host.sessions.list() : []),
-      messages: () =>
-        host ? host.agents.ids().flatMap((id) => host!.diagnostics.agentRecords(id).traffic) : [],
-    })
     const hostingHost: Pick<AgentHost, 'connect'> = {
       connect: (...args) => requireHost().connect(...args),
     }
@@ -785,7 +778,6 @@ export async function startLiveService(
         writeGitPullRequestDraft: (root, context) =>
           requireHost().writeGitPullRequestDraft(root, context),
       },
-      remoteClipboard: clipboard,
       onHostAccount(id, market) {
         if (closing) return
         activeAccount = id

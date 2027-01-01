@@ -1,4 +1,4 @@
-import type { ThemeToken } from '@shared/themes'
+export type ThemeToken = string
 
 // The initial document and the native mode-change message must expose the same properties.
 export type FrameKind = 'artifact' | 'genui'

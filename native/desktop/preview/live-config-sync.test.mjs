@@ -612,21 +612,21 @@ export async function verifyLiveConfigSync(LiveConfigSync, helpers, SAFE_SYNC_SE
     const themeBlob = encryptSyncJson({
       masterKey: peerKey,
       accountId: accountA,
-      domain: 'themes',
+      domain: 'workflows',
       schemaVersion: 1,
       itemId: 'catppuccin',
       vaultGeneration: 1,
       payload: {
         kind: 'collection_item',
         itemId: 'catppuccin',
-        value: { kind: 'catalog', id: 'catppuccin', catalogVersion: '1.0.0' },
+        value: { id: 'catppuccin', name: 'catppuccin', content: 'steps: []\n' },
         lamport: 1,
         updatedAt: 1_700_000_000_000,
         deviceId: 'electron-peer',
         baseChecksum: null,
       },
     })
-    vaultA.seed('themes', 'catppuccin', themeBlob.ciphertext)
+    vaultA.seed('workflows', 'catppuccin', themeBlob.ciphertext)
 
     const createNonEmpty = verifyWireSnapshot(
       await sync.handle({ action: 'syncCreate', confirmed: true, revision: sNoKey.revision }),
@@ -869,21 +869,21 @@ export async function verifyLiveConfigSync(LiveConfigSync, helpers, SAFE_SYNC_SE
     const themeBlobB = encryptSyncJson({
       masterKey: masterKeyB,
       accountId: accountB,
-      domain: 'themes',
+      domain: 'workflows',
       schemaVersion: 1,
       itemId: 'nord',
       vaultGeneration: 1,
       payload: {
         kind: 'collection_item',
         itemId: 'nord',
-        value: { kind: 'catalog', id: 'nord', catalogVersion: '2.0.0' },
+        value: { id: 'nord', name: 'nord', content: 'steps: []\n' },
         lamport: 5,
         updatedAt: 1_700_000_100_000,
         deviceId: 'electron-peer',
         baseChecksum: null,
       },
     })
-    vaultB.seed('themes', 'nord', themeBlobB.ciphertext)
+    vaultB.seed('workflows', 'nord', themeBlobB.ciphertext)
 
     // Wrong recovery code (different master key) must fail verification and write no key.
     const wrongRecoveryCode = encodeRecoveryCode(generateMasterKey())
@@ -1023,9 +1023,9 @@ export async function verifyLiveConfigSync(LiveConfigSync, helpers, SAFE_SYNC_SE
     })
     assert.equal(remoteNotifications.fields['notifications.badge'].value, false)
 
-    // Terminal group and themes domain untouched on cloud.
+    // Terminal group and workflows domain untouched on cloud.
     assert.ok(vaultB.getEntry('settings', 'terminal'))
-    assert.ok(vaultB.getEntry('themes', 'nord'))
+    assert.ok(vaultB.getEntry('workflows', 'nord'))
 
     // 8. Local applyExternalPatch failure -> visible 'storage' error, cursor not advanced, retry succeeds!
     seedSettingsGroup('appearance', {
@@ -1241,7 +1241,6 @@ export async function verifyLiveConfigSync(LiveConfigSync, helpers, SAFE_SYNC_SE
     seedMobile({
       ...initialMobileFields,
       'general.language': otherLang,
-      'appearance.colorTheme': 'mobile-custom',
     })
     const off = await doSync(splitApplied)
     assert.equal(off.state, 'ready')
@@ -1272,7 +1271,6 @@ export async function verifyLiveConfigSync(LiveConfigSync, helpers, SAFE_SYNC_SE
     const keep = await doSync(changedCloud, ['clientPrefs', 'clientLocal'])
     assert.equal(keep.state, 'ready')
     assert.equal(readMobile()['general.language'], localLang)
-    assert.equal(readMobile()['appearance.colorTheme'], 'mobile-custom')
     assert.equal(readMobile()['general.strictPermissions'], undefined)
     assert.equal(readMobile()['terminal.fontSize'], undefined)
     assert.equal(readMobile()['general.sessionTitleConstraints'], undefined)
@@ -1332,8 +1330,6 @@ export async function verifyLiveConfigSync(LiveConfigSync, helpers, SAFE_SYNC_SE
     assert.equal(accepted.state, 'ready')
     assert.equal(settings.snapshot().general.language, otherLang)
     assert.equal(settings.snapshot().appearance.zoom, newZoom)
-    assert.notEqual(settings.snapshot().appearance.colorTheme, 'mobile-custom')
-    assert.equal(readMobile()['appearance.colorTheme'], 'mobile-custom')
     assert.ok(accepted.backupCount > resumed.backupCount)
     const restoredClient = await rollback(accepted.revision)
     assert.equal(restoredClient.rolledBack, true)
@@ -1619,21 +1615,21 @@ export async function verifyLiveConfigSync(LiveConfigSync, helpers, SAFE_SYNC_SE
     const wrongAcctBlob = encryptSyncJson({
       masterKey: keyT,
       accountId: accountA,
-      domain: 'themes',
+      domain: 'workflows',
       schemaVersion: 1,
       itemId: 'stolen',
       vaultGeneration: 1,
       payload: {
         kind: 'collection_item',
         itemId: 'stolen',
-        value: { kind: 'catalog', id: 'stolen', catalogVersion: '1.0.0' },
+        value: { id: 'stolen', name: 'stolen', content: 'steps: []\n' },
         lamport: 1,
         updatedAt: 1_700_000_000_000,
         deviceId: 'electron-peer',
         baseChecksum: null,
       },
     })
-    vaultT.seed('themes', 'stolen', wrongAcctBlob.ciphertext)
+    vaultT.seed('workflows', 'stolen', wrongAcctBlob.ciphertext)
 
     currentAccount = traversalAcct
     sync.invalidate()
@@ -1663,21 +1659,21 @@ export async function verifyLiveConfigSync(LiveConfigSync, helpers, SAFE_SYNC_SE
     const validThemeT = encryptSyncJson({
       masterKey: keyT,
       accountId: traversalAcct,
-      domain: 'themes',
+      domain: 'workflows',
       schemaVersion: 1,
       itemId: 'dracula',
       vaultGeneration: 1,
       payload: {
         kind: 'collection_item',
         itemId: 'dracula',
-        value: { kind: 'catalog', id: 'dracula', catalogVersion: '1.0.0' },
+        value: { id: 'dracula', name: 'dracula', content: 'steps: []\n' },
         lamport: 1,
         updatedAt: 1_700_000_000_000,
         deviceId: 'electron-peer',
         baseChecksum: null,
       },
     })
-    vaultT.seed('themes', 'dracula', validThemeT.ciphertext)
+    vaultT.seed('workflows', 'dracula', validThemeT.ciphertext)
 
     const restoreThemeOnly = verifyWireSnapshot(
       await sync.handle({

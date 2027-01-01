@@ -67,8 +67,6 @@ import {
   clientFields,
   reviewClientConflict,
   reviewedClientPrefs,
-  supportsThemePreference,
-  type ThemeAvailability,
   type ClientConflict,
   type PendingClientReview,
 } from './live-client-prefs'
@@ -162,7 +160,6 @@ export interface WireSyncSnapshot {
   quotaBytes?: number
   problem?: WireSyncProblem
   copied?: boolean
-  freshThemes?: boolean
   resetReview?: true
   resetCompleted?: true
   statistics?: { objects: number; domains: number }
@@ -297,8 +294,6 @@ interface SyncSelection {
   client: boolean
   decision?: 'local' | 'remote'
   collections?: CollectionChoices
-  useThemePreferences?: boolean
-  themeAvailability?: ThemeAvailability
   review?: WorkspaceReview
   response?: ReviewRequest
 }
@@ -306,13 +301,9 @@ interface SyncSelection {
 function selectedKeys(extras: readonly SyncExtra[], preferences?: SyncPreferences): SyncSelection {
   const work = extras.includes('collections')
   if (work && !preferences?.collections) throw new PreviewError('operation_restricted')
-  const useThemePreferences =
-    !!preferences?.collections?.themes &&
-    (work || extras.includes('clientLocal') || extras.includes('clientRemote'))
   const selected = new Map<string, { section: SyncSection; field: string }>()
   for (const dotted of [
     ...SAFE_SYNC_SETTINGS_KEYS,
-    ...(useThemePreferences ? ['appearance.colorTheme', 'appearance.themeMix'] : []),
     ...extras.flatMap((name) => SYNC_EXTRAS[name]),
   ]) {
     if (!PORTABLE_SETTINGS_KEY_SET.has(dotted)) {
@@ -327,7 +318,6 @@ function selectedKeys(extras: readonly SyncExtra[], preferences?: SyncPreference
   return {
     desktop: !extras.includes('clientOnly') && !extras.includes('collectionsOnly'),
     ...(work ? { collections: preferences?.collections } : {}),
-    useThemePreferences,
     fields: selected,
     client: extras.includes('clientPrefs'),
     ...(extras.includes('clientLocal')
@@ -732,12 +722,11 @@ function pickSafeSyncSettings(
   selection: SyncSelection,
 ): Partial<SettingsFile> {
   const out: Record<string, Record<string, unknown>> = {}
-  for (const [key, { section, field }] of selection.fields) {
+  for (const [, { section, field }] of selection.fields) {
     const group = snapshot[section] as unknown as Record<string, unknown> | undefined
     if (!isPlainObject(group) || !Object.hasOwn(group, field)) continue
     const raw = group[field]
-    if (raw === undefined || !supportsThemePreference(selection.themeAvailability, key, raw))
-      continue
+    if (raw === undefined) continue
     if (
       section === 'general' &&
       field === 'defaultAgent' &&
@@ -764,7 +753,6 @@ function buildSafeExternalPatch(
     const mapped = selection.fields.get(parentKey)
     if (!mapped) continue
     if (dottedKey === parentKey) {
-      if (!supportsThemePreference(selection.themeAvailability, dottedKey, value)) continue
       if (mapped.section === 'general' && mapped.field === 'defaultAgent') {
         if (value !== null && (typeof value !== 'string' || !isHarnessId(value))) {
           continue
@@ -785,11 +773,7 @@ function buildSafeExternalPatch(
     const sectionValue = applied[mapped.section]
     if (!isPlainObject(sectionValue) || !Object.hasOwn(sectionValue, mapped.field)) continue
     const candidate = sectionValue[mapped.field]
-    if (
-      candidate === undefined ||
-      !supportsThemePreference(selection.themeAvailability, parentKey, candidate)
-    )
-      continue
+    if (candidate === undefined) continue
     try {
       const validated = validateSettingsPatch({
         [mapped.section]: { [mapped.field]: structuredClone(candidate) },
@@ -1402,13 +1386,6 @@ export class LiveConfigSync {
       if (meta.quotaBytes !== undefined) out.quotaBytes = meta.quotaBytes
     }
     if (!fields.hasKey) {
-      if (
-        fields.state === 'no-key' &&
-        accountId &&
-        cloud &&
-        (this.deps.publish || this.deps.workspace)
-      )
-        out.freshThemes = !!this.deps.workspace?.supported.includes('themes')
       this.stopListening()
       this.workspaceReview = undefined
     }
@@ -1758,16 +1735,6 @@ export class LiveConfigSync {
     }
   }
 
-  private async refreshThemeAvailability(
-    selection: SyncSelection,
-    accountId: string,
-    opGen: number,
-  ): Promise<void> {
-    if (!selection.useThemePreferences) return
-    selection.themeAvailability = await this.deps.workspace?.readThemeAvailability?.()
-    this.assertAlive(opGen, accountId)
-  }
-
   private createSafeAdapter(
     accountId: string,
     opGen: number,
@@ -1790,7 +1757,6 @@ export class LiveConfigSync {
           throw new SyncCancelledError()
         }
         const local = await workspace?.readLocalInput()
-        await this.refreshThemeAvailability(selection, accountId, opGen)
         this.assertAlive(opGen, accountId)
         return {
           ...local,
@@ -1826,8 +1792,6 @@ export class LiveConfigSync {
                   ),
               ).length
           }
-          this.assertAlive(opGen, accountId)
-          await this.refreshThemeAvailability(selection, accountId, opGen)
           this.assertAlive(opGen, accountId)
           const currentSettings = this.deps.settings.snapshot()
           const patch = selection.desktop
@@ -2528,11 +2492,7 @@ export class LiveConfigSync {
         case 'syncConfigure':
           return await this.configure(accountId, opGen, op, req.preferences)
         case 'syncEnableFresh': {
-          if (
-            currentAccount !== accountId ||
-            (req.starter.themes && !this.deps.workspace?.supported.includes('themes'))
-          )
-            throw new PreviewError('operation_restricted')
+          if (currentAccount !== accountId) throw new PreviewError('operation_restricted')
           await this.checkPathsReadOnly(accountId)
           const previous = await readSyncPreferences(
             this.preferencesFile(accountId),
@@ -3640,7 +3600,6 @@ export class LiveConfigSync {
         pending.remoteValue,
         selection.fields.has('usage.tokenUnit'),
         !selection.desktop,
-        selection.themeAvailability,
       )
       return { snapshot, local, review }
     }
@@ -3678,12 +3637,10 @@ export class LiveConfigSync {
         return 'resolved'
       }
     }
-    // Unselected mobile fields, including a theme unavailable in this build,
-    // remain unchanged when the reviewed local fields win.
     await manager.resolveConflict(
       pending.id,
       'custom',
-      reviewedClientPrefs(local, pending.remoteValue, selection.themeAvailability),
+      reviewedClientPrefs(local, pending.remoteValue),
     )
     return 'resolved'
   }
@@ -3771,7 +3728,6 @@ export class LiveConfigSync {
       this.workspaceReview = undefined
     }
     if (backup) {
-      await this.refreshThemeAvailability(selection, accountId, opGen)
       return this.rollbackLocalSettings(accountId, opGen, meta, backup, selection)
     }
 
@@ -4164,12 +4120,9 @@ export class LiveConfigSync {
       ...(notifier ? { peerNotifier: notifier } : {}),
       ...(selection.client
         ? {
-            reviewedClientPrefs: (local, baseline) =>
-              reviewedClientPrefs(local, baseline, selection.themeAvailability),
+            reviewedClientPrefs: (local, baseline) => reviewedClientPrefs(local, baseline),
           }
         : {}),
-      canReplaceSetting: (key, baseline) =>
-        supportsThemePreference(selection.themeAvailability, key, baseline),
       // Legacy desktop grants did not carry a choice. Preserve their explicit review requirement.
       requireExecutableGate: binding?.preferences.executableGate ?? true,
       isSyncEnabled: () => !signal.aborted && this.isAlive(opGen, accountId),

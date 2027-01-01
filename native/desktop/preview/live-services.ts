@@ -59,7 +59,6 @@ export interface DesktopRuntime {
     import('../../../src/agent-host/host').AgentHost,
     'writeGitCommitMessage' | 'writeGitPullRequestDraft'
   >
-  remoteClipboard?: import('@shared/remote-desktop-clipboard').RemoteDesktopOwnClipboard
   onHostAccount?(
     id: string | null,
     market: import('@shared/market-publish').MarketAccount | null,
@@ -172,10 +171,7 @@ function isTerminalAgentService(service: Service): service is Service & Terminal
 
 // Long-running native component download lanes are cancelled via their service
 // close() hooks; shutdown must never block waiting for a download to finish on its own.
-const DETACHED_INSTALL_LANES: ReadonlySet<string> = new Set([
-  'sharing:install',
-  'providerBridge:install',
-])
+const DETACHED_INSTALL_LANES: ReadonlySet<string> = new Set(['providerBridge:install'])
 
 const SYNC_WRITE_SERVICES: ReadonlySet<ServiceName> = new Set([
   'workflows',
@@ -424,9 +420,6 @@ export class LiveServices {
         }
         if (instance instanceof HostingService) {
           await instance.resume(direct?.port)
-          if (direct?.sharing && !this.closing) {
-            runtime.native?.resumeSharing(direct.sharing.revision, direct.sharing.sha256)
-          }
           if (direct && !this.closing)
             acceptDirect(direct, instance.acceptDesktopSocket.bind(instance))
         }
@@ -434,10 +427,8 @@ export class LiveServices {
       .catch(() => undefined)
       .finally(() => {
         if (this.pending.get(key) === task) this.pending.delete(key)
-        if (this.pending.get('sharing') === task) this.pending.delete('sharing')
       })
     this.pending.set(key, task)
-    if (direct?.sharing) this.pending.set('sharing', task)
   }
 
   private syncStore<T extends 'settings' | 'hosting'>(
@@ -558,12 +549,6 @@ export class LiveServices {
             },
           }
         : {}),
-      ...(runtime.diagnostics
-        ? {
-            diagnostics: runtime.diagnostics,
-            reportAccess: () => this.ensureAccount().reportAccess(),
-          }
-        : {}),
       enableComputerUse: async () => {
         runtime.computer?.invalidate()
         await runtime.settings.mutate((current) => ({
@@ -579,7 +564,6 @@ export class LiveServices {
     return {
       platform: options.platform,
       canEnableComputerUse: !!options.enableComputerUse,
-      canSubmitProblemReport: !!this.runtime?.diagnostics,
       canOpenFileAccessSettings: !!options.openFileAccessSettings,
       canOpenExternalUrl: !this.remote,
       allowLocalHtmlWindow: options.allowLocalHtmlWindow === true,
@@ -630,15 +614,6 @@ export class LiveServices {
       emit: (id, data) => {
         if (!this.closing) this.emit({ v: 1, op: 'service', service, id, token: 0, data })
       },
-      ...(!this.remote && service === 'rd'
-        ? {
-            emitBinary: (id: 0, data: unknown, payload: Uint8Array) => {
-              if (!this.closing) {
-                this.emit({ v: 1, op: 'binary', service, id, token: 0, data, payload })
-              }
-            },
-          }
-        : {}),
     }
     switch (service) {
       case 'files':
@@ -891,7 +866,6 @@ export class LiveServices {
                 account: () => this.ensureAccount(),
               })
             : undefined,
-          () => this.ensureAccount().reportAccess(),
           runtime.browserHost,
           runtime.native,
           {
@@ -985,7 +959,6 @@ export class LiveServices {
           }),
           account: () => this.ensureAccount(),
           shortCodes: () => this.ensureAccount(),
-          ...(runtime.native ? { native: runtime.native } : {}),
         })
       case 'tunnels':
         if (this.remote || !runtime) throw new PreviewError('operation_restricted')
@@ -1001,36 +974,10 @@ export class LiveServices {
           ({ RemoteWorkspaceService }) =>
             new RemoteWorkspaceService(context, this.ensureRemoteHub()),
         )
-      case 'rd':
-        if (!runtime) throw new PreviewError('operation_restricted')
-        return lazy(
-          import('./live-rd'),
-          ({ RdService }) =>
-            new RdService(context, this.ensureRemoteHub(), {
-              ...(!this.remote &&
-                runtime.remoteClipboard && {
-                  clipboard: {
-                    own: runtime.remoteClipboard,
-                    enabled: () =>
-                      runtime.settings.snapshot().remoteDesktop.shareClipboard === true,
-                    onChange: (listener: () => void) =>
-                      runtime.settings.onRemoteDesktopChange(listener),
-                  },
-                }),
-            }),
-        )
       case 'ssh':
         if (this.remote || !runtime) throw new PreviewError('operation_restricted')
         if (!runtime.ssh) throw new PreviewError('agent_unavailable')
         return new SshService(context, runtime.ssh)
-      case 'sharing': {
-        const native = runtime?.native
-        if (this.remote || !native) throw new PreviewError('operation_restricted')
-        return lazy(
-          import('./live-sharing'),
-          ({ LiveSharingService }) => new LiveSharingService(context, native),
-        )
-      }
       case 'providerBridge':
         if (this.remote) return new LiveProviderBridgeService(context)
         if (!runtime?.native) throw new PreviewError('operation_restricted')
@@ -1082,7 +1029,6 @@ export class LiveServices {
     const fleetCommand = fleet ? (data as { operation?: unknown }).operation : null
     const hostsRelayTask =
       service === 'hosts' && (ownAction === 'enableRelay' || ownAction === 'refreshRelay')
-    const sharingInstall = service === 'sharing' && ownAction === 'install'
     const providerBridgeInstall =
       service === 'providerBridge' && (ownAction === 'install' || ownAction === 'ensure')
     const hostingPresence = service === 'hosting' && ownAction === 'presence'
@@ -1143,13 +1089,11 @@ export class LiveServices {
                         ? 'hosts:reconnect'
                         : hostsRelayTask
                           ? 'hosts:relay'
-                          : sharingInstall
-                            ? 'sharing:install'
-                            : providerBridgeInstall
-                              ? 'providerBridge:install'
-                              : hostingPresence
-                                ? 'hosting:presence'
-                                : service
+                          : providerBridgeInstall
+                            ? 'providerBridge:install'
+                            : hostingPresence
+                              ? 'hosting:presence'
+                              : service
     const header = { v: 1, op: 'service', id, service, token } as const
     const task = (this.pending.get(key) ?? Promise.resolve())
       .then(async () => {
@@ -1381,7 +1325,6 @@ export class LiveServices {
       (!this.hostsInstance || this.hostsInstance.canSleep()) &&
       (!hub || hub.canSleep()) &&
       !this.instances.has('remote') &&
-      !this.instances.has('rd') &&
       !this.instances.has('tunnels') &&
       !this.pending.size &&
       !this.runtime?.ssh?.hasActiveImportBatch() &&
@@ -1439,13 +1382,8 @@ export class LiveServices {
     this.unbindRelayAccount = undefined
     this.boundRelayHub = undefined
     unbindRelay?.()
-    // Stop desktop sharing and protocol-bridge installs first, then inbound hosting,
+    // Stop protocol-bridge installs first, then inbound hosting,
     // then cancel pending browser sign-in, host pairing, or remote work before draining.
-    const sharing = this.instances.get('sharing')
-    if (sharing) {
-      this.instances.delete('sharing')
-      await runClose(sharing.close?.bind(sharing))
-    }
     const providerBridge = this.instances.get('providerBridge')
     if (providerBridge) {
       this.instances.delete('providerBridge')
@@ -1461,15 +1399,7 @@ export class LiveServices {
     if (settings instanceof SettingsService) {
       await runClose(() => settings.stopAgentSignIn())
     }
-    for (const name of [
-      'account',
-      'hosts',
-      'tunnels',
-      'remote',
-      'rd',
-      'terminal',
-      'devices',
-    ] as const) {
+    for (const name of ['account', 'hosts', 'tunnels', 'remote', 'terminal', 'devices'] as const) {
       const instance = this.instances.get(name)
       if (instance) {
         this.instances.delete(name)
