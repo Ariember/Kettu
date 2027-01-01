@@ -531,6 +531,61 @@ fn enforces_windows_and_posix_stdio_command_boundaries_without_shell_interpolati
     }
 }
 
+#[cfg(windows)]
+#[test]
+fn sealed_market_servers_are_resolved_before_filtering_and_routing_turns() {
+    use crate::desktop::account::{CredentialCipher, SystemCredentialCipher};
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    let tmp = TempDir::new("sealed-market");
+    let profile = tmp.path().join("profile");
+    let project = tmp.path().join("repo");
+    fs::create_dir_all(&project).unwrap();
+    let save = |document: Value| {
+        let bytes = SystemCredentialCipher
+            .encrypt(&serde_json::to_vec(&document).unwrap())
+            .unwrap();
+        let settings = json!({"version":1, "marketServers":{"sealed":STANDARD.encode(bytes)}});
+        write_file(&profile.join("settings.json"), &settings.to_string());
+    };
+    let mut disabled = manual_stdio("manual:off", "off", "unused", &[], json!([]));
+    disabled["on"] = json!(false);
+    let active = manual_stdio(
+        "manual:local",
+        "local",
+        "example.exe",
+        &["serve"],
+        json!([]),
+    );
+    save(json!({"version":1,"servers":[disabled, active]}));
+
+    let plan = servers(&profile, &json!({}), "codex", &project).unwrap();
+    assert_eq!(plan.len(), 1);
+    assert_eq!(plan[0]["_route"]["id"], "manual:local");
+    assert_eq!(
+        required_servers(
+            &profile,
+            &json!({}),
+            "codex",
+            &project,
+            &["manual:local".into()]
+        )
+        .unwrap(),
+        plan
+    );
+    assert!(
+        !fs::read_to_string(profile.join("settings.json"))
+            .unwrap()
+            .contains("example.exe")
+    );
+
+    save(json!({"version":2,"servers":[]}));
+    assert_eq!(
+        servers(&profile, &json!({}), "codex", &project),
+        Err(INVALID_MCP_CONFIG)
+    );
+}
+
 #[test]
 fn rejects_credentials_env_refs_dangerous_env_and_market_keys_without_leaking() {
     let tmp = TempDir::new("credentials");

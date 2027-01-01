@@ -1,13 +1,13 @@
 //! Explicit external MCP launch plan resolution for native Rust `runtime::Turn`.
 //!
-//! Reads existing profile settings (`manualMcp`, unsealed `marketServers`,
+//! Reads existing profile settings (`manualMcp`, plain or sealed `marketServers`,
 //! `serverOrder`, and `marketplace.mcp`) as well as user-approved project-local
 //! MCP configs (`state/project-mcp.json`) for stdio, SSE and
 //! streamable-HTTP MCP servers matching `src/agent-host/marketplace/servers.ts`
 //! and `src/agent-host/project-settings.ts`. Represents EXTERNAL configured
 //! entries only (Oinas builtin service/grants are handled separately by the
 //! caller). Fails closed with specific error codes before any side effects for
-//! sealed stores, inline credentials,
+//! unreadable stores, inline credentials,
 //! tool-change holds, terminal takeovers, unapproved project MCP configs, or
 //! malformed configurations.
 
@@ -690,6 +690,36 @@ fn check_agent_enabled(
     Ok(())
 }
 
+fn unseal_market_servers(sealed: &str) -> Result<Vec<Value>, &'static str> {
+    use crate::desktop::account::{CredentialCipher, SecretBytes, SystemCredentialCipher};
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    // The Windows live host seals the whole list, including disabled servers.
+    #[derive(serde::Deserialize)]
+    struct SavedServers {
+        version: u32,
+        servers: Vec<Value>,
+    }
+
+    if sealed.is_empty() || sealed.len() as u64 > MAX_SETTINGS_BYTES {
+        return Err(MCP_CREDENTIALS_REQUIRED);
+    }
+    let bytes = STANDARD
+        .decode(sealed)
+        .map_err(|_| MCP_CREDENTIALS_REQUIRED)?;
+    let plain = SecretBytes::new(
+        SystemCredentialCipher
+            .decrypt(&bytes)
+            .map_err(|_| MCP_CREDENTIALS_REQUIRED)?,
+    );
+    let saved: SavedServers =
+        serde_json::from_slice(plain.as_bytes()).map_err(|_| INVALID_MCP_CONFIG)?;
+    if saved.version != 1 {
+        return Err(INVALID_MCP_CONFIG);
+    }
+    Ok(saved.servers)
+}
+
 fn extract_configured_servers(
     root: &Map<String, Value>,
     is_windows: bool,
@@ -712,14 +742,19 @@ fn extract_configured_servers(
     }
 
     if let Some(raw_market) = root.get("marketServers").filter(|v| !v.is_null()) {
-        if let Some(obj) = raw_market.as_object() {
-            if obj.len() == 1 && obj.get("sealed").is_some_and(Value::is_string) {
-                // Sealed market servers are encrypted and cannot be decrypted here.
-                return Err(MCP_CREDENTIALS_REQUIRED);
+        let saved;
+        let arr = match raw_market {
+            Value::Array(items) => items,
+            Value::Object(obj) if obj.len() == 1 => {
+                let sealed = obj
+                    .get("sealed")
+                    .and_then(Value::as_str)
+                    .ok_or(INVALID_MCP_CONFIG)?;
+                saved = unseal_market_servers(sealed)?;
+                &saved
             }
-            return Err(INVALID_MCP_CONFIG);
-        }
-        let arr = raw_market.as_array().ok_or(INVALID_MCP_CONFIG)?;
+            _ => return Err(INVALID_MCP_CONFIG),
+        };
         if arr.len() > MAX_MARKET_SERVERS {
             return Err(INVALID_MCP_CONFIG);
         }
