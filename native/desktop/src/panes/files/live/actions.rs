@@ -1,4 +1,5 @@
 use super::*;
+use crate::base64::encode_base64;
 use crate::files_live::{
     AttachmentMeta, BatchClipboard, ChangesIndex, ConflictState, DiffViewStyle, DirectDeletePrompt,
     DirectDeleteStatus, DirectDeleted, ExtendedAction, FILE_HOVER_MAX_FOLDER_ITEMS,
@@ -1093,6 +1094,9 @@ fn handle_ext_failure(
         ExtendedAction::Upload { .. } => {
             if error == Failure::Conflict {
                 ws.upload.on_conflict();
+                if ws.upload.ready() {
+                    pump_upload_queue(this, index, cx);
+                }
             } else if error == Failure::Unavailable {
                 ws.upload.on_failed(error);
                 if let Some(summary) = ws.upload.stop() {
@@ -2509,6 +2513,7 @@ pub(super) fn enqueue_external_paths(
     };
 
     // Inspect / read dropped files strictly off the UI thread.
+    let project = this.panes.projects[index].key.clone();
     let task = cx.background_executor().spawn(async move {
         let mut items = Vec::new();
         let mut skipped_non_file = 0usize;
@@ -2581,7 +2586,13 @@ pub(super) fn enqueue_external_paths(
     cx.spawn(async move |this, cx| {
         let (items, skipped_non_file, skipped_large) = task.await;
         _ = this.update(cx, |this, cx| {
-            if this.file_project_index() != Some(index) {
+            if this.live.is_none()
+                || this
+                    .panes
+                    .projects
+                    .get(index)
+                    .is_none_or(|p| p.key != project)
+            {
                 return;
             }
             if items.is_empty() {
@@ -2758,29 +2769,6 @@ pub(super) fn answer_unsaved_close(
             save(this, index, &path, cx);
         }
     }
-}
-
-fn encode_base64(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let a = chunk[0];
-        let b = *chunk.get(1).unwrap_or(&0);
-        let c = *chunk.get(2).unwrap_or(&0);
-        out.push(TABLE[(a >> 2) as usize] as char);
-        out.push(TABLE[(((a & 0x03) << 4) | (b >> 4)) as usize] as char);
-        out.push(if chunk.len() >= 2 {
-            TABLE[(((b & 0x0F) << 2) | (c >> 6)) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() == 3 {
-            TABLE[(c & 0x3F) as usize] as char
-        } else {
-            '='
-        });
-    }
-    out
 }
 
 #[cfg(test)]

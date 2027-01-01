@@ -29,6 +29,11 @@ fn dialog_shadow(t: Theme) -> Vec<BoxShadow> {
 fn folder_warning_text(folder: &DeleteFolderStake, t: Theme) -> Option<String> {
     let name = &folder.folder_name;
     match (folder.files, folder.branch.as_deref(), folder.is_worktree) {
+        (None, Some(branch), true) => Some(if t.zh {
+            format!("无法检查工作树 {name}（分支 {branch}）中的未提交文件。")
+        } else {
+            format!("Could not check uncommitted files in worktree {name} ({branch}).")
+        }),
         (None, _, _) => Some(if t.zh {
             format!("无法读取 {name} 中的未提交文件。")
         } else {
@@ -71,6 +76,21 @@ fn running_work_label(item: &RunningWorkItem, t: Theme) -> String {
         item.name.as_str()
     };
     match item.kind.as_str() {
+        "queued" => {
+            let count = item.count;
+            if t.zh {
+                format!("排队中的消息（{count}）：{target}")
+            } else {
+                format!("Queued messages ({count}): {target}")
+            }
+        }
+        "interrupted" => {
+            if t.zh {
+                format!("已中断的回复：{target}")
+            } else {
+                format!("Interrupted turn: {target}")
+            }
+        }
         "turn" => {
             if t.zh {
                 format!("进行中的回复：{target}")
@@ -261,7 +281,7 @@ impl Workbench {
                         .text_size(px(12.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(t.c("shell-ink"))
-                        .child(t.tr("Deleting will stop:", "删除将中止以下任务：")),
+                        .child(t.tr("Pending or running work", "待处理或正在运行的工作")),
                 );
             for item in &dialog.running_work.items {
                 list = list.child(
@@ -665,6 +685,18 @@ mod tests {
                 .contains("无法读取 mystery")
         );
         assert!(running_work_label(&dlg.running_work.items[0], en).contains("cargo test"));
+        dlg.folders[1].files = None;
+        let queued = RunningWorkItem {
+            kind: "queued".into(),
+            name: "Refactor".into(),
+            count: 2,
+        };
+        for t in [en, zh] {
+            let warning = folder_warning_text(&dlg.folders[1], t).unwrap();
+            assert!(warning.contains("wt-auth") && warning.contains("kettu/auth"));
+            let label = running_work_label(&queued, t);
+            assert!(label.contains("Refactor") && label.contains('2'));
+        }
 
         dlg.targets = vec![1, 2, 3];
         dlg.descendant_count = 0;

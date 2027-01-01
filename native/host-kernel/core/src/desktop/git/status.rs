@@ -201,12 +201,12 @@ impl RemoteConfig {
 }
 
 pub(super) fn snapshot(root: &Path) -> Result<(Value, RemoteConfig), &'static str> {
-    snapshot_with_root(root).map(|(data, config, _)| (data, config))
+    snapshot_with_root(root).map(|(data, config, ..)| (data, config))
 }
 
 pub(super) fn snapshot_with_root(
     root: &Path,
-) -> Result<(Value, RemoteConfig, PathBuf), &'static str> {
+) -> Result<(Value, RemoteConfig, PathBuf, String), &'static str> {
     if GIT_ENV_OVERRIDES
         .iter()
         .any(|k| std::env::var_os(k).is_some())
@@ -230,7 +230,7 @@ fn status_with<F>(
 where
     F: FnMut(&Path, &[&str]) -> Result<String, &'static str>,
 {
-    status_with_redactor(root, run_git, safe, None).map(|(data, cfg, _)| (data, cfg))
+    status_with_redactor(root, run_git, safe, None).map(|(data, cfg, ..)| (data, cfg))
 }
 
 fn status_with_redactor<F>(
@@ -238,7 +238,7 @@ fn status_with_redactor<F>(
     run_git: &mut F,
     safe: &dyn Fn(&str) -> bool,
     redact: Option<&dyn Fn(&str) -> String>,
-) -> Result<(Value, RemoteConfig, PathBuf), &'static str>
+) -> Result<(Value, RemoteConfig, PathBuf, String), &'static str>
 where
     F: FnMut(&Path, &[&str]) -> Result<String, &'static str>,
 {
@@ -260,6 +260,7 @@ where
             json!({ "kind": "empty" }),
             RemoteConfig::default(),
             root.to_path_buf(),
+            String::new(),
         ));
     };
 
@@ -498,7 +499,6 @@ where
         }
     }
 
-    let total_parsed_files = changes.files.len();
     let mut wire_files = Vec::new();
     let mut budget = LIST_BUDGET;
     for file in changes.files {
@@ -526,7 +526,7 @@ where
             "deletions": file.deletions,
         }));
     }
-    let omitted = total_parsed_files.saturating_sub(wire_files.len());
+    let omitted = (snap.changed_count as usize).saturating_sub(wire_files.len());
 
     let data = json!({
         "kind": "repo",
@@ -552,7 +552,12 @@ where
     });
     // Windows canonical paths use the verbatim prefix. Keep the original
     // verified Git path for later commands and revalidate its identity on use.
-    Ok((data, RemoteConfig::from_entries(&config), repo.root))
+    Ok((
+        data,
+        RemoteConfig::from_entries(&config),
+        repo.root,
+        porcelain,
+    ))
 }
 
 fn resolve_repo<F>(
@@ -1386,11 +1391,12 @@ fn count_untracked_file_lines<'a>(
     results
 }
 
-fn count_single_untracked_file(
+fn open_worktree_file(
     canon_repo: &Path,
     rel: &str,
     dir_cache: &mut HashMap<PathBuf, Option<PathBuf>>,
-) -> Option<u64> {
+    max_bytes: u64,
+) -> Option<(fs::File, u64)> {
     if rel.is_empty() || rel.contains('\0') || rel.contains('\\') || rel.ends_with('/') {
         return None;
     }
@@ -1417,11 +1423,8 @@ fn count_single_untracked_file(
     }
     let target = dir_cache.get(parent)?.as_deref()?.join(file_name);
     let pre = fs::symlink_metadata(&target).ok()?;
-    if is_symlink_or_reparse(&pre) || !pre.is_file() || pre.len() > UNTRACKED_LINE_COUNT_MAX_BYTES {
+    if is_symlink_or_reparse(&pre) || !pre.is_file() || pre.len() > max_bytes {
         return None;
-    }
-    if pre.len() == 0 {
-        return Some(0);
     }
 
     let mut opts = OpenOptions::new();
@@ -1443,16 +1446,45 @@ fn count_single_untracked_file(
     }
     let file = opts.open(&target).ok()?;
     let stat = file.metadata().ok()?;
-    if is_symlink_or_reparse(&stat)
-        || !stat.is_file()
-        || stat.len() > UNTRACKED_LINE_COUNT_MAX_BYTES
-    {
+    if is_symlink_or_reparse(&stat) || !stat.is_file() || stat.len() > max_bytes {
         return None;
     }
-    if stat.len() == 0 {
-        return Some(0);
+    Some((file, stat.len()))
+}
+
+// Bound each review to the same total read budget as untracked line counts.
+// Individual files may be as large as a desktop file upload.
+pub(super) struct ReviewReads {
+    remaining: u64,
+    dirs: HashMap<PathBuf, Option<PathBuf>>,
+}
+
+impl ReviewReads {
+    pub(super) fn new() -> Self {
+        Self {
+            remaining: UNTRACKED_LINE_COUNT_MAX_BYTES * UNTRACKED_LINE_COUNT_LIMIT as u64,
+            dirs: HashMap::new(),
+        }
     }
-    let mut buf = Vec::with_capacity(stat.len() as usize);
+
+    pub(super) fn hash(&mut self, canon_repo: &Path, rel: &str, digest: &mut Sha256) -> Option<()> {
+        const MAX_FILE_BYTES: u64 = 20 * 1024 * 1024;
+        let limit = self.remaining.min(MAX_FILE_BYTES);
+        let (file, len) = open_worktree_file(canon_repo, rel, &mut self.dirs, limit)?;
+        self.remaining -= len;
+        let read = io::copy(&mut file.take(len + 1), digest).ok()?;
+        (read == len).then_some(())
+    }
+}
+
+fn count_single_untracked_file(
+    canon_repo: &Path,
+    rel: &str,
+    dir_cache: &mut HashMap<PathBuf, Option<PathBuf>>,
+) -> Option<u64> {
+    let (file, len) =
+        open_worktree_file(canon_repo, rel, dir_cache, UNTRACKED_LINE_COUNT_MAX_BYTES)?;
+    let mut buf = Vec::with_capacity(len as usize);
     file.take(UNTRACKED_LINE_COUNT_MAX_BYTES + 1)
         .read_to_end(&mut buf)
         .ok()?;
@@ -1761,6 +1793,31 @@ mod tests {
                 { "subject": "feat: older", "oid": H2, "pushed": true, "authoredAt": 1_700_000_100_000_i64 }
             ])
         );
+    }
+
+    #[test]
+    fn reports_omissions_beyond_the_change_parser_limit() {
+        let dir = TempDir::new("limit");
+        let repo = dir.mkdir("repo");
+        let git_dir = dir.mkdir("repo/.git");
+        let mut porcelain = String::from("# branch.oid (initial)\0# branch.head main\0");
+        for index in 0..501 {
+            porcelain.push_str(&format!("? f{index}\0"));
+        }
+        let rev_out = rev_parse_output(&repo, &git_dir, &git_dir);
+        let (res, _) = status_with(
+            &repo,
+            &mut |_, args| match args[0] {
+                "rev-parse" => Ok(rev_out.clone()),
+                "status" => Ok(porcelain.clone()),
+                "config" => Ok(String::new()),
+                _ => panic!("unexpected git call: {args:?}"),
+            },
+            &always_safe,
+        )
+        .expect("status");
+        assert_eq!(res["files"].as_array().unwrap().len(), 500);
+        assert_eq!(res["omitted"], 1);
     }
 
     #[test]

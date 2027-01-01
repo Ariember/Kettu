@@ -37,6 +37,19 @@ const SEARCH_QUERY_MAX_BYTES: usize = 512;
 pub(super) const LIVE_FILTER_LIMIT: usize = 500;
 
 impl Workbench {
+    pub(crate) fn resume_file_upload(&mut self, cx: &mut Context<Self>) {
+        if !self.live_files.projects.is_empty()
+            && let Some(index) = self.file_project_index()
+            && self
+                .live_files
+                .projects
+                .get(&index)
+                .is_some_and(|ws| ws.upload.ready())
+        {
+            actions::pump_upload_queue(self, index, cx);
+        }
+    }
+
     pub(crate) fn sync_file_viewer(&mut self) {
         let Some(viewer) = self.live_files.viewer.as_ref() else {
             return;

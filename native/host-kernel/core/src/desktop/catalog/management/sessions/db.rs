@@ -674,22 +674,48 @@ pub(super) fn has_sent_attachment_refs(
     Ok(false)
 }
 
-/// Removes all thread rows (and cascading entries, blobs, blob_refs, outline_titles, set_aside)
-/// plus `origins` rows for `session_ids`, and safely prunes unreferenced external blob files.
+pub(super) fn delete_sessions(
+    store: &Index<'_>,
+    conn: Option<&mut Connection>,
+    session_ids: &[String],
+) -> ResultOf<()> {
+    match conn {
+        Some(conn) if !session_ids.is_empty() => {
+            remove_threads_inner(store.profile, conn, session_ids, Some(store))
+        }
+        _ => store.save(),
+    }
+}
+
+/// Roll back newly created threads that were never published in the index.
 pub(super) fn remove_threads(
     profile: &Path,
     conn: &mut Connection,
     session_ids: &[String],
 ) -> ResultOf<()> {
-    if session_ids.is_empty() {
-        return Ok(());
+    remove_threads_inner(profile, conn, session_ids, None)
+}
+
+fn remove_threads_inner(
+    profile: &Path,
+    conn: &mut Connection,
+    session_ids: &[String],
+    store: Option<&Index<'_>>,
+) -> ResultOf<()> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|_| FAILED)?;
+    if store.is_some() {
+        for sid in session_ids {
+            check_thread_row_idle(&tx, sid)?;
+        }
     }
-    let has_blob_refs = table_exists(conn, "blob_refs").map_err(|_| FAILED)?;
-    let has_origins = table_exists(conn, "origins").map_err(|_| FAILED)?;
+    let has_blob_refs = table_exists(&tx, "blob_refs")?;
+    let has_origins = table_exists(&tx, "origins")?;
 
     let mut external_hashes = HashSet::new();
     if has_blob_refs {
-        let mut stmt = conn
+        let mut stmt = tx
             .prepare("SELECT hash FROM blob_refs WHERE session_id = ?1")
             .map_err(|_| FAILED)?;
         for sid in session_ids {
@@ -703,9 +729,6 @@ pub(super) fn remove_threads(
         }
     }
 
-    let tx = conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(|_| FAILED)?;
     {
         let mut del_thread = tx
             .prepare("DELETE FROM threads WHERE session_id = ?1")
@@ -725,7 +748,11 @@ pub(super) fn remove_threads(
             }
         }
     }
-    tx.commit().map_err(|_| FAILED)?;
+    if let Some(store) = store {
+        store.save_and_commit_sessions(tx)?;
+    } else {
+        tx.commit().map_err(|_| FAILED)?;
+    }
 
     if has_blob_refs && !external_hashes.is_empty() {
         prune_unreferenced_external_blobs(profile, conn, &external_hashes);

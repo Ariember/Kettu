@@ -206,76 +206,68 @@ pub(super) fn inspect_delete(
         {
             return Err(RESTRICTED);
         }
-        let waiting = directory.waiting.get(id).copied().unwrap_or(0);
         let raw = raw_by_id.get(id).ok_or(FAILED)?;
-        let has_busy = waiting > 0
-            || !rec.waiting_decisions.is_empty()
-            || has_folder_question(profile, id)?
-            || !raw["interrupted"].is_null()
-            || (!raw["queue"].is_null() && !raw["queue"].as_array().is_some_and(Vec::is_empty))
-            || (!raw["pendingInterSession"].is_null()
-                && !raw["pendingInterSession"]
-                    .as_array()
-                    .is_some_and(Vec::is_empty));
-        if has_busy {
-            let label = rec
-                .custom_title
-                .as_deref()
-                .or(rec.title.as_deref())
-                .unwrap_or(id);
-            running_items.push(json!({
-                "id": id,
-                "title": sanitize_label(label, 120),
-            }));
-        }
-    }
-
-    let mut unique_folders: Vec<&str> = Vec::new();
-    let mut seen_folders: HashSet<String> = HashSet::new();
-    let mut worktrees = Vec::new();
-    for &(handle, record) in &entries {
-        if has_live_worktree(record)
-            && let Some(wt) = &record.worktree
-        {
-            worktrees.push(json!({
-                "handle": handle,
-                "branch": wt.branch,
-                "base": wt.base,
-                "path": wt.path,
-            }));
-            continue;
-        }
-        let folder = if record.worktree.is_some() {
-            None
-        } else if !record.project_path.is_empty() {
-            Some(record.project_path.as_str())
-        } else {
-            None
-        };
-        if let Some(folder) = folder {
-            let fkey = path_key(folder, HOST_IS_WINDOWS);
-            if seen_folders.insert(fkey) {
-                unique_folders.push(folder);
+        let waiting = directory.waiting.get(id).copied().unwrap_or(0)
+            + rec.waiting_decisions.len()
+            + usize::from(has_folder_question(profile, id)?);
+        let queued = ["queue", "pendingInterSession"]
+            .iter()
+            .filter_map(|key| raw[*key].as_array())
+            .map(Vec::len)
+            .sum::<usize>();
+        for (kind, count) in [
+            ("waiting", waiting),
+            ("queued", queued),
+            ("interrupted", usize::from(!raw["interrupted"].is_null())),
+            ("scheduled", usize::from(!raw["continueAt"].is_null())),
+        ] {
+            if count > 0 {
+                let label = rec
+                    .custom_title
+                    .as_deref()
+                    .or(rec.title.as_deref())
+                    .unwrap_or(id);
+                running_items.push(json!({
+                    "kind": kind,
+                    "name": sanitize_label(label, 120),
+                    "count": count,
+                }));
             }
         }
     }
 
-    let mut folder_stakes = Vec::with_capacity(unique_folders.len());
-    for folder in unique_folders {
-        folder_stakes.push(json!({
-            "folderName": folder_basename(folder),
-            "files": Value::Null,
-            "isWorktree": looks_like_worktree_path(folder),
-            "branch": Value::Null,
-        }));
+    let mut folder_stakes = Vec::new();
+    let mut seen_folders: HashSet<String> = HashSet::new();
+    let mut worktrees = Vec::new();
+    for &(handle, record) in &entries {
+        let (folder, branch) = if let Some(wt) = &record.worktree {
+            if !has_live_worktree(record) {
+                continue;
+            }
+            let branch = sanitize_label(&wt.branch, 120);
+            worktrees.push(json!({
+                "handle": handle,
+                "branch": branch,
+                "folderName": folder_basename(&wt.path),
+                "inspectFailed": true,
+            }));
+            (wt.path.as_str(), Some(branch))
+        } else if !record.project_path.is_empty() {
+            (record.project_path.as_str(), None)
+        } else {
+            continue;
+        };
+        if seen_folders.insert(path_key(folder, HOST_IS_WINDOWS)) {
+            folder_stakes.push(json!({
+                "folderName": folder_basename(folder),
+                "files": Value::Null,
+                "isWorktree": branch.is_some() || looks_like_worktree_path(folder),
+                "branch": branch,
+            }));
+        }
     }
 
-    let can_delete_at_once = descendant_ids.is_empty()
-        && running_items.is_empty()
-        && worktrees.is_empty()
-        && folder_stakes
-            .iter()
-            .all(|f| f.get("files").and_then(Value::as_u64) == Some(0));
+    // The catalog sees persisted queues, but cannot verify live tasks or Git state.
     let can_archive = entries.iter().all(|(_, record)| {
         if record.archived_at.is_some() {
             return false;
@@ -292,10 +284,10 @@ pub(super) fn inspect_delete(
         "folders": folder_stakes,
         "runningWork": {
             "items": running_items,
-            "unverified": false,
+            "unverified": true,
         },
         "worktrees": worktrees,
-        "canDeleteAtOnce": can_delete_at_once,
+        "canDeleteAtOnce": false,
         "canArchive": can_archive,
     }))
 }
@@ -447,15 +439,7 @@ pub(super) fn delete_session(
         None
     };
 
-    // Open and validate threads.db RW BEFORE mutating sessions.json so any DB issue fails cleanly.
-    let mut threads_conn = db::open_threads_write(profile)?;
-    if let Some(ref conn) = threads_conn {
-        for sid in &all_ids {
-            db::check_thread_row_idle(conn, sid)?;
-        }
-    }
-
-    // Commit 1: Remove deleted rows from sessions.json and prune dangling leftSubSessions pointers.
+    // Remove deleted rows and prune dangling leftSubSessions pointers.
     let sessions_arr = store.value["sessions"].as_array_mut().ok_or(FAILED)?;
     sessions_arr.retain(|row| row["id"].as_str().is_none_or(|id| !delete_set.contains(id)));
     for row in sessions_arr.iter_mut() {
@@ -466,24 +450,18 @@ pub(super) fn delete_session(
             }
         }
     }
-    store.save()?;
+    db::delete_sessions(store, db::open_threads_write(profile)?.as_mut(), &all_ids)?;
 
-    // Commit 2: Remove deleted threads & prune orphaned external blobs.
-    if let Some(ref mut conn) = threads_conn {
-        db::remove_threads(profile, conn, &all_ids)?;
-    }
-
-    // Commit 3: Update agent-inbox.json if items were removed.
+    // Update auxiliary files only after the index and threads have both committed.
     if let Some(inbox) = updated_inbox {
         let _ = write_atomic_aux_json(profile, "agent-inbox.json", &inbox);
     }
 
-    // Commit 4: Purge plain-text composer drafts for deleted sessions (best-effort cleanup).
+    // Purge plain-text composer drafts for deleted sessions (best-effort cleanup).
     for sid in &purge_draft_ids {
         let _ = crate::desktop::drafts::purge_session(profile, sid);
     }
 
-    // Commit 5: Prune archived session handles in Management.
     for sid in &all_ids {
         management.archived_sessions.remove(sid);
     }

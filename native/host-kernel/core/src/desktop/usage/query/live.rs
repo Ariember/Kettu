@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
+use super::Refresh;
 use crate::desktop::account::vault::{
     CredentialCipher, SecretBytes, SystemCredentialCipher, zero_bytes,
 };
@@ -29,6 +30,7 @@ use crate::desktop::agents::{
     registered_agents as registered_agent_map,
 };
 use crate::desktop::runtime::{Environment, apply_environment};
+use crate::desktop::schedules::PlanLimit;
 
 use super::super::prefs::{has_forbidden_chars, is_valid_source_key, read_quota_prefs};
 use super::super::profile_meta::{
@@ -277,7 +279,7 @@ pub(super) fn handle_refresh_limits(
     raw: &Value,
     agent_id: Option<&str>,
     now: i64,
-) -> Result<Value, &'static str> {
+) -> Result<Refresh, &'static str> {
     refresh_limits_with(profile, raw, agent_id, now, &SystemCredentialCipher, None)
 }
 
@@ -290,7 +292,7 @@ fn refresh_limits_with(
     now: i64,
     cipher: &dyn CredentialCipher,
     cli_override: Option<CliProbeFn<'_>>,
-) -> Result<Value, &'static str> {
+) -> Result<Refresh, &'static str> {
     let parsed = parse_settings(raw)?;
     let a_set = parse_agent_settings(raw).map_err(|_| "request_failed")?;
     let global_proxy = resolve_global_proxy(raw, cipher)?;
@@ -411,6 +413,7 @@ fn refresh_limits_with(
             now,
         );
     }
+    let mut readings = Vec::new();
     for (id, h, launch) in targets {
         let out = match (cli_override, launch) {
             (Some(f), _) => f(&id, &h, now),
@@ -428,6 +431,22 @@ fn refresh_limits_with(
             } => {
                 limits.sort_by_key(|l| window_sort_rank(&l.window));
                 let limits = apply_pools(limits);
+                readings.push((
+                    id.clone(),
+                    limits
+                        .iter()
+                        .map(|limit| PlanLimit {
+                            window: limit.window.clone(),
+                            label: limit.label.clone(),
+                            used_percent: Some(limit.used_percent),
+                            resets_at: limit.resets_at,
+                            state: limit.state.clone(),
+                            observed_at: limit.observed_at,
+                            extra_usage: limit.extra_usage,
+                            models: limit.models.clone(),
+                        })
+                        .collect(),
+                ));
                 let card = (!limits.is_empty() || !balances.is_empty()).then(|| {
                     let name = meta
                         .agent_names()
@@ -455,6 +474,7 @@ fn refresh_limits_with(
                 entry.updated_at = entry.updated_at.max(now.max(0) as u64);
             }
             CliProbeResult::SignedOut | CliProbeResult::NoPlanLimits => {
+                readings.push((id.clone(), Vec::new()));
                 entry.cli.insert(id, (None, None));
                 entry.updated_at = entry.updated_at.max(now.max(0) as u64);
             }
@@ -463,9 +483,10 @@ fn refresh_limits_with(
         }
     }
     let (limits, external_quotas) = cached_reconciled_quotas(profile, &meta);
-    Ok(
-        json!({ "action": "limits", "limits": limits, "externalQuotas": external_quotas, "quotaPrefs": read_quota_prefs(profile), "agentNames": meta.agent_names() }),
-    )
+    Ok(Refresh {
+        response: json!({ "action": "limits", "limits": limits, "externalQuotas": external_quotas, "quotaPrefs": read_quota_prefs(profile), "agentNames": meta.agent_names() }),
+        readings,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2850,7 +2871,7 @@ mod tests {
             Some(&stub),
         )
         .expect("all refresh succeeds for supported CLIs");
-        assert_eq!(all_reply["action"], "limits");
+        assert_eq!(all_reply.response["action"], "limits");
         assert_eq!(called.load(Ordering::SeqCst), 1);
     }
 
@@ -2891,7 +2912,8 @@ mod tests {
         };
 
         let reply = refresh_limits_with(profile.path(), &settings, None, now, &cipher, Some(&stub))
-            .expect("cli refresh");
+            .expect("cli refresh")
+            .response;
         assert_eq!(reply["action"], "limits");
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert_eq!(reply["limits"].as_array().unwrap().len(), 1);
@@ -2909,6 +2931,64 @@ mod tests {
         .expect("cached");
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert_eq!(cached["limits"][0]["id"], "codex");
+    }
+
+    #[test]
+    fn refreshed_official_limits_pause_dispatch_until_confirmed_clear() {
+        use crate::desktop::schedules;
+        let profile = TestProfile::new("cli-schedule");
+        let now = 1_800_000_000_000i64;
+        let settings = json!({"version":1,"agents":{"codex":{"enabled":true}}});
+        profile.write_json("settings.json", &settings);
+        profile.write_json(
+            "state/routines.json",
+            &json!({"version":1,"routines":[{
+                "id":"r-400000000001","agentId":"codex","name":"Check","prompt":"Check",
+                "projectPath":null,"options":[],"scope":{"level":"read","web":false},
+                "timeLimitMinutes":15,"keptRunSessions":10,"enabled":true,
+                "trigger":{"kind":"schedule","schedule":{"kind":"every","minutes":15,"from":now}},
+                "checkedThrough":now-60_000,"createdAt":now-60_000,"updatedAt":now-60_000
+            }]}),
+        );
+        let cipher = TestXorCipher {
+            key: 0x22,
+            avail: true,
+        };
+        let refresh = |at, probe: CliProbeFn<'_>| {
+            let mut events = Vec::new();
+            refresh_limits_with(profile.path(), &settings, None, at, &cipher, Some(probe))
+                .unwrap()
+                .apply(profile.path(), at, |tick| {
+                    events.extend(tick.pause_events);
+                    Ok(())
+                })
+                .unwrap();
+            events
+        };
+        let began = refresh(now - 1, &|_, _, t| CliProbeResult::Authenticated {
+            limits: vec![wire_limit(
+                "five_hour".into(),
+                "5-hour".into(),
+                "warning",
+                95.0,
+                Some(now + 1_800_000),
+                t,
+            )],
+            balances: Vec::new(),
+            tier: None,
+            email_hash: None,
+        });
+        assert_eq!(began[0].change, schedules::PauseChange::Began);
+        assert!(refresh(now, &|_, _, _| CliProbeResult::TransientFailure).is_empty());
+        let tick = schedules::dispatch_broker_routines(profile.path(), now).unwrap();
+        assert!(tick.dispatches.is_empty());
+        assert_eq!(schedules::active_pauses(profile.path()).len(), 1);
+        let lifted = refresh(now + 1, &|_, _, _| CliProbeResult::SignedOut);
+        assert_eq!(lifted[0].change, schedules::PauseChange::Lifted);
+        assert!(schedules::active_pauses(profile.path()).is_empty());
+        let next = schedules::dispatch_broker_routines(profile.path(), now + 900_000).unwrap();
+        assert_eq!(next.dispatches.len(), 1);
+        schedules::clear_runtime_state(profile.path());
     }
 
     #[test]

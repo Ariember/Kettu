@@ -371,10 +371,7 @@ pub(super) fn handle_create_opts(
         draft.get("projectPath").ok_or("invalid_request")?,
         &projects,
     )?;
-    let read_roots = match draft.get("readRoots") {
-        None => Vec::new(),
-        Some(v) => parse_read_roots_field(v)?,
-    };
+    check_read_roots(draft.get("readRoots"))?;
     let bot_id = match draft.get("botId") {
         None => None,
         Some(v) => parse_bot_id_field(v)?,
@@ -436,12 +433,6 @@ pub(super) fn handle_create_opts(
             .as_ref()
             .map_or(Value::Null, |p| Value::String(p.clone())),
     );
-    if !read_roots.is_empty() {
-        raw.insert(
-            "readRoots".into(),
-            Value::Array(read_roots.iter().cloned().map(Value::String).collect()),
-        );
-    }
     if let Some(ref bid) = bot_id {
         raw.insert("botId".into(), Value::String(bid.clone()));
         if inherit_bot_agent {
@@ -480,7 +471,7 @@ pub(super) fn handle_create_opts(
         prompt,
         agent_id,
         project_path,
-        read_roots,
+        read_roots: Vec::new(),
         bot_id: bot_id.clone(),
         inherit_bot_agent: inherit_bot_agent && bot_id.is_some(),
         options_count: options.len(),
@@ -652,10 +643,7 @@ pub(super) fn apply_routine_changes_opts(
         None => None,
         Some(v) => Some(parse_project_path_field(v, &projects)?),
     };
-    let new_read_roots = match changes.get("readRoots") {
-        None => None,
-        Some(v) => Some(parse_read_roots_field(v)?),
-    };
+    check_read_roots(changes.get("readRoots"))?;
     let new_bot_id = match changes.get("botId") {
         None => None,
         Some(v) => Some(parse_bot_id_field(v)?),
@@ -709,6 +697,12 @@ pub(super) fn apply_routine_changes_opts(
     };
 
     let prev = &routines[idx];
+    if !prev.read_roots.is_empty()
+        && !changes.contains_key("readRoots")
+        && !(new_enabled == Some(false) && changes.len() == 1)
+    {
+        return Err("operation_restricted");
+    }
     let effective_enabled = new_enabled.unwrap_or(prev.enabled);
     let turned_on = new_enabled == Some(true) && !prev.enabled;
     let effective_schedule = new_schedule.as_ref().unwrap_or(&prev.schedule);
@@ -760,16 +754,9 @@ pub(super) fn apply_routine_changes_opts(
                 .map_or(Value::Null, |p| Value::String(p.clone())),
         );
     }
-    if let Some(ref roots) = new_read_roots {
-        next.read_roots = roots.clone();
-        if roots.is_empty() {
-            next.raw.remove("readRoots");
-        } else {
-            next.raw.insert(
-                "readRoots".into(),
-                Value::Array(roots.iter().cloned().map(Value::String).collect()),
-            );
-        }
+    if changes.contains_key("readRoots") {
+        next.read_roots.clear();
+        next.raw.remove("readRoots");
     }
     if let Some(ref bid_opt) = new_bot_id {
         let prev_bot = next.bot_id.clone();
@@ -1551,6 +1538,52 @@ pub(super) fn load_routines_file(profile: &Path) -> Result<Vec<StoredRoutine>, &
     let mut out = Vec::with_capacity(arr.len());
     for raw_item in arr {
         out.push(parse_stored_routine(raw_item).ok_or("request_failed")?);
+    }
+
+    // The cursor and the run live in different stores. A crash between the
+    // atomic JSON replacement and SQLite commit leaves an unconfirmed claim.
+    // Resolve it on read, folding the result into the next normal file save.
+    if out.iter().any(|r| r.raw.contains_key("pendingRun")) {
+        let db = open_threads_readonly(profile)?;
+        let mut lookup = if let Some(conn) = db.as_ref()
+            && sqlite_table_exists(conn, "routine_runs")?
+        {
+            Some(
+                conn.prepare("SELECT routine_id FROM routine_runs WHERE run_id = ?1")
+                    .map_err(|_| "request_failed")?,
+            )
+        } else {
+            None
+        };
+        for routine in &mut out {
+            let Some(pending) = routine.raw.remove("pendingRun") else {
+                continue;
+            };
+            let id = parse_entry_id(&pending["id"]).map_err(|_| "request_failed")?;
+            let at = pending["at"]
+                .as_i64()
+                .filter(|at| (0..=routine.checked_through).contains(at))
+                .ok_or("request_failed")?;
+            if !matches!(routine.schedule, ParsedSchedule::Once { .. }) || routine.waiting.is_some()
+            {
+                return Err("request_failed");
+            }
+            if let Some(query) = lookup.as_mut()
+                && let Some(owner) = query
+                    .query_row([id], |row| row.get::<_, String>(0))
+                    .optional()
+                    .map_err(|_| "request_failed")?
+            {
+                if owner != routine.id {
+                    return Err("request_failed");
+                }
+                continue;
+            }
+            routine.waiting = Some(("storage".into(), at));
+            routine
+                .raw
+                .insert("waiting".into(), json!({"for": "storage", "at": at}));
+        }
     }
     Ok(out)
 }
@@ -2404,19 +2437,6 @@ fn normalize_path_key(p: &str) -> String {
     }
 }
 
-fn is_absolute_path_str(p: &str) -> bool {
-    let path = Path::new(p);
-    if path.is_absolute() {
-        return true;
-    }
-    // Also recognize POSIX absolute paths on Windows tests and vice versa if needed.
-    p.starts_with('/')
-        || (p.len() >= 3
-            && p.as_bytes()[0].is_ascii_alphabetic()
-            && p.as_bytes()[1] == b':'
-            && matches!(p.as_bytes()[2], b'\\' | b'/'))
-}
-
 fn parse_project_path_field(
     v: &Value,
     projects: &[WireProject],
@@ -2442,32 +2462,15 @@ fn parse_project_path_field(
     Ok(Some(matched.path.clone()))
 }
 
-fn parse_read_roots_field(v: &Value) -> Result<Vec<String>, &'static str> {
-    let arr = v.as_array().ok_or("invalid_request")?;
-    if arr.len() > ROUTINE_READ_ROOTS_LIMIT {
-        return Err("invalid_request");
+// The native runner cannot enforce read-only grants outside the project.
+// Existing grants can still be removed from a saved routine.
+fn check_read_roots(value: Option<&Value>) -> Result<(), &'static str> {
+    match value {
+        None => Ok(()),
+        Some(Value::Array(roots)) if roots.is_empty() => Ok(()),
+        Some(Value::Array(_)) => Err("operation_restricted"),
+        _ => Err("invalid_request"),
     }
-    let mut seen = HashSet::new();
-    let mut out = Vec::with_capacity(arr.len());
-    for item in arr {
-        let s = item.as_str().ok_or("invalid_request")?;
-        let trimmed = s.trim();
-        if trimmed.is_empty()
-            || utf16_len(s) > ROUTINE_PATH_CHARS
-            || has_control_chars(s)
-            || !is_absolute_path_str(trimmed)
-        {
-            return Err("invalid_request");
-        }
-        if !fs::metadata(trimmed).is_ok_and(|m| m.is_dir()) {
-            return Err("invalid_path");
-        }
-        let key = normalize_path_key(trimmed);
-        if seen.insert(key) {
-            out.push(trimmed.to_owned());
-        }
-    }
-    Ok(out)
 }
 
 fn parse_bot_id_field(v: &Value) -> Result<Option<String>, &'static str> {

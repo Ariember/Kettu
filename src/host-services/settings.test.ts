@@ -7623,6 +7623,22 @@ describe('general.replyCards', () => {
 })
 
 describe('SettingsStore external edit detection and field-level merge (#12310)', () => {
+  it('keeps the merge base when a local edit arrives during a reload', async () => {
+    await save({ version: 1, appearance: { textSize: 13 } })
+    // Enter the read immediately, as with a caller that already owns the file lock.
+    const store = await SettingsStore.load(dir, { locked: true })
+    await store.flush()
+    await save({ ...store.get(), appearance: { ...store.get().appearance, textSize: 16 } })
+    const reload = store.syncFromDisk()
+    store.update({ remote: { name: 'Studio' } })
+    await expect(reload).resolves.toBe(false)
+    await store.flush()
+
+    const merged = { appearance: { textSize: 16 }, remote: { name: 'Studio' } }
+    expect(store.get()).toMatchObject(merged)
+    expect(JSON.parse(await readFile(join(dir, 'settings.json'), 'utf8'))).toMatchObject(merged)
+  })
+
   it('merges only modified fields onto externally edited settings.json and refreshes in-memory state', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'kettu-settings-ext-merge-'))
     const filePath = join(dir, 'settings.json')

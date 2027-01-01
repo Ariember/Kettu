@@ -372,22 +372,13 @@ pub fn dispatch_broker_routines(
     profile: &Path,
     now: i64,
 ) -> Result<DispatchTickResult, &'static str> {
-    dispatch_tick(profile, now, &TzResolver::local(), true)
+    dispatch_due_routines(profile, now)
 }
 
 pub(crate) fn dispatch_due_routines_with_tz(
     profile: &Path,
     now: i64,
     tz: &TzResolver,
-) -> Result<DispatchTickResult, &'static str> {
-    dispatch_tick(profile, now, tz, true)
-}
-
-fn dispatch_tick(
-    profile: &Path,
-    now: i64,
-    tz: &TzResolver,
-    can_initialize: bool,
 ) -> Result<DispatchTickResult, &'static str> {
     let mut routines = load_routines_file(profile)?;
     let cached_limits = CachedLimitsContext::load(profile)?;
@@ -442,9 +433,7 @@ fn dispatch_tick(
     }
 
     // Initialize only after a scheduled write is due and all input was validated.
-    if can_initialize {
-        crate::desktop::threads::create_if_missing(profile)?;
-    }
+    crate::desktop::threads::create_if_missing(profile)?;
     let mut db = open_threads_for_runs_write(profile)?;
     let conn = db
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -547,12 +536,6 @@ fn dispatch_tick(
             continue;
         }
 
-        // Persist updated routines.json before returning any execution dispatch so a crash
-        // never re-runs the same occurrence.
-        if routines_dirty {
-            save_routines_file(profile, &routines)?;
-            routines_dirty = false;
-        }
         launch_run(
             profile,
             &conn,
@@ -561,8 +544,6 @@ fn dispatch_tick(
             trigger,
             Some(span.first.at),
             span.count as i64,
-            false,
-            &mut routines_dirty,
             &mut affected_routines,
             &mut out,
             now,
@@ -905,6 +886,9 @@ pub fn check_standalone_delivery(profile: &Path, data: &Value) -> Result<(), &'s
     let id = run_now_id(data.as_object().ok_or("invalid_request")?)?;
     let routines = load_routines_file(profile)?;
     let routine = routines.iter().find(|r| r.id == id).ok_or("not_found")?;
+    if !routine.read_roots.is_empty() {
+        return Err("operation_restricted");
+    }
     if routine.raw.get("deliverTo").is_some_and(|v| !v.is_null()) {
         return Err(if Destination::read(routine).is_some() {
             "unsupported_op"
@@ -944,27 +928,7 @@ pub(crate) fn run_now_with_tz(
         return Err("busy");
     }
 
-    // Claim any owed one-time wait on disk BEFORE persisting the starting run or emitting StartRun.
-    let working = active_runs.iter().filter(|r| r.is_working()).count();
-    let mut took_owed = false;
-    if working < WORKING_RUNS && routines[idx].waiting.is_some() {
-        let saved_wait = routines[idx].waiting.clone();
-        routines[idx].waiting = None;
-        routines[idx].raw.remove("waiting");
-        if let Err(err) = save_routines_file(profile, &routines) {
-            if let Some((reason, at)) = saved_wait {
-                routines[idx].waiting = Some((reason.clone(), at));
-                routines[idx]
-                    .raw
-                    .insert("waiting".into(), json!({ "for": reason, "at": at }));
-            }
-            return Err(err);
-        }
-        took_owed = true;
-    }
-
     let mut tick = DispatchTickResult::default();
-    let mut routines_dirty = false;
     let mut affected = HashSet::new();
     let run = launch_run(
         profile,
@@ -974,22 +938,12 @@ pub(crate) fn run_now_with_tz(
         "manual",
         None,
         1,
-        false,
-        &mut routines_dirty,
         &mut affected,
         &mut tick,
         now,
     )?;
 
-    if took_owed {
-        with_runtime(profile, |rt| {
-            if let Some(meta) = rt.run_meta.get_mut(&run.id) {
-                meta.took_owed = true;
-            }
-        });
-    }
-
-    if routines_dirty {
+    if run.status == "starting" && claim_wait(profile, &mut routines[idx], &run) {
         save_routines_file(profile, &routines)?;
     }
 
@@ -2838,8 +2792,6 @@ fn launch_run(
     trigger: &str,
     scheduled_for: Option<i64>,
     count: i64,
-    take_owed_wait: bool,
-    routines_dirty: &mut bool,
     affected: &mut HashSet<String>,
     out: &mut DispatchTickResult,
     now: i64,
@@ -2847,14 +2799,6 @@ fn launch_run(
     let working = active_runs.iter().filter(|r| r.is_working()).count();
     let starting_now = working < WORKING_RUNS;
     let status = if starting_now { "starting" } else { "queued" };
-
-    let mut took_owed = false;
-    if starting_now && take_owed_wait && routine.waiting.is_some() {
-        routine.waiting = None;
-        routine.raw.remove("waiting");
-        *routines_dirty = true;
-        took_owed = true;
-    }
 
     let run = PersistedRun {
         id: new_run_id()?,
@@ -2878,6 +2822,14 @@ fn launch_run(
     };
 
     put_run(conn, &run)?;
+    if let Some(at) = scheduled_for
+        && matches!(routine.schedule, ParsedSchedule::Once { .. })
+        && routine.waiting.is_none()
+    {
+        routine
+            .raw
+            .insert("pendingRun".into(), json!({"id": run.id, "at": at}));
+    }
     out.claims.push(RoutineClaim {
         run_id: run.id.clone(),
         routine_id: run.routine_id.clone(),
@@ -2891,7 +2843,7 @@ fn launch_run(
             ActiveRunMeta {
                 destination: Destination::read(routine),
                 schedule: routine.schedule.clone(),
-                took_owed,
+                took_owed: false,
                 bot_time_limit_minutes: None,
             },
         );
@@ -2985,77 +2937,62 @@ fn review_one_time_waits(
         if active_runs.iter().any(|r| r.routine_id == rid) {
             continue;
         }
-        let model = routine_model_of(&routines[idx], cached);
-        let paused = !bypasses_official_limits(
-            &routines[idx].agent_id,
-            model.as_deref(),
-            &cached.official_disabled,
-        ) && with_runtime(profile, |rt| {
-            rt.pauses
-                .contains_key(&(routines[idx].agent_id.clone(), model.clone()))
-        });
-        if paused {
+        if check_or_begin_plan_pause(
+            profile,
+            routines,
+            idx,
+            cached,
+            conn,
+            active_runs,
+            routines_dirty,
+            affected,
+            out,
+            now,
+            tz,
+        )? {
             continue;
         }
-        // Only claim `waiting` on disk when a working slot is free (or queue it while keeping wait
-        // until it actually transitions to `starting`).
-        let working = active_runs.iter().filter(|r| r.is_working()).count();
-        if working < WORKING_RUNS {
-            let saved_wait = routines[idx].waiting.clone();
-            routines[idx].waiting = None;
-            routines[idx].raw.remove("waiting");
-            if let Err(err) = save_routines_file(profile, routines) {
-                // Restore waiting in memory if disk save failed; never dispatch unwritten wait!
-                if let Some((reason, at)) = saved_wait {
-                    routines[idx].waiting = Some((reason.clone(), at));
-                    routines[idx]
-                        .raw
-                        .insert("waiting".into(), json!({ "for": reason, "at": at }));
-                }
-                return Err(err);
-            }
-            *routines_dirty = false;
-            let _ = launch_run(
-                profile,
-                conn,
-                &mut routines[idx],
-                active_runs,
-                "catch-up",
-                Some(wait_at),
-                1,
-                false,
-                routines_dirty,
-                affected,
-                out,
-                now,
-            )?;
-            // Mark took_owed on the newly launched run so finishing disables the once routine.
-            if let Some(last) = active_runs.last() {
-                with_runtime(profile, |rt| {
-                    if let Some(meta) = rt.run_meta.get_mut(&last.id) {
-                        meta.took_owed = true;
-                    }
-                });
-            }
-        } else {
-            let _ = tz;
-            let _ = launch_run(
-                profile,
-                conn,
-                &mut routines[idx],
-                active_runs,
-                "catch-up",
-                Some(wait_at),
-                1,
-                false,
-                routines_dirty,
-                affected,
-                out,
-                now,
-            )?;
+        let run = launch_run(
+            profile,
+            conn,
+            &mut routines[idx],
+            active_runs,
+            "catch-up",
+            Some(wait_at),
+            1,
+            affected,
+            out,
+            now,
+        )?;
+        if run.status == "starting" && claim_wait(profile, &mut routines[idx], &run) {
+            *routines_dirty = true;
         }
     }
     Ok(())
+}
+
+// Leave a queued wait intact until the run actually takes a working slot.
+fn claim_wait(profile: &Path, routine: &mut StoredRoutine, run: &PersistedRun) -> bool {
+    let Some((_, at)) = routine.waiting.take() else {
+        return false;
+    };
+    routine.raw.remove("waiting");
+    routine
+        .raw
+        .insert("pendingRun".into(), json!({"id": run.id, "at": at}));
+    with_runtime(profile, |rt| {
+        let meta = rt
+            .run_meta
+            .entry(run.id.clone())
+            .or_insert_with(|| ActiveRunMeta {
+                destination: Destination::read(routine),
+                schedule: routine.schedule.clone(),
+                took_owed: false,
+                bot_time_limit_minutes: None,
+            });
+        meta.took_owed = true;
+    });
+    true
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3138,41 +3075,13 @@ fn promote_queued_runs(
             }
         }
 
-        // If this queued run belongs to a once routine with an owed wait, clear waiting on disk
-        // BEFORE promoting to `starting`.
-        if routines[r_idx].waiting.is_some() {
-            let saved_wait = routines[r_idx].waiting.clone();
-            routines[r_idx].waiting = None;
-            routines[r_idx].raw.remove("waiting");
-            if let Err(err) = save_routines_file(profile, routines) {
-                if let Some((reason, at)) = saved_wait {
-                    routines[r_idx].waiting = Some((reason.clone(), at));
-                    routines[r_idx]
-                        .raw
-                        .insert("waiting".into(), json!({ "for": reason, "at": at }));
-                }
-                return Err(err);
-            }
-            *routines_dirty = false;
-            let schedule_clone = routines[r_idx].schedule.clone();
-            with_runtime(profile, |rt| {
-                let meta = rt
-                    .run_meta
-                    .entry(active_runs[pos].id.clone())
-                    .or_insert_with(|| ActiveRunMeta {
-                        destination: None,
-                        schedule: schedule_clone,
-                        took_owed: false,
-                        bot_time_limit_minutes: None,
-                    });
-                meta.took_owed = true;
-            });
-        }
-
         active_runs[pos].status = "starting".to_owned();
         active_runs[pos].started_at = Some(now);
         active_runs[pos].working_ms = 0;
         put_run(conn, &active_runs[pos])?;
+        if claim_wait(profile, &mut routines[r_idx], &active_runs[pos]) {
+            *routines_dirty = true;
+        }
         affected.insert(rid);
         if let Some(proj) = project_run(&active_runs[pos].to_value(), None) {
             out.notifications

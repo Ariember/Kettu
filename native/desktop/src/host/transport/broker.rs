@@ -237,6 +237,8 @@ struct Local {
     listener_status: Option<kettu_host_core::desktop::market::MarketListenerStatus>,
     mcp_login: mcp_oauth::Manager,
     mcp_workers: usize,
+    usage_worker: Option<Sender<services::UsageJob>>,
+    usage_pending: usize,
     ssh: Ssh,
     ssh_check: Option<remote::Check>,
     hosts: Option<remote::Hosts>,
@@ -332,6 +334,8 @@ impl Local {
             listener_status: None,
             mcp_login: Default::default(),
             mcp_workers: 0,
+            usage_worker: None,
+            usage_pending: 0,
             ssh: Ssh::default(),
             ssh_check: None,
             hosts: None,
@@ -424,6 +428,12 @@ impl Local {
                     return Ok(vec![]);
                 }
                 let started = match *service {
+                    "usage"
+                        if data["action"] == "refreshExternalQuotas"
+                            || (data["action"] == "limits" && data["refresh"] == true) =>
+                    {
+                        Some(self.start_usage_refresh(path, id, *token, data))
+                    }
                     "market"
                         if data["action"].as_str().is_some_and(|a| {
                             mcp_oauth::needs_worker(a)
@@ -645,6 +655,7 @@ enum Next {
     Preview(linkpreview::Completion),
     McpLogin(Box<mcp_oauth::Progress>),
     McpWorker(usize, u32, Box<ResultOf<services::McpCompletion>>),
+    Usage(usize, u32, ResultOf<usage::Refresh>),
     Scan(usize, u32, ResultOf<Value>),
     AgentCheck((String, String), ResultOf<Value>),
     Tool(tools::Call),
@@ -971,6 +982,7 @@ fn serve_profile(
                         && !services.migration.busy()
                         && !services.insights.busy()
                         && services.linkpreview.pending == 0
+                        && services.usage_pending == 0
                         && !services.publishing.busy()
                         && !services.sidechat.busy()
                         && !services.webhooks.busy()
@@ -1084,6 +1096,37 @@ fn serve_profile(
                         }
                         Next::McpWorker(id, token, result) => {
                             services.finish_mcp_worker(path, id, token, *result, responses)?;
+                            continue;
+                        }
+                        Next::Usage(id, token, result) => {
+                            services.usage_pending -= 1;
+                            let frame =
+                                crate::host::services::Frame::local(id, "usage", token, || {
+                                    let result = result?.apply(path, now_ms(), |tick| {
+                                        services::notify(
+                                            responses,
+                                            "routines",
+                                            tick.notifications,
+                                        )?;
+                                        services.routine_commands(
+                                            path,
+                                            &mut resume,
+                                            &mut workspace,
+                                            responses,
+                                            tick.host_commands,
+                                        )
+                                    });
+                                    services.reschedule(path);
+                                    result
+                                })
+                                .ok_or("invalid_request")?;
+                            emit(
+                                responses,
+                                Response {
+                                    v: VERSION,
+                                    update: Update::Service(frame),
+                                },
+                            )?;
                             continue;
                         }
                         Next::QueueExpiry(id, handle) => {

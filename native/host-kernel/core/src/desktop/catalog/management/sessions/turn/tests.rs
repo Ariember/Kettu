@@ -621,6 +621,43 @@ fn native_plan_is_persisted_and_cannot_have_two_current_steps() {
 }
 
 #[test]
+fn long_stream_flushes_only_new_bytes_at_a_fixed_clock() {
+    for [event, next] in [
+        [Event::Text, Event::Reasoning],
+        [Event::Reasoning, Event::Text],
+    ] {
+        let h = TurnHarness::new();
+        h.write_sessions(json!([h.user_row("s1", "codex", "")]));
+        let mut w = Writer::open(h.profile(), "s1").unwrap();
+        let now = 1_000;
+        w.start("Write", now).unwrap();
+        let version = w.thread_updated_at;
+        let prefix = "a".repeat(FLUSH_BYTES_THRESHOLD);
+        w.apply(&event(prefix.clone()), now).unwrap();
+        assert_eq!(w.thread_updated_at, version + 1);
+        for _ in 0..100 {
+            w.apply(&event("b".into()), now).unwrap();
+        }
+        assert_eq!(w.thread_updated_at, version + 1);
+        assert_eq!(h.db_entries("s1")[1].4["markdown"], prefix);
+        w.apply(&event("c".repeat(FLUSH_BYTES_THRESHOLD - 100)), now)
+            .unwrap();
+        assert_eq!(w.thread_updated_at, version + 2);
+        w.apply(&next("d".into()), now).unwrap();
+        assert_eq!(w.thread_updated_at, version + 2);
+        w.apply(&next("e".into()), now + FLUSH_INTERVAL_MS).unwrap();
+        assert_eq!(w.thread_updated_at, (now + FLUSH_INTERVAL_MS) as i64);
+        let entries = h.db_entries("s1");
+        assert_eq!(
+            entries[1].4["markdown"].as_str().unwrap().len(),
+            2 * FLUSH_BYTES_THRESHOLD
+        );
+        assert_eq!(entries[1].4["streaming"], false);
+        assert_eq!(entries[2].4["markdown"], "de");
+    }
+}
+
+#[test]
 fn full_turn_persists_coalesced_entries_permissions_usage_and_replays_via_history() {
     let h = TurnHarness::new();
     let _conn = h.init_threads_db(20);

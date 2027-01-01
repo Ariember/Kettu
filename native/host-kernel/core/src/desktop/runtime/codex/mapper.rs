@@ -741,7 +741,7 @@ fn file_edits(changes: &Value) -> Option<Vec<Value>> {
                 json!({"type":"diff","path":path,"oldText":diff,"newText":"","deleted":true}),
             ),
             "update" if kind["move_path"].is_null() && kind["movePath"].is_null() => {
-                let mut lines = diff.lines().peekable();
+                let mut lines = diff.split_terminator('\n').peekable();
                 let mut hunks = Vec::new();
                 while let Some(header) = lines.next() {
                     let Some(rest) = header.strip_prefix("@@ -") else {
@@ -751,28 +751,51 @@ fn file_edits(changes: &Value) -> Option<Vec<Value>> {
                     let (after, _) = rest.split_once(" @@")?;
                     let (old_start, old_count) = range(before)?;
                     let (new_start, new_count) = range(after)?;
-                    let mut old = Vec::new();
-                    let mut new = Vec::new();
+                    let mut old = String::new();
+                    let mut new = String::new();
+                    let mut at_end = false;
                     while let Some(&line) = lines.peek() {
                         if line.starts_with("@@") {
                             break;
                         }
                         lines.next();
-                        match line.as_bytes().first() {
-                            Some(b'-') => old.push(&line[1..]),
-                            Some(b'+') => new.push(&line[1..]),
-                            Some(b' ') => {
-                                old.push(&line[1..]);
-                                new.push(&line[1..]);
+                        let missing = lines
+                            .next_if(|next| {
+                                next.trim_end_matches('\r') == "\\ No newline at end of file"
+                            })
+                            .is_some();
+                        at_end |= missing;
+                        let append = |side: &mut String| -> Option<()> {
+                            if !side.is_empty() && !side.ends_with('\n') {
+                                return None;
                             }
-                            Some(b'\\') => {}
+                            if missing {
+                                let body = &line[1..];
+                                side.push_str(body.strip_suffix('\r').unwrap_or(body));
+                            } else {
+                                side.push_str(&line[1..]);
+                                side.push('\n');
+                            }
+                            Some(())
+                        };
+                        match line.as_bytes().first() {
+                            Some(b'-') => append(&mut old)?,
+                            Some(b'+') => append(&mut new)?,
+                            Some(b' ') => {
+                                append(&mut old)?;
+                                append(&mut new)?;
+                            }
                             _ => return None,
                         }
                     }
-                    if old.len() != old_count || new.len() != new_count || hunks.len() >= 500 {
+                    if old.lines().count() != old_count
+                        || new.lines().count() != new_count
+                        || hunks.len() >= 500
+                        || (at_end && lines.peek().is_some())
+                    {
                         return None;
                     }
-                    hunks.push(json!({"oldText":old.join("\n"),"newText":new.join("\n"),
+                    hunks.push(json!({"oldText":old,"newText":new,"atEnd":at_end,
                         "oldStart":old_start,"newStart":new_start,"oldCount":old_count,"newCount":new_count}));
                 }
                 if hunks.is_empty() {
@@ -907,4 +930,113 @@ fn cut_tail_utf8(text: &str, max_bytes: usize) -> String {
         start += 1;
     }
     text[start..].to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::desktop::{
+        catalog::management::turn::{Writer, edits::undo::Previews},
+        history,
+        runtime::Outcome,
+    };
+    use std::fs;
+
+    #[test]
+    fn codex_undo_restores_exact_final_newline_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path();
+        let project = profile.join("repo");
+        let state = profile.join("state");
+        fs::create_dir(&project).unwrap();
+        fs::create_dir(&state).unwrap();
+        fs::write(
+            state.join("projects.json"),
+            json!({"version":1, "projects":[{"name":"repo", "path":project,
+                "addedAt":10, "lastOpenedAt":10}]})
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            state.join("sessions.json"),
+            json!({"version":1, "sessions":[{"id":"s1", "agentId":"codex", "origin":"user",
+                "title":null,"parentId":null,"lastViewedAt":100,"branch":null,"description":null,
+                "projectPath":project, "createdAt":100, "updatedAt":100, "acpSessionId":""}]})
+            .to_string(),
+        )
+        .unwrap();
+        let cases = [
+            (
+                "old",
+                "new\n",
+                "@@ -1 +1 @@\n-old\n\\ No newline at end of file\n+new\n",
+            ),
+            (
+                "old\n",
+                "new",
+                "@@ -1 +1 @@\n-old\n+new\n\\ No newline at end of file\n",
+            ),
+            (
+                "old\r\n",
+                "new",
+                "@@ -1 +1 @@\n-old\r\n+new\n\\ No newline at end of file\n",
+            ),
+            (
+                "old\nlast",
+                "new\nlast",
+                "@@ -1,2 +1,2 @@\n-old\n+new\n last\n\\ No newline at end of file\n",
+            ),
+            (
+                "old\r\nlast",
+                "new\nlast\n",
+                "@@ -1,2 +1,2 @@\n-old\r\n-last\n\\ No newline at end of file\n+new\n+last\n",
+            ),
+            (
+                "one\n\nthree\n",
+                "one\nnew\nthree\n",
+                "@@ -2 +2 @@\n-\n+new\n",
+            ),
+        ];
+        let mut writer = Writer::open(profile, "s1").unwrap();
+        writer.start("edit files", 100).unwrap();
+        let mut changes = Vec::new();
+        for (i, (_, current, diff)) in cases.iter().enumerate() {
+            let path = format!("file{i}.txt");
+            fs::write(project.join(&path), current).unwrap();
+            changes.push(json!({"path":path, "kind":{"type":"update"}, "diff":diff}));
+        }
+        let events = Mapper::new().handle_notification(
+            "item/completed",
+            &json!({"item":{
+                "id":"edit", "type":"fileChange", "status":"completed", "changes":changes
+            }}),
+        );
+        for event in &events {
+            writer.apply(event, 101).unwrap();
+        }
+        let reply = writer.apply(&Event::Text("done".into()), 102).unwrap();
+        writer.finish(Ok(Outcome::Completed), 103).unwrap();
+        drop(writer);
+        let anchor = history::message_anchor("s1", reply[0]["id"].as_str().unwrap());
+        let mut previews = Previews::default();
+        let preview = previews
+            .service(
+                profile,
+                1,
+                "s1",
+                &json!({"action":"preview","anchor":anchor}),
+                104,
+            )
+            .unwrap();
+        assert_eq!(preview["canApply"], true, "{preview}");
+        let apply =
+            json!({"action":"apply","anchor":anchor,"confirmed":true,"handle":preview["handle"]});
+        previews.service(profile, 1, "s1", &apply, 105).unwrap();
+        for (i, (before, _, _)) in cases.iter().enumerate() {
+            assert_eq!(
+                fs::read(project.join(format!("file{i}.txt"))).unwrap(),
+                before.as_bytes()
+            );
+        }
+    }
 }

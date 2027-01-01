@@ -453,6 +453,61 @@ fn parse_request(data: &Value) -> Result<ParsedServiceRequest, &'static str> {
 // Public service entrypoint
 // ---------------------------------------------------------------------------
 
+/// Only confirmed official readings belong to the scheduler. The displayed cards
+/// can also contain old snapshots and merged provider quotas.
+#[derive(Debug, PartialEq)]
+pub struct Refresh {
+    pub response: Value,
+    readings: Vec<(String, Vec<super::super::schedules::PlanLimit>)>,
+}
+
+impl Refresh {
+    /// Run on the profile owner so a lifted pause can launch waiting work.
+    pub fn apply(
+        self,
+        profile: &Path,
+        now: i64,
+        mut dispatch: impl FnMut(
+            super::super::schedules::DispatchTickResult,
+        ) -> Result<(), &'static str>,
+    ) -> Result<Value, &'static str> {
+        for (agent, limits) in self.readings {
+            dispatch(super::super::schedules::update_agent_limits(
+                profile, &agent, limits, now,
+            )?)?;
+        }
+        Ok(self.response)
+    }
+}
+
+pub fn refresh(profile: &Path, raw: &Value, data: &Value) -> Result<Refresh, &'static str> {
+    refresh_request(profile, raw, parse_request(data)?, now_ms()?)
+}
+
+fn refresh_request(
+    profile: &Path,
+    raw: &Value,
+    request: ParsedServiceRequest,
+    now: i64,
+) -> Result<Refresh, &'static str> {
+    match request {
+        ParsedServiceRequest::RefreshLimits { agent_id } => {
+            live::handle_refresh_limits(profile, raw, agent_id.as_deref(), now)
+        }
+        ParsedServiceRequest::RefreshExternalQuotas { source_key, force } => Ok(Refresh {
+            response: live::handle_refresh_external_quotas(
+                profile,
+                raw,
+                source_key.as_deref(),
+                force,
+                now,
+            )?,
+            readings: Vec::new(),
+        }),
+        _ => Err("invalid_request"),
+    }
+}
+
 pub(super) fn service(profile: &Path, raw: &Value, data: &Value) -> Result<Value, &'static str> {
     service_with(profile, raw, data, now_ms()?, &local_offset)
 }
@@ -489,11 +544,9 @@ where
                 "quotaPrefs": prefs,
             }))
         }
-        ParsedServiceRequest::RefreshLimits { agent_id } => {
-            live::handle_refresh_limits(profile, raw, agent_id.as_deref(), now)
-        }
-        ParsedServiceRequest::RefreshExternalQuotas { source_key, force } => {
-            live::handle_refresh_external_quotas(profile, raw, source_key.as_deref(), force, now)
+        request @ (ParsedServiceRequest::RefreshLimits { .. }
+        | ParsedServiceRequest::RefreshExternalQuotas { .. }) => {
+            Ok(refresh_request(profile, raw, request, now)?.response)
         }
         ParsedServiceRequest::CachedLimits(action) => {
             let parsed = parse_settings(raw)?;

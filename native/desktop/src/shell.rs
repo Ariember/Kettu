@@ -162,6 +162,7 @@ impl Render for Workbench {
                 self.ensure_live_tasks_loaded(cx);
             }
             self.sync_workspace_scope(window, cx);
+            self.resume_file_upload(cx);
             self.sync_linked_navigation(window, cx);
             self.ensure_session_browser_overview(cx);
             self.sync_session_browser_focus(cx);

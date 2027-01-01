@@ -481,9 +481,12 @@ impl Tab {
             let Ok(mut tab) = tab.lock() else { return };
             if sample.elapsed() >= Duration::from_millis(500) {
                 sample = Instant::now();
-                #[cfg(windows)]
+                #[cfg(any(windows, unix))]
                 {
+                    #[cfg(windows)]
                     let busy = tab.pty.has_children();
+                    #[cfg(unix)]
+                    let busy = tab.pty.has_foreground_job();
                     if busy != tab.busy {
                         tab.busy = busy;
                         tab.schedule();

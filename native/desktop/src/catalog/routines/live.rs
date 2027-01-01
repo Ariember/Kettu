@@ -12,9 +12,9 @@ use crate::host::live::{Availability, mark};
 use crate::routines_live::{
     ConfirmAction, EVERY_MINUTE_CHOICES, KEPT_SESSION_CHOICES, LiveDraft, LiveView, RoutineRunLink,
     TIME_LIMIT_CHOICES, WireRoutine, WireRun, cron_field_tokens, format_duration_ms,
-    format_every_minutes, format_timestamp_short, now_ms, preview_next_runs, safe_error_label,
+    format_every_minutes, format_timestamp_short, now_ms, safe_error_label,
 };
-use crate::ui::{SCROLLBAR_WIDTH, Theme, col, icon, row, scrollbar};
+use crate::ui::{SCROLLBAR_WIDTH, Theme, col, icon, row, scrollbar, test_target};
 
 use super::card::{self, Action};
 use super::{css_px, example_columns, section_block, setting_row};
@@ -1665,7 +1665,7 @@ impl Workbench {
     }
 
     fn render_live_routine_fields(
-        &self,
+        &mut self,
         draft: &LiveDraft,
         existing: Option<&WireRoutine>,
         is_new: bool,
@@ -2017,10 +2017,14 @@ impl Workbench {
             ))
             .child(setting_row(
                 t.tr("Extra read-only folders", "额外只读目录"),
-                t.tr(
-                    "Additional local folders this routine may read and search outside the project.",
-                    "允许定时任务在项目目录外只读和搜索的额外本地目录。",
-                ),
+                if self.native_host() {
+                    t.tr("This host does not support extra read-only folders.", "当前主机不支持额外只读目录。")
+                } else {
+                    t.tr(
+                        "Additional local folders this routine may read and search outside the project.",
+                        "允许定时任务在项目目录外只读和搜索的额外本地目录。",
+                    )
+                },
                 col()
                     .gap(px(6.))
                     .items_end()
@@ -2046,7 +2050,7 @@ impl Workbench {
                                     .child(icon("Folder01Icon", 12., t.c("text-tertiary")))
                                     .child(label)
                                     .child(
-                                        row()
+                                        test_target(row(), &format!("live-rt-root-rm-{ri}"))
                                             .id(("live-rt-root-rm", ri))
                                             .size(px(16.))
                                             .justify_center()
@@ -2056,6 +2060,7 @@ impl Workbench {
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 if ri < this.live_routines.draft.read_roots.len() {
                                                     this.live_routines.draft.read_roots.remove(ri);
+                                                    this.live_routines.validation_error = None;
                                                     cx.notify();
                                                 }
                                             }))
@@ -2064,7 +2069,7 @@ impl Workbench {
                             }),
                         ))
                     })
-                    .child(
+                    .when(!self.native_host(), |el| el.child(
                         button_base(
                             "live-rt-add-root",
                             t.tr("Add folder", "添加目录"),
@@ -2076,7 +2081,7 @@ impl Workbench {
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.prompt_add_live_routine_read_root(cx);
                         })),
-                    ),
+                    )),
                 t,
             ))
             .child({
@@ -2335,7 +2340,10 @@ impl Workbench {
             .child(section_block(t.tr("Task", "任务"), None, task_card, t))
             .child(section_block(
                 t.tr("Schedule", "计划"),
-                Some(t.tr("In your local time", "按本地时间")),
+                Some(t.tr(
+                    "Upcoming runs use your local time",
+                    "后续运行时间按本地时区显示",
+                )),
                 schedule_card,
                 t,
             ))
@@ -2351,7 +2359,11 @@ impl Workbench {
             .child(section_block(t.tr("Limits", "限制"), None, limits_card, t))
     }
 
-    fn render_live_schedule_card(&self, draft: &LiveDraft, cx: &mut gpui::Context<Self>) -> Div {
+    fn render_live_schedule_card(
+        &mut self,
+        draft: &LiveDraft,
+        cx: &mut gpui::Context<Self>,
+    ) -> Div {
         let t = self.theme;
         let time_inp = self
             .live_routines
@@ -2612,8 +2624,8 @@ impl Workbench {
                                 .text_size(px(11.5))
                                 .text_color(t.c("text-tertiary"))
                                 .child(t.tr(
-                                    "Five fields in local time (at least 5 minutes apart): * any · a-b range · a,b list · */n step",
-                                    "五个字段（本地时间，间隔不少于 5 分钟）：* 任意 · a-b 范围 · a,b 列表 · */n 步长",
+                                    "Five fields (at least 5 minutes apart): * any · a-b range · a,b list · */n step",
+                                    "五个字段（间隔不少于 5 分钟）：* 任意 · a-b 范围 · a,b 列表 · */n 步长",
                                 )),
                         ),
                 );
@@ -2622,15 +2634,19 @@ impl Workbench {
 
         let now_val = now_ms();
         let sched_result = draft.build_schedule(now_val);
-        let upcoming = preview_next_runs(draft, now_val);
-        let tz_note = if self.live_routines.time_zone.is_empty() {
+        let upcoming = sched_result
+            .as_ref()
+            .ok()
+            .and_then(|s| self.schedule_preview(s.clone(), now_val, cx));
+        let zone = sched_result
+            .as_ref()
+            .ok()
+            .and_then(|s| s.time_zone())
+            .unwrap_or(&self.live_routines.time_zone);
+        let tz_note = if zone.is_empty() {
             t.tr("Current schedule", "当前计划摘要").to_owned()
         } else {
-            format!(
-                "{} ({})",
-                t.tr("Current schedule", "当前计划摘要"),
-                self.live_routines.time_zone
-            )
+            format!("{} ({})", t.tr("Current schedule", "当前计划摘要"), zone)
         };
         let mut footer = col()
             .w_full()
@@ -2667,7 +2683,9 @@ impl Workbench {
                             .child(draft.preview_schedule_text(t)),
                     ),
             );
-        if !upcoming.is_empty() {
+        if let Some(Ok(upcoming)) = &upcoming
+            && !upcoming.is_empty()
+        {
             let formatted: Vec<String> = upcoming
                 .iter()
                 .map(|&ts| format_timestamp_short(ts, t))
@@ -2690,6 +2708,18 @@ impl Workbench {
                             .text_color(t.c("text-secondary"))
                             .child(formatted.join(" · ")),
                     ),
+            );
+        } else if sched_result.is_ok() {
+            let label = match upcoming {
+                None => t.tr("Calculating next runs…", "正在计算后续运行时间…"),
+                Some(Err(_)) => t.tr("Could not preview this schedule.", "无法预览该计划。"),
+                Some(Ok(_)) => t.tr("No upcoming runs.", "没有后续运行。"),
+            };
+            footer = footer.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(t.c("text-secondary"))
+                    .child(label),
             );
         }
         card.child(footer)

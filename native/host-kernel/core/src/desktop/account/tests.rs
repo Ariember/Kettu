@@ -556,7 +556,7 @@ fn sync_status_and_offline_configure_lifecycle() {
         "terminal": false,
         "autoTrustHandoff": true,
         "executableGate": false,
-        "collections": { "themes": true },
+        "collections": { "skills": true },
     });
     assert_eq!(
         service_with_cipher(
@@ -576,6 +576,8 @@ fn sync_status_and_offline_configure_lifecycle() {
     // Enabling sync requires async cloud worker BEFORE writing desktop-preferences.json.
     let mut prefs_enable = prefs_offline.clone();
     prefs_enable["enabled"] = json!(true);
+    // The native cloud worker can sync settings and client preferences only.
+    prefs_enable["collections"] = json!({});
     assert_eq!(
         service_with_cipher(
             &profile,
@@ -608,7 +610,7 @@ fn sync_status_and_offline_configure_lifecycle() {
     assert_eq!(updated["revision"], json!(rev + 1));
     assert_eq!(updated["state"], json!("ready"));
     assert_eq!(updated["preferences"]["layout"], json!(true));
-    assert_eq!(updated["preferences"]["collections"]["themes"], json!(true));
+    assert_eq!(updated["preferences"]["collections"]["skills"], json!(true));
     assert!(data_dir.join("desktop-preferences.json").is_file());
 
     // Re-reading syncStatus reflects persisted offline preferences.
@@ -620,7 +622,7 @@ fn sync_status_and_offline_configure_lifecycle() {
     )
     .unwrap();
     assert_eq!(reread["preferences"]["layout"], json!(true));
-    assert_eq!(reread["preferences"]["collections"]["themes"], json!(true));
+    assert_eq!(reread["preferences"]["collections"]["skills"], json!(true));
 
     // When persisted grant has `enabled: true`, syncStatus returns ready locally.
     save_local_grant(
@@ -761,7 +763,8 @@ fn sync_wire_validation_and_domain_error_guards() {
         json!({ "action": "syncStatus", "extra": true }),
         json!({ "action": "syncCreate", "confirmed": false, "revision": 1 }),
         json!({ "action": "syncCreate", "confirmed": true, "revision": -1 }),
-        json!({ "action": "syncEnableFresh", "confirmed": true, "revision": 1, "starter": { "settings": false, "clientPrefs": false, "themes": false } }),
+        json!({ "action": "syncEnableFresh", "confirmed": true, "revision": 1, "starter": { "settings": false, "clientPrefs": false } }),
+        json!({ "action": "syncEnableFresh", "confirmed": true, "revision": 1, "starter": { "settings": true, "clientPrefs": false, "themes": true } }),
         json!({ "action": "syncRollback", "confirmed": true, "revision": 1, "backup": 10 }),
         json!({ "action": "syncRollback", "confirmed": true, "revision": 1, "backup": 0, "extras": ["clientPrefs"] }),
         json!({ "action": "syncNow", "confirmed": true, "revision": 1, "extras": ["clientLocal"] }),
@@ -801,7 +804,7 @@ fn sync_wire_validation_and_domain_error_guards() {
         json!({ "action": "syncCreate", "confirmed": true, "revision": 1 }),
         json!({ "action": "syncCopy", "confirmed": true, "revision": 1 }),
         json!({ "action": "syncRestore", "confirmed": true, "revision": 1, "recoveryCode": "KTSK-1234" }),
-        json!({ "action": "syncEnableFresh", "confirmed": true, "revision": 1, "starter": { "settings": true, "clientPrefs": false, "themes": true } }),
+        json!({ "action": "syncEnableFresh", "confirmed": true, "revision": 1, "starter": { "settings": true, "clientPrefs": false } }),
         json!({ "action": "syncNow", "confirmed": true, "revision": 1, "extras": ["layout", "clientPrefs", "clientLocal"] }),
         json!({ "action": "syncRollback", "confirmed": true, "revision": 1, "backup": 0 }),
         json!({ "action": "syncHandoff", "confirmed": true, "revision": 1, "choice": "request", "index": 0 }),

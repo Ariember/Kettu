@@ -269,6 +269,7 @@ fn render_default_branch_guide(
     let remaining_steps = plan_default_branch_pr_steps(on_default, committable_count, needs_push);
     let needs_branch_step = remaining_steps.contains(&DefaultBranchPrStep::CreateBranch);
     let needs_commit_step = remaining_steps.contains(&DefaultBranchPrStep::Commit);
+    let ambiguous = needs_commit_step && repo.as_ref().is_some_and(|r| r.ambiguous_commit(None));
 
     let branch_val = guide
         .branch_input
@@ -301,6 +302,7 @@ fn render_default_branch_guide(
         PrBranchValidation::Ok | PrBranchValidation::Empty => None,
     };
     let guide_valid = !remaining_steps.is_empty()
+        && !ambiguous
         && branch_validation == PrBranchValidation::Ok
         && (!needs_commit_step || !commit_val.trim().is_empty())
         && repo.as_ref().is_none_or(|r| !r.blocked());
@@ -516,10 +518,10 @@ fn render_default_branch_guide(
                                 t.tr("AI write", "AI 生成")
                             },
                             false,
-                            writing || ai_busy,
+                            writing || ai_busy || ambiguous,
                             t,
                         )
-                        .when(!writing && !ai_busy, |d| {
+                        .when(!writing && !ai_busy && !ambiguous, |d| {
                             d.on_click(cx.listener(|this, _, _, cx| {
                                 this.live_git.request_pr_guide_commit_message();
                                 cx.notify();
@@ -547,7 +549,9 @@ fn render_default_branch_guide(
             );
     }
 
-    if guide.error.is_some() {
+    if ambiguous {
+        card = card.child(super::ambiguous_commit_hint(t));
+    } else if guide.error.is_some() {
         let failed_msg = match guide.failed_step {
             Some(DefaultBranchPrStep::CreateBranch) => t.tr(
                 "Could not create branch. Check the branch name or local changes and retry.",

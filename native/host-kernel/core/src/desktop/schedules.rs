@@ -47,6 +47,22 @@ pub use runs_db::{
 };
 pub use time_calc::{DstShift, Occurrences, ScheduledOccurrence};
 
+/// Resolve the editor preview with the same civil time and DST rules as dispatch.
+pub fn preview_next_runs(schedule: &Value, now: i64) -> Result<Vec<i64>, &'static str> {
+    let schedule = time_calc::parse_request_schedule(schedule)?;
+    let tz = time_calc::TzResolver::local();
+    let mut upcoming = Vec::with_capacity(3);
+    let mut after = now;
+    for _ in 0..3 {
+        let Some(at) = time_calc::next_run_after(&schedule, after, &tz)? else {
+            break;
+        };
+        upcoming.push(at);
+        after = at;
+    }
+    Ok(upcoming)
+}
+
 /// Dispatches a local desktop `"reminders"` or `"routines"` service request.
 ///
 /// - `sessions`: authorized `(real_session_id, handle)` pairs from the broker catalog.
@@ -1754,6 +1770,206 @@ mod tests {
             "updatedAt": checked_through,
             "checkedThrough": checked_through
         })
+    }
+
+    #[test]
+    fn failed_once_insert_and_commit_remain_due_until_a_run_is_confirmed() {
+        let p = TempProfile::new("once-recovery");
+        seed_native_profile(&p);
+        let id = "r-100000000004";
+        let routine = make_routine_entry(
+            id,
+            "Once",
+            "codex",
+            json!({"kind":"once","at":"2026-06-15T12:00","timeZone":"UTC"}),
+            NOW - MINUTE_MS,
+        );
+        let initial = json!({"version":1,"routines":[routine]});
+        p.write_json("state/routines.json", &initial);
+        let db = Connection::open(p.path().join("state/threads.db")).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER reject_run BEFORE INSERT ON routine_runs
+             BEGIN SELECT RAISE(ABORT, 'no insert'); END;",
+        )
+        .unwrap();
+        assert_eq!(
+            dispatch_broker_routines(p.path(), NOW),
+            Err("request_failed")
+        );
+        assert_eq!(p.read_json("state/routines.json"), initial);
+
+        // A deferred constraint lets the insert succeed and the JSON save complete,
+        // then rejects the SQLite commit, just like losing the transaction on restart.
+        db.execute_batch(
+            "DROP TRIGGER reject_run;
+             CREATE TABLE accepted(id INTEGER PRIMARY KEY);
+             CREATE TABLE pending(id INTEGER REFERENCES accepted DEFERRABLE INITIALLY DEFERRED);
+             CREATE TRIGGER reject_commit AFTER INSERT ON routine_runs
+             BEGIN INSERT INTO pending VALUES (1); END;",
+        )
+        .unwrap();
+        assert_eq!(
+            dispatch_broker_routines(p.path(), NOW),
+            Err("request_failed")
+        );
+        let disk = p.read_json("state/routines.json");
+        assert_eq!(disk["routines"][0]["checkedThrough"], NOW);
+        assert_eq!(disk["routines"][0]["pendingRun"]["at"], NOW);
+        assert!(runs_db::get_active_runs(&db).unwrap().is_empty());
+        db.execute_batch("DROP TRIGGER reject_commit;").unwrap();
+        drop(db);
+
+        clear_runtime_state(p.path());
+        let wake =
+            background::standalone_deadlines(p.path(), &json!({}), NOW + 1, false, false, None)
+                .unwrap();
+        assert!(wake.routines_due(NOW + 1));
+        assert!(
+            reconcile_startup(p.path(), NOW + 1)
+                .unwrap()
+                .settled_routine_ids
+                .is_empty()
+        );
+        let retry = dispatch_broker_routines(p.path(), NOW + 1).unwrap();
+        assert_eq!(retry.dispatches.len(), 1);
+        assert_eq!(retry.dispatches[0].scheduled_for, Some(NOW));
+        assert!(
+            dispatch_broker_routines(p.path(), NOW + 2)
+                .unwrap()
+                .claims
+                .is_empty()
+        );
+
+        clear_runtime_state(p.path());
+        let recovered = reconcile_startup(p.path(), NOW + 3).unwrap();
+        assert_eq!(recovered.interrupted_runs.len(), 1);
+        assert_eq!(recovered.interrupted_runs[0].id, retry.dispatches[0].run_id);
+        assert_eq!(recovered.settled_routine_ids, vec![id]);
+        assert!(
+            dispatch_broker_routines(p.path(), NOW + 4)
+                .unwrap()
+                .claims
+                .is_empty()
+        );
+        assert!(
+            p.read_json("state/routines.json")["routines"][0]
+                .get("pendingRun")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn standalone_one_time_pause_preserves_an_earlier_reminder_without_active_runs() {
+        let p = TempProfile::new("once-paused");
+        seed_native_profile(&p);
+        seed_sessions(&p);
+        let routine = make_routine_entry(
+            "r-100000000005",
+            "Once",
+            "codex",
+            json!({"kind":"once","at":"2026-06-15T12:00","timeZone":"UTC"}),
+            NOW - MINUTE_MS,
+        );
+        p.write_json(
+            "state/routines.json",
+            &json!({"version":1,"routines":[routine]}),
+        );
+        let remind_at = NOW + MINUTE_MS;
+        let reset_at = NOW + 30 * MINUTE_MS;
+        p.write_json(
+            "state/reminders.json",
+            &json!({"version":1,"reminders":[
+                {"id":"r-1","sessionId":"sess-1","status":"pending","at":remind_at,"setAt":NOW-1000}
+            ]}),
+        );
+        update_agent_limits(
+            p.path(),
+            "codex",
+            vec![PlanLimit {
+                window: "five_hour".into(),
+                label: "5-hour".into(),
+                used_percent: Some(95.0),
+                resets_at: Some(reset_at),
+                state: "warning".into(),
+                observed_at: NOW,
+                extra_usage: false,
+                models: Vec::new(),
+            }],
+            NOW,
+        )
+        .unwrap();
+        assert!(
+            dispatch_broker_routines(p.path(), NOW)
+                .unwrap()
+                .claims
+                .is_empty()
+        );
+        let inspect = |now| {
+            background::standalone_deadlines(p.path(), &json!({}), now, false, false, None).unwrap()
+        };
+        let deadlines = inspect(NOW);
+        assert_eq!(deadlines.next(), Some(remind_at));
+        assert!(!deadlines.routines_due(remind_at));
+        assert!(deadlines.routines_due(reset_at));
+        assert_eq!(due(p.path(), remind_at).unwrap().len(), 1);
+        assert_eq!(inspect(remind_at).next(), Some(reset_at));
+        assert_eq!(
+            dispatch_broker_routines(p.path(), reset_at)
+                .unwrap()
+                .dispatches
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn native_routines_reject_extra_read_roots_but_allow_removing_existing_ones() {
+        let p = TempProfile::new("read-roots");
+        seed_native_profile(&p);
+        let root = p.mkdir("extra");
+        let id = "r-100000000006";
+        let mut routine = make_routine_entry(
+            id,
+            "Once",
+            "codex",
+            json!({"kind":"once","at":"2026-06-15T12:30","timeZone":"UTC"}),
+            NOW - MINUTE_MS,
+        );
+        let initial = json!({"version":1, "routines":[routine]});
+        p.write_json("state/routines.json", &initial);
+        let apply = |action| {
+            dispatch::service_with_host_tz(p.path(), "routines", &action, &[], NOW, &utc_tz())
+        };
+        assert_eq!(
+            apply(json!({"action":"create","draft":{
+                "prompt":"Inspect", "agentId":"codex", "projectPath":null, "readRoots":[root],
+                "scope":{"level":"read","web":false}, "schedule":routine["trigger"]["schedule"],
+                "timeLimitMinutes":15,"keptRunSessions":10
+            }})),
+            Err("operation_restricted")
+        );
+        assert_eq!(
+            apply(json!({"action":"update","routineId":id,"changes":{"readRoots":[root]}})),
+            Err("operation_restricted")
+        );
+        assert_eq!(p.read_json("state/routines.json"), initial);
+
+        routine["readRoots"] = json!([root]);
+        p.write_json(
+            "state/routines.json",
+            &json!({"version":1,"routines":[routine]}),
+        );
+        assert_eq!(
+            apply(json!({"action":"update","routineId":id,"changes":{"prompt":"Inspect"}})),
+            Err("operation_restricted")
+        );
+        apply(json!({"action":"toggle","routineId":id,"enabled":false})).unwrap();
+        apply(json!({"action":"update","routineId":id,"changes":{"readRoots":[]}})).unwrap();
+        assert!(
+            p.read_json("state/routines.json")["routines"][0]
+                .get("readRoots")
+                .is_none()
+        );
     }
 
     #[test]

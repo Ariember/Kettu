@@ -222,6 +222,12 @@ jobs:
           node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile --ignore-scripts --prefer-offline
+      - name: Test native desktop host
+        working-directory: native/host-kernel
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: cargo test --locked -p kettu-host-core --features desktop --lib
       - run: pnpm test:gpui
         env:
           TEMP: ${{ runner.temp }}

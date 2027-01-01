@@ -395,6 +395,14 @@ impl Panel {
         self.project == workspace && self.draft == draft
     }
 
+    pub(crate) fn busy_on_quit(&self) -> bool {
+        self.creating()
+            || self
+                .tabs
+                .iter()
+                .any(|tab| tab.info.exit_code.is_none() && tab.info.busy)
+    }
+
     pub(crate) fn matches_binding(
         &self,
         workspace: &str,
@@ -1969,6 +1977,17 @@ mod tests {
             "lines":["你好"],"runs":[[0,0,6,1,-1,true]],"top":0,"base":0,
             "cursorX":4,"cursorY":0,"applicationCursor":false,"bracketedPaste":false
         })
+    }
+
+    #[test]
+    fn quiet_terminal_screen_updates_the_quit_guard_without_new_output() {
+        let mut panel = loaded();
+        for busy in [false, true, false] {
+            let mut frame = screen();
+            frame["busy"] = json!(busy);
+            assert!(panel.receive(0, Ok(frame)).is_some());
+            assert_eq!(panel.busy_on_quit(), busy);
+        }
     }
 
     #[test]

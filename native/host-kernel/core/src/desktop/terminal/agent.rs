@@ -276,6 +276,63 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn quiet_foreground_job_blocks_reuse_and_reports_busy_to_the_desktop() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, events) = mpsc::channel();
+        let manager = Mutex::new(Terminals::new(move |_, event| {
+            let _ = tx.send(event);
+        }));
+        let scope = Scope {
+            id: 1,
+            project: dir.path().to_string_lossy().to_string(),
+            base: dir.path().to_string_lossy().to_string(),
+            session: Some("quiet".into()),
+        };
+        let run = |name, args| {
+            Terminals::agent(
+                &manager,
+                &json!({"terminal":{"shellPath":"/bin/bash"}}),
+                &scope,
+                "codex",
+                name,
+                &args,
+                || false,
+            )
+        };
+        let first = run("terminal_run", json!({"command":"sleep 30"})).unwrap();
+        let id = &first["terminal"]["id"];
+        let await_busy = |busy| {
+            let until = Instant::now() + Duration::from_secs(6);
+            loop {
+                let event = events
+                    .recv_timeout(until.saturating_duration_since(Instant::now()))
+                    .unwrap();
+                if event["terminal"] == *id && event["action"] == "screen" && event["busy"] == busy
+                {
+                    assert!(event["exitCode"].is_null());
+                    break;
+                }
+            }
+        };
+        await_busy(true);
+        let wait = run("terminal_wait", json!({"terminalId":id})).unwrap();
+        assert_eq!(wait["reason"], "quiet");
+        assert_eq!(wait["terminal"]["busy"], true);
+        assert_eq!(
+            run(
+                "terminal_run",
+                json!({"command":"echo test","terminalId":id})
+            ),
+            Err("terminal_busy")
+        );
+        let second = run("terminal_run", json!({"command":"echo test"})).unwrap();
+        assert_eq!(second["reused"], false);
+        run("terminal_stop", json!({"terminalId":id})).unwrap();
+        await_busy(false);
+    }
+
+    #[test]
     fn agent_pty_roundtrip_enforces_owner_scope_and_user_control() {
         let dir = tempfile::tempdir().unwrap();
         let (tx, events) = mpsc::channel();

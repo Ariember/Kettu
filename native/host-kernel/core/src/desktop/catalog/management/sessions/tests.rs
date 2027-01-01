@@ -544,6 +544,84 @@ fn fork_slices_at_anchor_copies_blobs_remaps_ids_and_defers_upstream() {
 }
 
 #[test]
+fn inspect_delete_reports_queued_work_without_claiming_git_or_runtime_checks() {
+    let mut h = SessionHarness::new();
+    let mut row = user_row("root", "codex", &h.project_path(), "");
+    row["queue"] = json!([{"id":"q1","text":"pending"}]);
+    row["worktree"] = json!({
+        "path":h.dir.path().join("topic"), "branch":"feature",
+        "base":"main", "baseOid":"a".repeat(40)
+    });
+    h.write_sessions(json!([row]));
+    h.sessions = vec![("root".into(), "h-root".into())];
+    let inspected = h
+        .call(json!({"action":"inspectDelete","handles":["h-root"]}), 301)
+        .unwrap();
+    assert_eq!(inspected["runningWork"]["unverified"], true);
+    assert_eq!(
+        inspected["runningWork"]["items"],
+        json!([{"kind":"queued","count":1,"name":"Sample"}])
+    );
+    assert_eq!(inspected["worktrees"][0]["folderName"], "topic");
+    assert_eq!(inspected["worktrees"][0]["inspectFailed"], true);
+    assert_eq!(inspected["canDeleteAtOnce"], false);
+    assert_eq!(
+        h.call(json!({"action":"delete","handle":"h-root"}), 302),
+        Err("session_busy")
+    );
+}
+
+#[test]
+fn delete_session_preserves_index_history_and_draft_on_write_or_commit_failure() {
+    let mut h = SessionHarness::new();
+    h.write_sessions(json!([user_row("root", "codex", &h.project_path(), "")]));
+    h.sessions = vec![("root".into(), "h-root".into())];
+    let profile = h.dir.path().to_owned();
+    let index = Index::sessions(&profile).unwrap().value;
+    fs::write(
+        profile.join("composer-drafts.json"),
+        json!({"version":1,"sessions":{"root":{"draft":"unsent","stash":[],"updatedAt":200}}})
+            .to_string(),
+    )
+    .unwrap();
+    let conn = init_threads_db(&profile, THREAD_DB_SCHEMA_VERSION);
+    conn.execute_batch(
+        "INSERT INTO threads VALUES ('root', 'codex', '', '{}', 1, 200);
+         INSERT INTO entries VALUES ('root', 0, 0, 'e:1', 'user', '{}', NULL);",
+    )
+    .unwrap();
+    let request = json!({"action":"delete","handle":"h-root"});
+    for block in [
+        "BEGIN IMMEDIATE",
+        "CREATE TABLE held (sid TEXT REFERENCES threads(session_id) DEFERRABLE INITIALLY DEFERRED);
+         INSERT INTO held VALUES ('root');",
+    ] {
+        conn.execute_batch(block).unwrap();
+        assert_eq!(h.call(request.clone(), 301), Err(FAILED));
+        assert_eq!(Index::sessions(&profile).unwrap().value, index);
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM entries", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert!(crate::desktop::drafts::has_session_draft(&profile, "root").unwrap());
+        if !conn.is_autocommit() {
+            conn.execute_batch("ROLLBACK").unwrap();
+        }
+    }
+    conn.execute_batch("DROP TABLE held").unwrap();
+    let reply = h.call(request, 302).unwrap();
+    assert_eq!(reply["deleted"], json!(["root"]));
+    assert_ne!(reply["alreadyGone"], true);
+    assert_eq!(
+        conn.query_row("SELECT COUNT(*) FROM entries", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    assert!(!crate::desktop::drafts::has_session_draft(&profile, "root").unwrap());
+}
+
+#[test]
 fn inspect_delete_and_delete_cascade_clean_threads_blobs_drafts_and_refs() {
     let mut h = SessionHarness::new();
     let project_path = h.project_path();

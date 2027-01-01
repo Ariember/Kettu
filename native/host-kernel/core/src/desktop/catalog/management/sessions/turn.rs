@@ -788,15 +788,9 @@ impl Writer {
                 if let Some(closed) = self.close_thought(now) {
                     changed.push(closed);
                 }
-                let (pos, entry) = if let Some(agent) = self.open_agent.as_mut() {
-                    let current = agent
-                        .entry
-                        .get("markdown")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    let next = append_bounded(current, chunk, MAX_ENTRY_TEXT_BYTES);
-                    agent.entry["markdown"] = json!(next);
-                    (agent.pos, agent.entry.clone())
+                let (pos, entry, added) = if let Some(agent) = self.open_agent.as_mut() {
+                    let added = append_markdown(&mut agent.entry, chunk)?;
+                    (agent.pos, agent.entry.clone(), added)
                 } else {
                     let id = self.alloc_entry_id();
                     let pos = self.alloc_pos();
@@ -816,9 +810,9 @@ impl Writer {
                         pos,
                         entry: entry.clone(),
                     });
-                    (pos, entry)
+                    (pos, entry, body.len())
                 };
-                self.stage_entry(pos, entry.clone());
+                self.stage_bytes(pos, entry.clone(), added);
                 changed.push(entry);
                 self.maybe_flush(now)?;
                 Ok(changed)
@@ -831,15 +825,9 @@ impl Writer {
                 if let Some(closed) = self.close_agent() {
                     changed.push(closed);
                 }
-                let (pos, entry) = if let Some(thought) = self.open_thought.as_mut() {
-                    let current = thought
-                        .entry
-                        .get("markdown")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    let next = append_bounded(current, chunk, MAX_ENTRY_TEXT_BYTES);
-                    thought.entry["markdown"] = json!(next);
-                    (thought.pos, thought.entry.clone())
+                let (pos, entry, added) = if let Some(thought) = self.open_thought.as_mut() {
+                    let added = append_markdown(&mut thought.entry, chunk)?;
+                    (thought.pos, thought.entry.clone(), added)
                 } else {
                     let id = self.alloc_entry_id();
                     let pos = self.alloc_pos();
@@ -856,9 +844,9 @@ impl Writer {
                         started_at: now,
                         entry: entry.clone(),
                     });
-                    (pos, entry)
+                    (pos, entry, body.len())
                 };
-                self.stage_entry(pos, entry.clone());
+                self.stage_bytes(pos, entry.clone(), added);
                 changed.push(entry);
                 self.maybe_flush(now)?;
                 Ok(changed)
@@ -1215,16 +1203,19 @@ impl Writer {
     }
 
     fn stage_entry(&mut self, pos: i64, entry: Value) {
-        self.dirty_bytes = self
-            .dirty_bytes
-            .saturating_add(entry.to_string().len().max(64));
+        let bytes = entry.to_string().len().max(64);
+        self.stage_bytes(pos, entry, bytes);
+    }
+
+    fn stage_bytes(&mut self, pos: i64, entry: Value, bytes: usize) {
+        self.dirty_bytes = self.dirty_bytes.saturating_add(bytes);
         self.dirty_entries.insert(pos, entry);
     }
 
     fn close_agent(&mut self) -> Option<Value> {
         let mut agent = self.open_agent.take()?;
         if settle_entry_in_place(&mut agent.entry, None, "withdrawn") {
-            self.stage_entry(agent.pos, agent.entry.clone());
+            self.stage_bytes(agent.pos, agent.entry.clone(), 0);
             return Some(agent.entry);
         }
         None
@@ -1234,7 +1225,7 @@ impl Writer {
         let mut thought = self.open_thought.take()?;
         let duration = now.saturating_sub(thought.started_at);
         if settle_entry_in_place(&mut thought.entry, Some(duration), "withdrawn") {
-            self.stage_entry(thought.pos, thought.entry.clone());
+            self.stage_bytes(thought.pos, thought.entry.clone(), 0);
             return Some(thought.entry);
         }
         None
@@ -1648,16 +1639,14 @@ enum IndexUpdate {
     Interrupted { interrupted: Value },
 }
 
-fn append_bounded(existing: &str, chunk: &str, limit: usize) -> String {
-    if existing.len() >= limit {
-        return existing.to_owned();
-    }
-    let remaining = limit - existing.len();
-    let tail = truncate_utf8(chunk, remaining);
-    let mut out = String::with_capacity(existing.len() + tail.len());
-    out.push_str(existing);
-    out.push_str(&tail);
-    out
+fn append_markdown(entry: &mut Value, chunk: &str) -> ResultOf<usize> {
+    let Value::String(markdown) = &mut entry["markdown"] else {
+        return Err(FAILED);
+    };
+    let remaining = MAX_ENTRY_TEXT_BYTES.saturating_sub(markdown.len());
+    let added = chunk.floor_char_boundary(remaining);
+    markdown.push_str(&chunk[..added]);
+    Ok(added)
 }
 
 fn interruption_reason(code: &str) -> Option<&'static str> {

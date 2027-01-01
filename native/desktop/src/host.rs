@@ -968,6 +968,11 @@ impl Host {
 
 impl Workbench {
     #[cfg(feature = "visual-tests")]
+    pub(crate) fn fixture_native_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.apply_update(Update::Native, window, cx).unwrap();
+    }
+
+    #[cfg(feature = "visual-tests")]
     pub(crate) fn fixture_update(
         &mut self,
         data: serde_json::Value,

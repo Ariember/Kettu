@@ -202,7 +202,7 @@ fn prepare_amend(
         commit_req["confirmed"] = confirmed.clone();
     }
 
-    super::selected::prepare(root, &commit_req, old, fresh)?.amend()
+    super::selected::prepare(root, &commit_req, old, fresh, &Default::default())?.amend()
 }
 
 fn ensure_paths_in_snapshot(snapshot: &Value, paths: &[&str]) -> Result<(), &'static str> {

@@ -81,6 +81,60 @@ fn removed(h: &mut Harness, key: &str) {
 }
 
 #[test]
+fn native_delete_inspection_displays_queue_and_keeps_unverified_worktree() {
+    use kettu_host_core::desktop::catalog::management::Management;
+    use std::fs;
+
+    let profile = tempfile::tempdir().unwrap();
+    let state = profile.path().join("state");
+    fs::create_dir(&state).unwrap();
+    fs::write(
+        state.join("sessions.json"),
+        json!({"version":1, "sessions":[{
+            "id":"first", "agentId":"codex", "projectPath":profile.path(),
+            "origin":"user", "title":"Refactor", "acpSessionId":"",
+            "parentId":null,"lastViewedAt":100,"branch":null,"description":null,
+            "createdAt":100, "updatedAt":500,
+            "queue":[{"id":"q1","text":"queued"},{"id":"q2","text":"queued"}],
+            "worktree":{"path":profile.path().join("feature"), "branch":"fix",
+                "base":"main", "baseOid":"a".repeat(40)}
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+    for (zh, dark, width, height) in CASES {
+        let (mut h, commands, [id, ..]) = setup(zh, dark, width, height);
+        h.update(|app, window, cx| app.request_delete_sessions(vec![id], true, window, cx));
+        let (row, token, data) = request(&commands, "inspectDelete");
+        let inspection = Management::default()
+            .sessions(
+                profile.path(),
+                &data,
+                &[],
+                &[("first".into(), "first".into())],
+                501,
+            )
+            .unwrap();
+        reply(&mut h, row, token, inspection);
+        h.read(|app, _| {
+            let dialog = app.session_delete_dialog().unwrap();
+            assert!(!dialog.inspect_failed);
+            assert!(dialog.running_work.unverified);
+            let item = &dialog.running_work.items[0];
+            assert_eq!(item.kind, "queued");
+            assert_eq!(item.name, "Refactor");
+            assert_eq!(item.count, 2);
+            assert_eq!(dialog.worktrees[0].folder_name, "feature");
+            assert_eq!(dialog.folders[0].branch.as_deref(), Some("fix"));
+            assert!(dialog.worktrees[0].inspect_failed);
+            assert!(!dialog.has_solo_worktrees());
+        });
+        h.window.simulate_keystroke("escape");
+        h.read(|app, _| assert!(app.session_delete_dialog().is_none()));
+    }
+}
+
+#[test]
 fn delete_from_menu_waits_for_inspection_and_plays_once_after_confirmation() {
     for (zh, dark, width, height) in CASES {
         let (mut h, commands, [id, ..]) = setup(zh, dark, width, height);

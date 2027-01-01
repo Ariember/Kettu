@@ -102,6 +102,86 @@ impl Fixture {
 }
 
 #[test]
+fn discard_rechecks_selected_content_even_when_line_counts_match() {
+    let mut repo = Fixture::init();
+    repo.write("color", "red\n");
+    repo.git(&["add", "color"]);
+    repo.git(&["commit", "-qm", "base"]);
+    let discard = json!({"action":"discard","confirmed":true,
+        "entries":[{"path":"color","status":"modified"}]});
+    repo.write("color", "blue\n");
+    let reviewed = repo.status();
+    repo.write("color", "pink\n");
+    assert_eq!(repo.send(discard.clone()), Err(RESTRICTED));
+    assert_eq!(fs::read(repo.root.join("color")).unwrap(), b"pink\n");
+    assert_eq!(repo.status()["files"], reviewed["files"]);
+    repo.write("unrelated", "preserve\n");
+    repo.done(discard);
+    assert_eq!(fs::read(repo.root.join("color")).unwrap(), b"red\n");
+    assert_eq!(
+        fs::read(repo.root.join("unrelated")).unwrap(),
+        b"preserve\n"
+    );
+}
+
+#[test]
+fn discard_protects_untracked_bytes_and_staged_content_independently() {
+    let mut repo = Fixture::init();
+    let discard = json!({"action":"discard","confirmed":true,"paths":["note"]});
+    repo.write("note", "first\0");
+    repo.status();
+    repo.write("note", "other\0");
+    assert_eq!(repo.send(discard.clone()), Err(RESTRICTED));
+    assert_eq!(fs::read(repo.root.join("note")).unwrap(), b"other\0");
+
+    repo.write("note", "first\n");
+    repo.git(&["add", "note"]);
+    repo.write("note", "worktree\n");
+    repo.status();
+    repo.write("note", "other\n");
+    repo.git(&["add", "note"]);
+    repo.write("note", "worktree\n");
+    assert_eq!(repo.send(discard), Err(RESTRICTED));
+    assert_eq!(repo.git(&["show", ":note"]), "other");
+    assert_eq!(fs::read(repo.root.join("note")).unwrap(), b"worktree\n");
+}
+
+#[test]
+fn discard_refuses_unverified_large_files_without_blocking_other_changes() {
+    let mut repo = Fixture::init();
+    let large = repo.root.join("large.bin");
+    let size = 20 * 1024 * 1024 + 1;
+    fs::File::create(&large).unwrap().set_len(size).unwrap();
+    repo.write("small", "ok\n");
+    assert_eq!(repo.status()["files"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        repo.send(json!({"action":"discard","confirmed":true,"paths":["small","large.bin"]})),
+        Err("discard_unverified")
+    );
+    assert_eq!(fs::metadata(&large).unwrap().len(), size);
+    assert_eq!(fs::read(repo.root.join("small")).unwrap(), b"ok\n");
+    repo.status();
+    repo.done(json!({"action":"discard","confirmed":true,"paths":["small"]}));
+    assert!(!repo.root.join("small").exists());
+    assert_eq!(fs::metadata(&large).unwrap().len(), size);
+}
+
+#[test]
+fn discard_deletion_keeps_the_unselected_replacement() {
+    let mut repo = Fixture::init();
+    repo.write("note", "first\n");
+    repo.git(&["add", "note"]);
+    repo.git(&["commit", "-qm", "base"]);
+    repo.git(&["rm", "-q", "note"]);
+    repo.write("note", "other\n");
+    assert_eq!(repo.status()["files"].as_array().unwrap().len(), 2);
+    repo.done(json!({"action":"discard","confirmed":true,
+        "entries":[{"path":"note","status":"deleted"}]}));
+    assert_eq!(repo.git(&["show", ":note"]), "first");
+    assert_eq!(fs::read(repo.root.join("note")).unwrap(), b"other\n");
+}
+
+#[test]
 fn init_and_first_commit_keep_unselected_entries_staged() {
     let mut repo = Fixture::empty();
     assert_eq!(repo.status()["kind"], "empty");

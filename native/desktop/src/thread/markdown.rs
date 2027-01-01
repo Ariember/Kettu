@@ -2384,13 +2384,13 @@ fn render_code_frame(
                 code_ix,
                 cmd,
                 state,
-                cmd_ctx.any_pending,
+                cmd_ctx,
                 t,
                 cx,
             )
         });
     let reply_footer = reply_commands
-        .filter(|_| is_runnable)
+        .filter(|ctx| is_runnable && ctx.can_run)
         .zip(reply_state.as_ref())
         .and_then(|(cmd_ctx, state)| {
             command::render_reply_footer(

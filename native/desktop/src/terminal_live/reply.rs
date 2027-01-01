@@ -493,6 +493,7 @@ impl Workbench {
             anchor,
             agent_label: session_agent_label(self, session_ix),
             narrow: width < 440.0,
+            can_run: !self.native_host(),
             any_pending: self.live_terminal.reply.pending.is_some(),
             open_menu,
             blocks,
@@ -510,6 +511,7 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         if self.live.is_none()
+            || self.native_host()
             || self.is_remote_workspace()
             || !self.services_ready()
             || session_ix != self.active
@@ -555,6 +557,7 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         if self.live.is_none()
+            || self.native_host()
             || self.is_remote_workspace()
             || !self.services_ready()
             || session_ix != self.active
@@ -708,6 +711,7 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         if self.live.is_none()
+            || self.native_host()
             || self.is_remote_workspace()
             || !self.services_ready()
             || key.row != self.active

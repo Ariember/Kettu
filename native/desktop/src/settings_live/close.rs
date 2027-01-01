@@ -321,10 +321,7 @@ impl Workbench {
                                     .map(|folder| p.matches(folder, s.live.is_draft()))
                             })
                             .unwrap_or(false)
-                            && (p.creating()
-                                || p.tabs
-                                    .iter()
-                                    .any(|tab| tab.info.exit_code.is_none() && tab.info.busy))
+                            && p.busy_on_quit()
                     })));
         let draft = self.has_unsent_draft(cx);
         let Some(reason) = warning(

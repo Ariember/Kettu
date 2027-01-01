@@ -1098,13 +1098,9 @@ impl Management {
             }
         }
         store.value["emptySessionsRemovedAt"] = json!(now);
-        store.save()?;
-
-        if !removed.is_empty() {
-            db::remove_threads(profile, &mut threads_conn, &removed)?;
-            for sid in &removed {
-                self.archived_sessions.remove(sid);
-            }
+        db::delete_sessions(&store, Some(&mut threads_conn), &removed)?;
+        for sid in &removed {
+            self.archived_sessions.remove(sid);
         }
 
         Ok(json!({

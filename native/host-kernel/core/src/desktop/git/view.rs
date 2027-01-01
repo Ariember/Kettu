@@ -28,6 +28,7 @@ pub(super) struct Repository {
     canonical: PathBuf,
     canonical_repo: PathBuf,
     pub status: Value,
+    discard_versions: selected::DiscardVersions,
     pub remote_config: status::RemoteConfig,
     pub branches: Option<Value>,
     pub stashes: Option<Value>,
@@ -138,11 +139,13 @@ impl Repository {
                 FAILED
             }
         })?;
-        let (mut status, remote_config, repo_root) = status::snapshot_with_root(root)?;
+        let (mut status, remote_config, repo_root, porcelain) = status::snapshot_with_root(root)?;
         if require_root_match && status["kind"] == "repo" && !status["workspacePrefix"].is_null() {
             return Err(RESTRICTED);
         }
         let canonical_repo = repo_root.canonicalize().map_err(|_| FAILED)?;
+        let discard_versions =
+            selected::DiscardVersions::capture(&canonical_repo, &status, &porcelain)?;
         let mut history = history::History::default();
         if status["kind"] == "repo" {
             history.decorate(&repo_root, &mut status)?;
@@ -153,6 +156,7 @@ impl Repository {
             canonical,
             canonical_repo,
             status,
+            discard_versions,
             remote_config,
             branches: None,
             stashes: None,
@@ -293,7 +297,9 @@ impl Repository {
         use selected::ExecutionPlan;
         let plan =
             match action {
-                "commit" | "discard" => selected::prepare(target_root, data, old, &fresh)?,
+                "commit" | "discard" => {
+                    selected::prepare(target_root, data, old, &fresh, &self.discard_versions)?
+                }
                 "switch" => ExecutionPlan::Single(switch::prepare(
                     target_root,
                     data,

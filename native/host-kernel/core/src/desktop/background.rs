@@ -311,11 +311,14 @@ fn inspect(
     let reminders = check_reminders(profile, &sessions_info, now_ms, tz)?;
 
     // Routines (enabled schedules and one-time waits).
-    let mut routines = if active_routines {
-        super::schedules::next_routine_deadline(profile, now_ms)?
-    } else {
-        check_routines(profile, now_ms, tz)?
-    };
+    // A plan-limit pause can outlive every active run. Keep the lightweight
+    // inspection path for idle profiles with no runtime deadlines.
+    let mut routines =
+        if active_routines || (broker && !super::schedules::active_pauses(profile).is_empty()) {
+            super::schedules::dispatch::next_routine_deadline_with_tz(profile, now_ms, tz)?
+        } else {
+            check_routines(profile, now_ms, tz)?
+        };
     if !broker && let Some(due) = routines.take() {
         if due <= now_ms {
             return Ok(Deadlines::host_now(now_ms));
@@ -1313,6 +1316,11 @@ fn check_routines(
         }
         let schedule_val = trigger.get("schedule").ok_or("invalid_schedule")?;
         let parsed = parse_stored_schedule(schedule_val).map_err(|_| "invalid_schedule")?;
+
+        // A pending one-time claim is due only if its SQLite row did not commit.
+        if rec.contains_key("pendingRun") {
+            return super::schedules::dispatch::next_routine_deadline_with_tz(profile, now_ms, tz);
+        }
 
         // One-time routine with a persisted waiting run must be reviewed on boot.
         if matches!(

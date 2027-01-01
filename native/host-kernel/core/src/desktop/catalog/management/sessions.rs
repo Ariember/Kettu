@@ -144,6 +144,25 @@ impl<'a> Directory<'a> {
     }
 }
 
+impl Index<'_> {
+    fn save_and_commit_sessions(&self, tx: rusqlite::Transaction<'_>) -> ResultOf<()> {
+        parse_sessions_file(&self.value)?;
+        self.save()?;
+        if tx.commit().is_err() {
+            // Restore only our own write. A later edit must survive a failed commit.
+            let mut rollback = Index::sessions(self.profile)?;
+            if rollback.value != self.value {
+                return Err("conflict");
+            }
+            rollback.value = serde_json::from_slice(self.original.as_deref().ok_or(FAILED)?)
+                .map_err(|_| FAILED)?;
+            rollback.save()?;
+            return Err(FAILED);
+        }
+        Ok(())
+    }
+}
+
 impl Management {
     fn archived_page(
         &mut self,
@@ -945,8 +964,7 @@ impl Management {
             return Err(RESTRICTED);
         }
         rows.retain(|row| row["id"].as_str().is_none_or(|id| !expanded.contains(id)));
-        store.save()?;
-        db::remove_threads(profile, &mut conn, &all)?;
+        db::delete_sessions(&store, Some(&mut conn), &all)?;
         for id in &all {
             self.archived_sessions.remove(id);
             crate::desktop::drafts::purge_session(profile, id).map_err(|_| FAILED)?;

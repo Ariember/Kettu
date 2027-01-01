@@ -34,6 +34,7 @@ struct Shared {
     cancel_io: AtomicBool,
     size: AtomicU32,
     wake_write: OwnedFd,
+    foreground_job: AtomicBool,
     foreground_process: Mutex<Option<String>>,
 }
 
@@ -221,13 +222,14 @@ impl PtySession {
 
         // Seed the cached foreground process name on the background spawn thread so
         // callers never perform synchronous procfs/sysctl I/O on the foreground thread.
-        let initial_fg = foreground_pgrp(master.as_raw_fd()).and_then(read_process_name);
+        let initial_fg = foreground_pgrp(master.as_raw_fd());
         let shared = Arc::new(Shared {
             stopped: AtomicBool::new(false),
             cancel_io: AtomicBool::new(false),
             size: AtomicU32::new(initial_size),
             wake_write,
-            foreground_process: Mutex::new(initial_fg),
+            foreground_job: AtomicBool::new(initial_fg.is_some_and(|group| group != child_pid)),
+            foreground_process: Mutex::new(initial_fg.and_then(read_process_name)),
         });
         let (events, receiver) = mpsc::sync_channel(OUTPUT_SLOTS + 1);
         let (input, input_rx) = mpsc::sync_channel(INPUT_SLOTS);
@@ -329,6 +331,11 @@ impl PtySession {
 
     pub fn pid(&self) -> u32 {
         self.pid
+    }
+
+    /// Job control transfers the PTY to a different process group until the shell resumes.
+    pub fn has_foreground_job(&self) -> bool {
+        !self.shared.stopped() && self.shared.foreground_job.load(Ordering::Acquire)
     }
 
     /// Returns the slave PTY device path (for example `/dev/pts/3` or `/dev/ttys003`).
@@ -505,6 +512,12 @@ impl SessionOwner {
             || last_fg_refresh.is_none_or(|t| t.elapsed() >= FG_REFRESH_INTERVAL);
         if !needs_refresh {
             return;
+        }
+        // A failed sample does not establish that the shell has regained control.
+        if let Some(group) = fg_pgrp {
+            self.shared
+                .foreground_job
+                .store(group != self.child_pid, Ordering::Release);
         }
         let name = fg_pgrp.and_then(read_process_name);
         self.shared.set_foreground_process(name);
@@ -1325,6 +1338,7 @@ mod tests {
                     cancel_io: AtomicBool::new(false),
                     size: AtomicU32::new(0),
                     wake_write,
+                    foreground_job: AtomicBool::new(false),
                     foreground_process: Mutex::new(None),
                 }),
             },
@@ -1519,6 +1533,7 @@ mod tests {
             cancel_io: AtomicBool::new(false),
             size: AtomicU32::new(0),
             wake_write,
+            foreground_job: AtomicBool::new(false),
             foreground_process: Mutex::new(None),
         });
         let (tx, rx) = mpsc::sync_channel(1);

@@ -916,7 +916,10 @@ export class SettingsStore {
     const filePath = join(this.dataPath, 'settings.json')
     const run = async (): Promise<boolean> => {
       if (this.writer?.hasPending) return false
+      const beforeRead = this.current
       const read = await readSettingsDiskState(filePath)
+      // Leave the original disk snapshot for the writer's three-way merge.
+      if (this.writer?.hasPending || this.current !== beforeRead) return false
       if (isDiskUnchanged(read, this.diskFingerprint)) return false
       let external: SettingsFile
       try {

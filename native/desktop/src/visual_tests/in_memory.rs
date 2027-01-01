@@ -411,7 +411,7 @@ fn git_list_keeps_keyboard_focus_across_recycled_rows() {
         );
         let (mut fixture, _requests) = host::Host::fixture();
         fixture.ready = true;
-        let files = (0..100)
+        let mut files = (0..100)
             .map(|i| {
                 json!({
                     "path": format!("src/item-{i}.rs"), "status": "modified",
@@ -419,6 +419,9 @@ fn git_list_keeps_keyboard_focus_across_recycled_rows() {
                 })
             })
             .collect::<Vec<_>>();
+        files[0] = json!({"path":"src/item-0.rs","status":"deleted","insertions":0,"deletions":1});
+        files[1] =
+            json!({"path":"src/item-0.rs","status":"untracked","insertions":1,"deletions":0});
         let list = ListState::new(files.len(), ListAlignment::Top, px(100.));
         list.reset_with_uniform_height(files.len(), px(30.));
         h.update(|this, _, cx| {
@@ -440,6 +443,24 @@ fn git_list_keeps_keyboard_focus_across_recycled_rows() {
             cx.notify();
         });
         h.draw();
+        for (index, selected) in [(0, 1), (1, 2), (0, 1), (1, 0)] {
+            let bounds = list.bounds_for_item(index).expect("Git row");
+            let checkbox = gpui::point(bounds.left() + px(12.), bounds.center().y);
+            h.window.simulate_mouse_move(checkbox);
+            h.window.simulate_click(checkbox, MouseButton::Left);
+            h.draw();
+            h.read(|this, _| {
+                let state = &this.live_git;
+                assert_eq!(state.active_selected().len(), selected);
+                assert_eq!(
+                    state
+                        .active_repo_view()
+                        .unwrap()
+                        .ambiguous_commit(Some(state.active_selected())),
+                    selected > 0,
+                );
+            });
+        }
         let first = list.bounds_for_item(0).expect("first Git file").center();
         h.window.simulate_mouse_move(first);
         h.window.simulate_click(first, MouseButton::Left);

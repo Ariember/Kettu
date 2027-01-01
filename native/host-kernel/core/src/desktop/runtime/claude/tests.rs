@@ -40,7 +40,10 @@ fn rejects_invalid_launch_and_unsafe_resume_before_ownership() {
 
 #[test]
 fn sdk_handshake_approvals_stream_usage_and_resume() {
-    let transport = CustomTransport::new(|args| {
+    // The SDK delivers approvals and messages over independent channels.
+    let initialized = std::sync::Arc::new(tokio::sync::Notify::new());
+    let ready = initialized.clone();
+    let transport = CustomTransport::new(move |args| {
         for flag in [
             "--permission-mode=plan",
             "--model=sonnet",
@@ -51,6 +54,7 @@ fn sdk_handshake_approvals_stream_usage_and_resume() {
             assert!(args.iter().any(|a| a == flag), "missing {flag}");
         }
         let (host, peer) = tokio::io::duplex(16384);
+        let ready = ready.clone();
         tokio::spawn(async move {
             let (input, mut output) = tokio::io::split(peer);
             let mut reader = BufReader::new(input).lines();
@@ -65,15 +69,17 @@ fn sdk_handshake_approvals_stream_usage_and_resume() {
             let prompt: Value =
                 serde_json::from_str(&reader.next_line().await.unwrap().unwrap()).unwrap();
             assert_eq!(prompt["message"]["content"][0]["text"], "hello");
-            for frame in [
-                json!({"type":"system","subtype":"init","session_id":SESSION}),
-                json!({"type":"control_request","request_id":"a","request":{"subtype":"can_use_tool","tool_name":"Read","input":{"file_path":"example.md"},"tool_use_id":"r1"}}),
-            ] {
-                output
-                    .write_all(format!("{frame}\n").as_bytes())
-                    .await
-                    .unwrap();
-            }
+            let session = json!({"type":"system","subtype":"init","session_id":SESSION});
+            output
+                .write_all(format!("{session}\n").as_bytes())
+                .await
+                .unwrap();
+            ready.notified().await;
+            let request = json!({"type":"control_request","request_id":"a","request":{"subtype":"can_use_tool","tool_name":"Read","input":{"file_path":"example.md"},"tool_use_id":"r1"}});
+            output
+                .write_all(format!("{request}\n").as_bytes())
+                .await
+                .unwrap();
             let choice: Value =
                 serde_json::from_str(&reader.next_line().await.unwrap().unwrap()).unwrap();
             assert_eq!(choice["response"]["request_id"], "a");
@@ -100,6 +106,9 @@ fn sdk_handshake_approvals_stream_usage_and_resume() {
         &turn(),
         rx,
         &mut |e| {
+            if matches!(&e, Event::Session(_)) {
+                initialized.notify_one();
+            }
             if let Event::Permission { request, .. } = &e {
                 tx.send(Input::Choice {
                     request: "other".into(),

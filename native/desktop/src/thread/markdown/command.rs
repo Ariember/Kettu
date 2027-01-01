@@ -15,7 +15,7 @@ use gpui::{
 use crate::{
     Workbench,
     terminal_live::reply::BlockKey,
-    ui::{Theme, col, icon, row},
+    ui::{Theme, col, icon, row, test_target},
 };
 
 use super::{MdBlockKind, parse_markdown_slice};
@@ -245,6 +245,7 @@ pub(crate) struct ReplyCommandContext {
     pub anchor: String,
     pub agent_label: SharedString,
     pub narrow: bool,
+    pub can_run: bool,
     pub any_pending: bool,
     pub open_menu: Option<(usize, String)>,
     pub blocks: HashMap<usize, ReplyBlockUiState>,
@@ -297,14 +298,49 @@ pub(crate) fn render_run_button(
     code_ix: usize,
     command: String,
     state: &ReplyBlockUiState,
-    any_pending: bool,
+    commands: &ReplyCommandContext,
     t: Theme,
     cx: &mut Context<Workbench>,
 ) -> Stateful<Div> {
+    let uid = ((session_ix as u64) << 32) | ((msg_ix as u64) << 16) | (code_ix as u64);
+    if !commands.can_run {
+        let label = t.tr("Put in terminal", "填入终端");
+        return test_target(row(), "code-reply-put")
+            .id(("code-reply-put", uid))
+            .role(Role::Button)
+            .aria_label(label)
+            .focusable()
+            .tab_stop(true)
+            .focus_visible(|s| s.bg(t.c("thread-hover")))
+            .flex_none()
+            .h(px(24.0))
+            .gap(px(4.0))
+            .px(px(7.0))
+            .rounded(px(5.0))
+            .text_size(px(11.5))
+            .text_color(t.c("text-secondary"))
+            .cursor_pointer()
+            .hover(|s| s.bg(t.c("bg-hover")))
+            .active(|s| s.bg(t.c("bg-selected")))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                this.put_reply_command_in_terminal(
+                    session_ix,
+                    msg_ix,
+                    code_ix,
+                    command.clone(),
+                    window,
+                    cx,
+                );
+            }))
+            .child(icon("KeyboardIcon", 12.0, t.c("text-secondary")))
+            .child(label);
+    }
     let is_confirming = matches!(state, ReplyBlockUiState::Confirming { .. });
     let is_pending = matches!(state, ReplyBlockUiState::Pending { .. });
     let is_ran = matches!(state, ReplyBlockUiState::Ran { .. });
-    let disabled = is_pending || any_pending;
+    let disabled = is_pending || commands.any_pending;
     let label = if is_pending {
         t.tr("Starting…", "启动中…")
     } else if is_confirming {
@@ -327,11 +363,10 @@ pub(crate) fn render_run_button(
     } else {
         t.c("bg-surface")
     };
-    let uid = ((session_ix as u64) << 32) | ((msg_ix as u64) << 16) | (code_ix as u64);
     let run_cmd = command.clone();
     let menu_cmd = command;
 
-    row()
+    test_target(row(), "code-reply-run-group")
         .id(("code-reply-run-group", uid))
         .flex_none()
         .h(px(24.0))

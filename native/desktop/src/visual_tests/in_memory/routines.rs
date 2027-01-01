@@ -5,6 +5,48 @@ use crate::{
 };
 
 #[test]
+fn native_routine_editor_requires_removing_legacy_read_roots() {
+    use crate::host::Host;
+    use crate::routines_live::DraftError;
+
+    for (zh, dark, width, height) in CASES {
+        let mut h = Harness::new(zh, dark, width, height, vec![]);
+        let (fixture, _requests, mut dispatch) = Host::native_fixture(false, true);
+        h.update(|app, window, cx| {
+            app.demo = false;
+            app.host = Some(fixture);
+            app.live = Some(Default::default());
+            dispatch(app, window, cx);
+            assert!(app.native_host());
+            app.page = Page::Routines;
+            app.start_live_new_routine_draft(None, window, cx);
+            app.live_routines.draft.read_roots.push("/extra".into());
+            app.submit_live_create_routine(cx);
+        });
+        h.draw();
+        h.read(|app, _| {
+            assert_eq!(
+                app.live_routines.validation_error,
+                Some(DraftError::UnsupportedReadRoots)
+            );
+            assert!(!app.live_routines.is_mutating());
+        });
+        h.window.update(|_, window, cx| {
+            window.resize(gpui::size(gpui::px(width), gpui::px(2400.)));
+            window.bounds_changed(cx);
+        });
+        h.draw();
+        let remove = bounds("live-rt-root-rm-0").unwrap();
+        h.window.simulate_click(remove.center(), MouseButton::Left);
+        h.draw();
+        h.read(|app, _| {
+            assert!(app.live_routines.draft.read_roots.is_empty());
+            assert!(app.live_routines.validation_error.is_none());
+        });
+    }
+}
+
+#[test]
 fn example_fills_the_preview_editor_without_saving_or_running_a_routine() {
     for (zh, dark, width, height) in CASES {
         let mut h = Harness::new(zh, dark, width, height, vec![]);

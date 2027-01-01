@@ -411,22 +411,8 @@ pub fn rewind(
     if changed != 1 {
         return Err("conflict");
     }
-    commit(index, tx)?;
+    index.store.save_and_commit_sessions(tx)?;
     Ok(reply)
-}
-
-fn commit(index: SessionIndex<'_>, tx: rusqlite::Transaction<'_>) -> ResultOf<()> {
-    index.save()?;
-    if tx.commit().is_err() {
-        let mut rollback = Index::sessions(index.store.profile)?;
-        if rollback.value == index.store.value {
-            rollback.value = serde_json::from_slice(index.store.original.as_deref().ok_or(FAILED)?)
-                .map_err(|_| FAILED)?;
-            rollback.save()?;
-        }
-        return Err(FAILED);
-    }
-    Ok(())
 }
 
 impl Writer {
@@ -475,7 +461,7 @@ impl Writer {
         row["acpSessionId"] = json!(upstream);
         row["updatedAt"] = json!(now);
         forget(row, "rewound");
-        commit(index, tx)?;
+        index.store.save_and_commit_sessions(tx)?;
         self.acp_session_id = upstream.to_owned();
         self.resume = Some(upstream.to_owned());
         self.rewinding = false;

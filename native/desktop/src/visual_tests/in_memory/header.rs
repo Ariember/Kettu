@@ -83,6 +83,55 @@ fn family(h: &mut Harness) -> (Receiver<CommandLine>, usize, usize) {
 }
 
 #[test]
+fn native_shell_reply_offers_put_in_terminal_without_execution() {
+    for (zh, dark, width, height) in CASES {
+        let mut h = Harness::new(zh, dark, width, height, vec![]);
+        let (requests, id, _) = open_family(&mut h);
+        let epoch = open_epoch(&requests, id);
+        show_thread(
+            &mut h,
+            id,
+            epoch,
+            json!([
+                {"kind":"user","text":"Check"},
+                {"kind":"assistant","text":"```sh\ngit status\n```","anchor":"b".repeat(64)}
+            ]),
+            false,
+        );
+        h.read(|app, _| {
+            assert!(
+                app.live_reply_command_context(id, 1, width, false)
+                    .is_some()
+            )
+        });
+        assert!(bounds("code-reply-run-group").is_ok());
+        h.update(|app, window, cx| {
+            app.fixture_native_host(window, cx);
+            cx.notify();
+        });
+        h.draw();
+        assert!(bounds("code-reply-run-group").is_err());
+        click(&mut h, "code-reply-put");
+        let actions: Vec<_> = std::iter::from_fn(|| requests.try_recv().ok())
+            .filter_map(|line| match line.request {
+                Request::Service {
+                    service: "terminal",
+                    data,
+                    ..
+                } => Some(data),
+                _ => None,
+            })
+            .collect();
+        assert!(actions.iter().all(|data| data["action"] != "runReply"));
+        assert!(
+            actions.iter().any(|data| data["action"] == "create"
+                && data["command"] == json!({"text":"git status","run":false})),
+            "{actions:?}"
+        );
+    }
+}
+
+#[test]
 fn completed_subagents_leave_no_strip_above_the_composer() {
     for (zh, dark, width, height) in CASES {
         let mut h = Harness::new(zh, dark, width, height, vec![]);

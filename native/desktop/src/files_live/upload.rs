@@ -146,6 +146,10 @@ impl UploadQueue {
         !self.items.is_empty()
     }
 
+    pub(crate) fn ready(&self) -> bool {
+        self.active() && !self.in_flight && self.asking.is_none()
+    }
+
     pub(crate) fn asking(&self) -> Option<&ReplaceAsk> {
         self.asking.as_ref()
     }

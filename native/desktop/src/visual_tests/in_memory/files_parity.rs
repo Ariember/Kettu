@@ -70,6 +70,85 @@ fn file_request(requests: &async_channel::Receiver<CommandLine>, action: &str) -
     panic!("missing files request: {action}");
 }
 
+#[test]
+fn file_upload_resumes_on_return_and_advances_after_late_conflicts() {
+    use crate::files_live::{ReplaceChoice, UploadItem, UploadSource};
+    for (zh, dark, width, height) in CASES {
+        let (mut h, requests) = files(zh, dark, width, height);
+        let index = h.update(|app, _, cx| {
+            app.sessions.push(super::Session::new(
+                "E:/other".into(),
+                "Other",
+                "CodexMark",
+                vec![],
+            ));
+            let index = app.file_project_index().unwrap();
+            let items =
+                ["first.txt", "second.txt", "third.txt", "last.txt"].map(|name| UploadItem {
+                    name: name.into(),
+                    folder_entry: false,
+                    source: UploadSource::Base64 {
+                        data: "YQ==".into(),
+                        size: 1,
+                    },
+                });
+            app.live_files
+                .projects
+                .get_mut(&index)
+                .unwrap()
+                .upload
+                .start(String::new(), "project".into(), items.into());
+            cx.notify();
+            index
+        });
+        h.draw();
+        let (first, data) = file_request(&requests, "upload");
+        assert_eq!(data["name"], "first.txt");
+        h.update(|app, window, cx| {
+            app.active = 1;
+            app.receive_files(
+                0,
+                first,
+                Ok(json!({"path":"first.txt","size":1})),
+                window,
+                cx,
+            );
+            cx.notify();
+        });
+        h.draw();
+        assert!(h.read(|app, _| app.live_files.projects[&index].upload.ready()));
+        h.update(|app, _, cx| {
+            app.active = 0;
+            cx.notify();
+        });
+        h.draw();
+        let (second, data) = file_request(&requests, "upload");
+        assert_eq!(data["name"], "second.txt");
+        assert_eq!(data["project"], "E:/project");
+        h.update(|app, window, cx| {
+            app.receive_files(0, second, Err("conflict".into()), window, cx)
+        });
+        h.draw();
+        h.update(|app, _, cx| {
+            let queue = &mut app.live_files.projects.get_mut(&index).unwrap().upload;
+            assert_eq!(queue.asking().unwrap().name, "second.txt");
+            assert!(!queue.ready());
+            queue.answer_conflict(ReplaceChoice::Skip, true);
+            cx.notify();
+        });
+        h.draw();
+        let (third, data) = file_request(&requests, "upload");
+        assert_eq!(data["name"], "third.txt");
+        h.update(|app, window, cx| app.receive_files(0, third, Err("conflict".into()), window, cx));
+        let (last, data) = file_request(&requests, "upload");
+        assert_eq!(data["name"], "last.txt");
+        h.update(|app, window, cx| {
+            app.receive_files(0, last, Ok(json!({"path":"last.txt","size":1})), window, cx);
+            assert!(!app.live_files.projects[&index].upload.active());
+        });
+    }
+}
+
 fn load_text(h: &mut Harness, requests: &async_channel::Receiver<CommandLine>, path: &str) {
     h.update(|app, _, cx| assert!(app.open_live_file(path, false, cx)));
     h.draw();

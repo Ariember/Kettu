@@ -313,6 +313,7 @@ pub(crate) enum DraftError {
     PromptTooLong,
     NameTooLong,
     MissingAgent,
+    UnsupportedReadRoots,
     InvalidTime,
     InvalidDate,
     EmptyDays,
@@ -332,6 +333,10 @@ impl DraftError {
             ),
             Self::NameTooLong => t.tr("Name exceeds 120 characters.", "名称不能超过 120 个字符。"),
             Self::MissingAgent => t.tr("Choose an available agent.", "请选择一个可用的智能体。"),
+            Self::UnsupportedReadRoots => t.tr(
+                "Remove extra read-only folders before saving. This host cannot use them.",
+                "当前主机不支持额外只读目录，请移除后再保存。",
+            ),
             Self::InvalidTime => t.tr(
                 "Enter a valid time in HH:mm format.",
                 "请输入合法时间（HH:mm）。",
@@ -904,8 +909,15 @@ enum PushEvent {
     },
 }
 
+struct SchedulePreview {
+    schedule: WireSchedule,
+    minute: i64,
+    result: Option<Result<Vec<i64>, &'static str>>,
+}
+
 #[derive(Default)]
 pub(crate) struct State {
+    preview: Option<SchedulePreview>,
     pub(crate) loaded: bool,
     pub(crate) dirty: bool,
     bound_row: Option<usize>,
@@ -1876,7 +1888,19 @@ impl Workbench {
         cx.notify();
     }
 
+    fn can_save_routine_folders(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.native_host() && !self.live_routines.draft.read_roots.is_empty() {
+            self.live_routines.validation_error = Some(DraftError::UnsupportedReadRoots);
+            cx.notify();
+            return false;
+        }
+        true
+    }
+
     pub(crate) fn submit_live_create_routine(&mut self, cx: &mut Context<Self>) {
+        if !self.can_save_routine_folders(cx) {
+            return;
+        }
         match self.live_routines.draft.validate_for_create(now_ms()) {
             Ok(payload) => {
                 self.live_routines.validation_error = None;
@@ -1898,6 +1922,9 @@ impl Workbench {
         let Some(orig) = self.live_routines.routine(routine_id).cloned() else {
             return;
         };
+        if !self.can_save_routine_folders(cx) {
+            return;
+        }
         let kept = self.live_routines.draft.kept_run_sessions;
         if !confirmed_trim && kept < orig.kept_run_sessions && (kept as usize) < orig.sessions {
             self.live_routines.confirm = Some(ConfirmAction::TrimKept {
@@ -1974,6 +2001,9 @@ impl Workbench {
 
     /// Opens a native folder picker to add extra read-only folders (`readRoots`) to the draft.
     pub(crate) fn prompt_add_live_routine_read_root(&mut self, cx: &mut Context<Self>) {
+        if self.native_host() {
+            return;
+        }
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -2448,79 +2478,61 @@ pub(crate) fn cron_field_tokens(expr: &str) -> Option<Vec<&str>> {
     Some(trimmed.split_whitespace().collect())
 }
 
-/// Computes up to 3 upcoming local run timestamps for schedule preview (matches upstream ScheduleField).
-pub(crate) fn preview_next_runs(draft: &LiveDraft, now_ms_val: i64) -> Vec<i64> {
-    let Ok(schedule) = draft.build_schedule(now_ms_val) else {
-        return Vec::new();
-    };
-    let local_now = local_datetime(now_ms_val);
-    let offset = local_now.offset();
-    match schedule {
-        WireSchedule::Once { at, .. } => {
-            let (d, t_str) = split_once_at(&at);
-            let (Ok(date), Ok((h, m))) = (parse_ymd(d), parse_clock(t_str)) else {
-                return Vec::new();
-            };
-            let Ok(time) = Time::from_hms(h, m, 0) else {
-                return Vec::new();
-            };
-            let ts = (PrimitiveDateTime::new(date, time)
-                .assume_offset(offset)
-                .unix_timestamp_nanos()
-                / 1_000_000) as i64;
-            if ts > now_ms_val {
-                vec![ts]
-            } else {
-                Vec::new()
-            }
-        }
-        WireSchedule::Every { minutes, from } => {
-            let step_ms = i64::from(minutes.max(5)) * 60_000;
-            let mut next = if from > now_ms_val {
-                from
-            } else {
-                let elapsed = now_ms_val - from;
-                let jumps = (elapsed / step_ms) + 1;
-                from + jumps * step_ms
-            };
-            let mut out = Vec::with_capacity(3);
-            for _ in 0..3 {
-                out.push(next);
-                next += step_ms;
-            }
-            out
-        }
-        WireSchedule::Weekly { days, time, .. } => {
-            let Ok((h, m)) = parse_clock(&time) else {
-                return Vec::new();
-            };
-            let Ok(clock) = Time::from_hms(h, m, 0) else {
-                return Vec::new();
-            };
-            let mut out = Vec::with_capacity(3);
-            let mut cur_date = local_now.date();
-            for _ in 0..28 {
-                let wd = cur_date.weekday().number_days_from_sunday();
-                if days.contains(&wd) {
-                    let ts = (PrimitiveDateTime::new(cur_date, clock)
-                        .assume_offset(offset)
-                        .unix_timestamp_nanos()
-                        / 1_000_000) as i64;
-                    if ts > now_ms_val {
-                        out.push(ts);
-                        if out.len() >= 3 {
-                            break;
-                        }
-                    }
+fn preview_next_runs(schedule: &WireSchedule, now: i64) -> Result<Vec<i64>, &'static str> {
+    let wire = serde_json::to_value(schedule).map_err(|_| "invalid_request")?;
+    kettu_host_core::desktop::schedules::preview_next_runs(&wire, now)
+}
+
+impl Workbench {
+    // Resolving a time zone can query the OS, and sparse cron schedules can
+    // require a calendar search. Keep both off the GPUI render thread.
+    pub(crate) fn schedule_preview(
+        &mut self,
+        mut schedule: WireSchedule,
+        now: i64,
+        cx: &mut Context<Self>,
+    ) -> Option<Result<Vec<i64>, &'static str>> {
+        let host_zone = &self.live_routines.time_zone;
+        if !host_zone.is_empty() {
+            match &mut schedule {
+                WireSchedule::Once { time_zone, .. }
+                | WireSchedule::Weekly { time_zone, .. }
+                | WireSchedule::Cron { time_zone, .. } => {
+                    time_zone.get_or_insert_with(|| host_zone.clone());
                 }
-                let Some(next_date) = cur_date.next_day() else {
-                    break;
-                };
-                cur_date = next_date;
+                WireSchedule::Every { .. } => {}
             }
-            out
         }
-        WireSchedule::Cron { .. } => Vec::new(),
+        let minute = now / 60_000;
+        if let Some(preview) = &self.live_routines.preview
+            && preview.schedule == schedule
+            && preview.minute == minute
+        {
+            return preview.result.clone();
+        }
+        self.live_routines.preview = Some(SchedulePreview {
+            schedule: schedule.clone(),
+            minute,
+            result: None,
+        });
+        let worker = cx.background_executor().spawn(async move {
+            let result = preview_next_runs(&schedule, now);
+            (schedule, result)
+        });
+        cx.spawn(async move |this, cx| {
+            let (schedule, result) = worker.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(preview) = &mut this.live_routines.preview
+                    && preview.schedule == schedule
+                    && preview.minute == minute
+                {
+                    preview.result = Some(result);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        None
     }
 }
 
@@ -2568,6 +2580,35 @@ mod tests {
             permission_mode: Some("accept-edits".into()),
             options_count: 1,
         }
+    }
+
+    #[test]
+    fn preview_respects_saved_time_zone_and_recomputes_the_offset_for_each_date() {
+        let now = 1_804_467_600_000; // Monday, 2027-03-08 09:00 in Shanghai.
+        let mut draft = LiveDraft {
+            schedule_kind: ScheduleKind::Weekly,
+            days: vec![1],
+            time: "09:00".into(),
+            preserved_time_zone: Some("UTC".into()),
+            ..Default::default()
+        };
+        let preview =
+            |d: &LiveDraft| preview_next_runs(&d.build_schedule(now).unwrap(), now).unwrap();
+        assert_eq!(preview(&draft)[0], 1_804_496_400_000);
+        draft.preserved_time_zone = Some("America/New_York".into());
+        assert_eq!(
+            preview(&draft),
+            vec![1_804_514_400_000, 1_805_115_600_000, 1_805_720_400_000]
+        );
+        draft.schedule_kind = ScheduleKind::Once;
+        draft.once_date = "2027-03-15".into();
+        assert_eq!(preview(&draft), vec![1_805_115_600_000]);
+        draft.schedule_kind = ScheduleKind::Cron;
+        draft.cron_expr = "0 9 * * 1".into();
+        assert_eq!(
+            preview(&draft),
+            vec![1_804_514_400_000, 1_805_115_600_000, 1_805_720_400_000]
+        );
     }
 
     #[test]
@@ -2881,7 +2922,8 @@ mod tests {
             Some(vec!["0", "9", "*", "*", "1-5"])
         );
         assert_eq!(cron_field_tokens("@daily"), None);
-        let upcoming = preview_next_runs(&draft, 1_800_000_000_000);
+        let schedule = draft.build_schedule(1_800_000_000_000).unwrap();
+        let upcoming = preview_next_runs(&schedule, 1_800_000_000_000).unwrap();
         assert_eq!(upcoming.len(), 3);
         assert!(upcoming.windows(2).all(|w| w[1] > w[0]));
 

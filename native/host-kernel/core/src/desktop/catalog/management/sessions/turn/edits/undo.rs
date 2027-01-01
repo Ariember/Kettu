@@ -109,24 +109,33 @@ fn publish(root: &Path, change: &Change, rollback: bool) -> ResultOf<()> {
     Ok(())
 }
 
-fn reverse_hunk(text: &mut String, h: &Value) -> ResultOf<()> {
+fn reverse_hunk(text: &mut String, h: &Value, exact: bool) -> ResultOf<()> {
     let at = h["newStart"]
         .as_u64()
         .and_then(|v| v.checked_sub(1))
         .ok_or("missing_before_snapshot")?;
     let at = usize::try_from(at).map_err(|_| "content_mismatch")?;
-    let old = h["oldText"]
-        .as_str()
-        .ok_or("missing_before_snapshot")?
-        .replace("\r\n", "\n");
-    let new = h["newText"]
-        .as_str()
-        .ok_or("missing_before_snapshot")?
-        .replace("\r\n", "\n");
+    let side = |key: &str| -> ResultOf<String> {
+        let raw = h[key].as_str().ok_or("missing_before_snapshot")?;
+        Ok(if exact {
+            raw.to_owned()
+        } else {
+            raw.replace("\r\n", "\n")
+        })
+    };
+    let old = side("oldText")?;
+    let new = side("newText")?;
+    let counted = h.get("oldCount").is_some() && h.get("newCount").is_some();
+    let at_end = h.get("atEnd").and_then(Value::as_bool);
     for (field, value) in [("oldCount", &old), ("newCount", &new)] {
         if let Some(raw) = h.get(field) {
             let count = raw.as_u64().ok_or("missing_before_snapshot")?;
-            if !(count == 0 && value.is_empty()) && count != value.split('\n').count() as u64 {
+            let lines = if exact {
+                value.lines().count()
+            } else {
+                value.split('\n').count()
+            };
+            if !(count == 0 && value.is_empty()) && count != lines as u64 {
                 return Err("content_mismatch");
             }
         }
@@ -145,10 +154,18 @@ fn reverse_hunk(text: &mut String, h: &Value) -> ResultOf<()> {
     let rest = text[offset..]
         .strip_prefix(&new)
         .ok_or("content_mismatch")?;
+    if at_end == Some(true) && !rest.is_empty() {
+        return Err("content_mismatch");
+    }
+    // Older Codex hunks dropped the marker on either side of the last line.
+    if counted && at_end.is_none() && matches!(rest, "" | "\n") {
+        return Err("missing_before_snapshot");
+    }
     if !rest.is_empty() && !rest.starts_with('\n') && !new.ends_with('\n') {
         return Err("content_mismatch");
     }
-    let remove_newline = old.is_empty() && h["oldCount"] == 0 && rest.starts_with('\n');
+    let remove_newline =
+        at_end.is_none() && old.is_empty() && h["oldCount"] == 0 && rest.starts_with('\n');
     text.replace_range(
         offset..offset + new.len() + usize::from(remove_newline),
         &old,
@@ -186,11 +203,20 @@ fn reverse(current: Option<String>, diff: &Value, delete: bool) -> ResultOf<Opti
         }
         return Ok(None);
     }
+    let mut restore_crlf = crlf;
     if let Some(raw) = diff.get("hunks") {
         let hunks = raw
             .as_array()
             .filter(|h| !h.is_empty() && h.len() <= 500)
             .ok_or("missing_before_snapshot")?;
+        // Native Codex stores the actual line terminators for both sides.
+        let exact = hunks
+            .iter()
+            .all(|h| h["atEnd"].is_boolean() && h["oldCount"].is_u64() && h["newCount"].is_u64());
+        if exact {
+            text = actual;
+            restore_crlf = false;
+        }
         let mut previous = u64::MAX;
         for h in hunks.iter().rev() {
             let start = h["newStart"].as_u64().ok_or("missing_before_snapshot")?;
@@ -199,13 +225,13 @@ fn reverse(current: Option<String>, diff: &Value, delete: bool) -> ResultOf<Opti
                 return Err("content_mismatch");
             }
             previous = start;
-            reverse_hunk(&mut text, h)?;
+            reverse_hunk(&mut text, h, exact)?;
             if text.len() > MAX_BYTES {
                 return Err("too_large");
             }
         }
     } else if diff.get("newStart").is_some() {
-        reverse_hunk(&mut text, diff)?;
+        reverse_hunk(&mut text, diff, false)?;
     } else {
         if text != new.replace("\r\n", "\n") {
             return Err("modified_after_turn");
@@ -218,7 +244,7 @@ fn reverse(current: Option<String>, diff: &Value, delete: bool) -> ResultOf<Opti
     if text.len() > MAX_BYTES || text.contains('\0') {
         return Err("too_large");
     }
-    let restored = if crlf {
+    let restored = if restore_crlf {
         text.replace('\n', "\r\n")
     } else {
         text
@@ -667,6 +693,24 @@ mod tests {
                 false
             ),
             Err("unsupported_operation")
+        );
+    }
+
+    #[test]
+    fn reverse_refuses_ambiguous_legacy_or_stale_final_newlines() {
+        let mut h = json!({"oldStart":1,"newStart":1,"oldCount":1,"newCount":1,
+            "oldText":"old","newText":"new"});
+        for actual in ["new", "new\n"] {
+            assert_eq!(
+                reverse(Some(actual.into()), &h, false),
+                Err("missing_before_snapshot")
+            );
+        }
+        h["atEnd"] = json!(true);
+        h["oldText"] = json!("old\n");
+        assert_eq!(
+            reverse(Some("new\n".into()), &h, false),
+            Err("content_mismatch")
         );
     }
 

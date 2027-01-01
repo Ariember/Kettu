@@ -109,12 +109,73 @@ pub(super) fn notify(responses: &Sender<Event>, service: &str, events: Vec<Value
     Ok(())
 }
 
+pub(super) struct UsageJob {
+    id: usize,
+    token: u32,
+    raw: Value,
+    data: Value,
+}
+
 pub(super) enum McpCompletion {
     Login(mcp_oauth::Completion),
     Check(Value),
 }
 
 impl Local {
+    pub(super) fn start_usage_refresh(
+        &mut self,
+        path: &Path,
+        id: usize,
+        token: u32,
+        data: &Value,
+    ) -> ResultOf<()> {
+        // Serialize probes per profile so an older, slower reading cannot undo a newer pause.
+        if self.usage_worker.is_none() {
+            let (sender, jobs) = bounded::<UsageJob>(8);
+            let wake = self.turns.wake.clone();
+            let profile = path.to_owned();
+            thread::Builder::new()
+                .name("usage-refresh".into())
+                .spawn(move || {
+                    while let Ok(job) = jobs.recv_blocking() {
+                        if jobs.is_closed() {
+                            break;
+                        }
+                        let result = std::panic::catch_unwind(|| {
+                            usage::refresh(&profile, &job.raw, &job.data)
+                        })
+                        .unwrap_or(Err("request_failed"));
+                        if wake
+                            .send_blocking(Next::Usage(job.id, job.token, result))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                })
+                .map_err(|_| "request_failed")?;
+            self.usage_worker = Some(sender);
+        }
+        self.usage_worker
+            .as_ref()
+            .ok_or("request_failed")?
+            .try_send(UsageJob {
+                id,
+                token,
+                raw: self.raw.clone(),
+                data: data.clone(),
+            })
+            .map_err(|err| {
+                if err.is_full() {
+                    "session_busy"
+                } else {
+                    "request_failed"
+                }
+            })?;
+        self.usage_pending += 1;
+        Ok(())
+    }
+
     pub(super) fn start_mcp_worker(
         &mut self,
         path: &Path,

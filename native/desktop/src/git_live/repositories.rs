@@ -2,8 +2,8 @@
 //! live Git pane. Root workspace status stays isolated in `State::status`.
 
 use super::{
-    Branches, Change, Commit, Details, Diff, File, GitHubRepoRef, GraphState, MergeState, Page,
-    PullRequestView, PushTarget, RemoteInfo, Stashes, Upstream,
+    Branches, Change, ChangeKey, Commit, Details, Diff, File, GitHubRepoRef, GraphState,
+    MergeState, Page, PullRequestView, PushTarget, RemoteInfo, Stashes, Upstream,
 };
 use gpui::{ListAlignment, ListState, px};
 use serde::Deserialize;
@@ -132,13 +132,6 @@ impl SubRepo {
         self.operation.is_some() || self.conflicts != 0
     }
 
-    pub fn selectable(&self) -> impl Iterator<Item = &str> {
-        self.files
-            .iter()
-            .filter(|f| f.status != Change::Conflicted)
-            .map(|f| f.path.as_str())
-    }
-
     pub fn fetch_remote(&self) -> Option<String> {
         if let Some(remote) = &self.remote
             && !remote.name.is_empty()
@@ -251,7 +244,7 @@ pub(crate) struct SubRepoState {
     pub diff: Option<Diff>,
     pub diff_encoding: Option<super::DiffEncoding>,
     pub list: Option<ListState>,
-    pub selected: BTreeSet<String>,
+    pub selected: BTreeSet<ChangeKey>,
     pub selection_initialized: bool,
 }
 
@@ -301,10 +294,8 @@ impl SubRepoState {
             return;
         };
         let prev_init = self.selection_initialized;
-        self.selected = repo
-            .selectable()
-            .filter(|p| !prev_init || self.selected.contains(*p))
-            .map(str::to_owned)
+        self.selected = super::selectable(&repo.files)
+            .filter(|key| !prev_init || self.selected.contains(key))
             .collect();
         self.selection_initialized = true;
     }
@@ -313,18 +304,7 @@ impl SubRepoState {
         let Some(SubRepoSnapshot::Repo(repo)) = &self.status else {
             return;
         };
-        if let Some(index) = index {
-            if let Some(file) = repo.files.get(index)
-                && file.status != Change::Conflicted
-                && !self.selected.remove(&file.path)
-            {
-                self.selected.insert(file.path.clone());
-            }
-        } else if self.selected.len() == repo.selectable().count() {
-            self.selected.clear();
-        } else {
-            self.selected = repo.selectable().map(str::to_owned).collect();
-        }
+        super::toggle_selection(&repo.files, &mut self.selected, index);
     }
 
     pub fn reset_list(&mut self) {

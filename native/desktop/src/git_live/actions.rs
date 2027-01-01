@@ -1,7 +1,7 @@
 //! Upstream-aligned live Git action dialogs, metadata sidecars, and follow-up flow types.
 #![allow(dead_code)] // Exposed for UI pane wiring.
 
-use super::{Change, GitHubRepoRef, MergeMethod, Upstream};
+use super::{ChangeKey, GitHubRepoRef, MergeMethod, Upstream};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -199,12 +199,6 @@ pub(crate) struct IncomingCommits {
     pub omitted: usize,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct DiscardEntry {
-    pub path: String,
-    pub status: Change,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RepoVisibility {
     Private,
@@ -239,7 +233,7 @@ pub(crate) enum GitDialog {
         tags: Vec<PushTag>,
     },
     Discard {
-        entries: Vec<DiscardEntry>,
+        entries: Vec<ChangeKey>,
     },
     DropStash {
         stash_ref: String,

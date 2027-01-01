@@ -1638,7 +1638,7 @@ fn file_row(
     let is_subrepo = state.active_subrepo.is_some();
     let blocked = state.writing() || state.active_repo_view().is_none_or(|r| r.blocked());
     let open = state.active_expanded() == Some(index);
-    let check = if state.active_selected().contains(&file.path) {
+    let check = if state.active_selected().contains(&file.key()) {
         CheckState::All
     } else {
         CheckState::None
@@ -2071,8 +2071,10 @@ fn commit_box(
     let too_long = message.encode_utf16().count() > 65_536;
     let writing = state.writing();
     let ai_loading = state.commit_message_loading;
-    let can_ai = !writing && !ai_loading && count > 0 && count <= 1000;
+    let ambiguous = repo.ambiguous_commit(Some(state.active_selected()));
+    let can_ai = !ambiguous && !writing && !ai_loading && count > 0 && count <= 1000;
     let disabled = writing
+        || ambiguous
         || message.is_empty()
         || count == 0
         || count > 1000
@@ -2117,6 +2119,7 @@ fn commit_box(
                 .text_size(px(t.ui))
                 .text_color(t.c("text-primary")),
         )
+        .when(ambiguous, |d| d.child(ambiguous_commit_hint(t)))
         .child(
             row()
                 .w_full()
@@ -2210,6 +2213,17 @@ fn commit_box(
                     }),
                 ),
         )
+}
+
+fn ambiguous_commit_hint(t: Theme) -> Div {
+    div()
+        .w_full()
+        .text_size(px(11.5))
+        .text_color(t.c("danger"))
+        .child(t.tr(
+            "Two changes share a path. Resolve the deletion and replacement before committing this path.",
+            "同一路径有两项更改。提交该路径前，请先处理删除项和替换文件。",
+        ))
 }
 
 pub(super) fn render_dialog(

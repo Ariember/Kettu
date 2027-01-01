@@ -6,9 +6,11 @@ mod isolated;
 mod porcelain;
 
 use serde_json::Value;
-use std::collections::HashSet;
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
+use super::status::ReviewReads;
 use fs_guard::{
     DeletedDiskKind, DirCache, SelectedNonDeleted, TargetOccupancy, has_index_df_conflict,
     inspect_deleted_disk_kind, inspect_target_occupancy, is_same_directory_entry, paths_conflict,
@@ -19,6 +21,7 @@ use porcelain::{PorcelainState, is_regular_mode, parse_porcelain};
 const INVALID_REQUEST: &str = "invalid_request";
 const OPERATION_RESTRICTED: &str = "operation_restricted";
 const REQUEST_FAILED: &str = "request_failed";
+const DISCARD_UNVERIFIED: &str = "discard_unverified";
 const MAX_PATHS: usize = 1_000;
 const MAX_MESSAGE_U16: usize = 65_536;
 const MAX_PATH_U16: usize = 4_096;
@@ -37,12 +40,14 @@ pub(super) fn prepare(
     request: &Value,
     snapshot: &Value,
     fresh: &Value,
+    versions: &DiscardVersions,
 ) -> Result<ExecutionPlan, &'static str> {
     plan_with(
         root,
         request,
         snapshot,
         fresh,
+        versions,
         super::run,
         super::safe_text,
         super::fields,
@@ -79,6 +84,73 @@ struct WireFile<'a> {
     status: &'a str,
     insertions: Option<u64>,
     deletions: Option<u64>,
+}
+
+// Keep the worktree bytes and staged object identity bound to this view.
+// A missing fingerprint allows inspection, but never authorizes a discard.
+#[derive(Default)]
+pub(super) struct DiscardVersions(HashMap<(String, String), [u8; 32]>);
+
+impl DiscardVersions {
+    pub(super) fn capture(
+        canon_root: &Path,
+        snapshot: &Value,
+        raw: &str,
+    ) -> Result<Self, &'static str> {
+        let mut versions = Self::default();
+        // The write parser requires an exact HEAD, which a redacted branch
+        // name cannot provide. Keep the read-only view available in that case.
+        if super::writable(snapshot, false)
+            && let Ok(porcelain) = parse_porcelain(raw, snapshot)
+        {
+            let mut reads = ReviewReads::new();
+            for file in parse_wire_files(snapshot)? {
+                if let Some(version) = discard_version(canon_root, file, &porcelain, &mut reads) {
+                    versions
+                        .0
+                        .insert((file.path.into(), file.status.into()), version);
+                }
+            }
+        }
+        Ok(versions)
+    }
+}
+
+fn discard_version(
+    canon_root: &Path,
+    file: WireFile<'_>,
+    porcelain: &PorcelainState<'_>,
+    reads: &mut ReviewReads,
+) -> Option<[u8; 32]> {
+    if porcelain.is_submodule_or_nested(file.path) {
+        return None;
+    }
+    let mut digest = Sha256::new();
+    let has_worktree = match file.status {
+        "untracked" => true,
+        "renamed" => {
+            let entry = porcelain.renames.get(file.path)?.as_ref()?;
+            digest.update(entry.xy);
+            digest.update(entry.mi);
+            digest.update(entry.mw);
+            digest.update(entry.index_oid);
+            true
+        }
+        "added" | "deleted" | "modified" => {
+            let entry = porcelain.ordinary.get(file.path)?.as_ref()?;
+            digest.update(entry.xy);
+            digest.update(entry.mi);
+            digest.update(entry.mw);
+            digest.update(entry.index_oid);
+            // A replacement at a staged deletion is a separate untracked row.
+            entry.mw != "000000"
+        }
+        _ => return None,
+    };
+    if has_worktree {
+        reads.hash(canon_root, file.path, &mut digest)?;
+    }
+    Some(digest.finalize().into())
 }
 
 struct ResolvedSelection<'a> {
@@ -197,6 +269,7 @@ fn plan_with<R, S, F, O>(
     request: &Value,
     snapshot: &Value,
     fresh: &Value,
+    versions: &DiscardVersions,
     run_git: R,
     safe_text: S,
     check_fields: F,
@@ -226,13 +299,26 @@ where
             &porcelain,
             &mut dir_cache,
         ),
-        None => plan_discard(
-            &canon_root,
-            root_dev,
-            &resolved.files,
-            &porcelain,
-            &mut dir_cache,
-        ),
+        None => {
+            let plan = plan_discard(
+                &canon_root,
+                root_dev,
+                &resolved.files,
+                &porcelain,
+                &mut dir_cache,
+            )?;
+            let mut reads = ReviewReads::new();
+            for &file in &resolved.files {
+                let key = (file.path.to_owned(), file.status.to_owned());
+                let reviewed = versions.0.get(&key).ok_or(DISCARD_UNVERIFIED)?;
+                let current = discard_version(&canon_root, file, &porcelain, &mut reads)
+                    .ok_or(DISCARD_UNVERIFIED)?;
+                if &current != reviewed {
+                    return Err(OPERATION_RESTRICTED);
+                }
+            }
+            Ok(plan)
+        }
     }
 }
 
@@ -1290,6 +1376,7 @@ mod tests {
             req,
             s,
             f,
+            &DiscardVersions::capture(&root.canonicalize().unwrap(), s, raw)?,
             |_, _| Ok(raw.to_owned()),
             safe,
             test_fields,

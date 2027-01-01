@@ -258,7 +258,7 @@ impl Git {
     fn workspace_switch(&mut self, root: &Path, data: &Value) -> Result<Value, &'static str> {
         switch::validate_workspace_switch_request(data)?;
         let failed = || json!({"ok":false,"kind":"failed","suggestWorktree":false});
-        let (fresh, _, repo_root) = status::snapshot_with_root(root)?;
+        let (fresh, _, repo_root, _) = status::snapshot_with_root(root)?;
         if !writable(&fresh, false) {
             return Ok(failed());
         }

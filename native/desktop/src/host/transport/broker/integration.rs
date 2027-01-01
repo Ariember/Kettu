@@ -175,6 +175,77 @@ pub(super) fn fixture(parent: &Path, repo: &Path) {
 }
 
 #[test]
+fn terminal_input_completes_while_usage_refresh_waits_for_http() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let parent = tmp.path().join("desktop");
+    let project = tmp.path().join("project");
+    let profile = resolve_profile(Some(&parent), false).unwrap();
+    let lock = ProfileLock::acquire(&profile).unwrap();
+    fs::create_dir_all(profile.join("state")).unwrap();
+    fs::create_dir_all(&project).unwrap();
+    fs::write(profile.join("state/projects.json"), json!({
+        "version":1,"projects":[{"path":project,"name":"Fixture","addedAt":100,"lastOpenedAt":100}]
+    }).to_string()).unwrap();
+    let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let endpoint = format!("http://{}/v1", server.local_addr().unwrap());
+    fs::write(profile.join("state/providers.json"), json!({
+        "version":1,"providers":[{"id":"relay","name":"Relay","models":[],"endpoints":{"responses":endpoint},
+            "authKind":"none","quotaSpec":{"mode":"auto"}}]
+    }).to_string()).unwrap();
+    lock.release().unwrap();
+    let connection = cold(&parent);
+    let send = |service, token, data| {
+        connection
+            .commands
+            .send_blocking(CommandLine {
+                v: VERSION,
+                id: 0,
+                request: Request::Service {
+                    service,
+                    token,
+                    data,
+                },
+            })
+            .unwrap();
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let (mut client, _) = server.accept().unwrap();
+        let mut line = String::new();
+        BufReader::new(&mut client).read_line(&mut line).unwrap();
+        tx.send(client).unwrap();
+    });
+    send("usage", 3, json!({"action":"refreshExternalQuotas"}));
+    let mut client = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("quota request");
+    send(
+        "terminal",
+        4,
+        json!({"action":"input","project":project,"terminal":"missing-tab","text":"a"}),
+    );
+    let reply = || loop {
+        if let Update::Service(frame) = receive(&connection, 5) {
+            let (token, result) = frame.service_reply();
+            if token != 0 {
+                break (token, result);
+            }
+        }
+    };
+    assert_eq!(reply(), (4, Err("not_found".into())));
+    client
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 24\r\n\r\n{\"version\":1,\"cards\":[]}")
+        .unwrap();
+    let (token, result) = reply();
+    assert_eq!(token, 3);
+    assert_eq!(result.unwrap()["action"], "externalQuotas");
+    finish(connection);
+}
+
+#[test]
 fn terminal_input_can_complete_during_git_and_binding_changes_wait() {
     let (sender, requests) = bounded(2);
     let (responses, events) = bounded(1);

@@ -9,10 +9,10 @@ pub(crate) mod repositories;
 
 #[allow(unused_imports)] // Exposed for UI pane wiring.
 pub(crate) use actions::{
-    DiffEncoding, DirtyConflictOp, DiscardEntry, FAILURE_LOG_PAGE_SIZE, FailureLogPage,
-    FailureLogView, GitDialog, IncomingCommit, IncomingCommits, LastGitFailure, PushTag,
-    RemoteChoice, RemoteMeta, RepoMeta, RepoVisibility, TEXT_ENCODINGS, encoding_display_name,
-    is_valid_branch_name, is_valid_repo_name,
+    DiffEncoding, DirtyConflictOp, FAILURE_LOG_PAGE_SIZE, FailureLogPage, FailureLogView,
+    GitDialog, IncomingCommit, IncomingCommits, LastGitFailure, PushTag, RemoteChoice, RemoteMeta,
+    RepoMeta, RepoVisibility, TEXT_ENCODINGS, encoding_display_name, is_valid_branch_name,
+    is_valid_repo_name,
 };
 use actions::{FollowUpAction, PendingPushCheck, PrGuideFollowUpStage, QueuedWrite};
 pub(crate) use graph::{GraphPage, GraphRefKind, GraphState};
@@ -45,7 +45,7 @@ use gpui_component::input::{InputEvent, InputState, TextareaState};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     rc::Rc,
     sync::Arc,
 };
@@ -56,7 +56,7 @@ pub(crate) type PopoverClose = Rc<PopoverCloseFn>;
 const GRAPH_PAGE_LIMIT: usize = 80;
 const MAX_STASH_MESSAGE_CHARS: usize = 500;
 
-#[derive(Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Change {
     Added,
@@ -77,6 +77,50 @@ pub(crate) struct File {
     pub status: Change,
     pub insertions: Option<usize>,
     pub deletions: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub(crate) struct ChangeKey {
+    pub path: String,
+    pub status: Change,
+}
+
+impl File {
+    pub fn key(&self) -> ChangeKey {
+        ChangeKey {
+            path: self.path.clone(),
+            status: self.status,
+        }
+    }
+}
+
+fn selectable(files: &[File]) -> impl Iterator<Item = ChangeKey> + '_ {
+    files
+        .iter()
+        .filter(|file| file.status != Change::Conflicted)
+        .map(File::key)
+}
+
+fn toggle_selection(files: &[File], selected: &mut BTreeSet<ChangeKey>, index: Option<usize>) {
+    if let Some(index) = index {
+        if let Some(file) = files.get(index)
+            && file.status != Change::Conflicted
+        {
+            let key = file.key();
+            if !selected.remove(&key) {
+                selected.insert(key);
+            }
+        }
+    } else if selected.len()
+        == files
+            .iter()
+            .filter(|f| f.status != Change::Conflicted)
+            .count()
+    {
+        selected.clear();
+    } else {
+        *selected = selectable(files).collect();
+    }
 }
 
 #[derive(Deserialize)]
@@ -171,13 +215,6 @@ pub(crate) struct Repo {
 impl Repo {
     pub fn blocked(&self) -> bool {
         self.operation.is_some() || self.conflicts != 0
-    }
-
-    pub fn selectable(&self) -> impl Iterator<Item = &str> {
-        self.files
-            .iter()
-            .filter(|f| f.status != Change::Conflicted)
-            .map(|f| f.path.as_str())
     }
 
     pub fn fetch_remote(&self) -> Option<String> {
@@ -470,7 +507,7 @@ pub(crate) struct Draft {
     pub dirty_include_untracked: bool,
     pub incoming_open: bool,
     pub pr: PrDraft,
-    pub selected: BTreeSet<String>,
+    pub selected: BTreeSet<ChangeKey>,
     initialized: bool,
 }
 
@@ -669,6 +706,28 @@ impl<'a> ActiveRepoView<'a> {
             .iter()
             .filter(|f| f.status != Change::Conflicted)
             .count()
+    }
+
+    // Commit accepts paths only. Even one checked row is ambiguous if another
+    // change shares that path (e.g. a staged deletion and its replacement).
+    pub fn ambiguous_commit(&self, selected: Option<&BTreeSet<ChangeKey>>) -> bool {
+        let mut seen = HashSet::new();
+        self.files.iter().any(|file| {
+            !seen.insert(file.path.as_str())
+                && selected.is_none_or(|keys| keys.iter().any(|k| k.path == file.path))
+        })
+    }
+
+    fn commit_paths(&self, selected: Option<&BTreeSet<ChangeKey>>) -> Option<Vec<String>> {
+        if self.blocked() || self.ambiguous_commit(selected) {
+            return None;
+        }
+        Some(
+            selectable(self.files)
+                .filter(|key| selected.is_none_or(|keys| keys.contains(key)))
+                .map(|key| key.path)
+                .collect(),
+        )
     }
 
     pub fn fetch_remote(&self) -> Option<String> {
@@ -1071,14 +1130,7 @@ impl State {
         }
         if self.draft.initialized {
             if let Some(repo) = self.repo() {
-                let default_selected: BTreeSet<&str> = repo.selectable().collect();
-                if self.draft.selected.len() != default_selected.len()
-                    || self
-                        .draft
-                        .selected
-                        .iter()
-                        .any(|path| !default_selected.contains(path.as_str()))
-                {
+                if self.draft.selected != selectable(&repo.files).collect() {
                     return true;
                 }
             } else if !self.draft.selected.is_empty() {
@@ -1439,7 +1491,7 @@ impl State {
         }
     }
 
-    pub fn active_selected(&self) -> &BTreeSet<String> {
+    pub fn active_selected(&self) -> &BTreeSet<ChangeKey> {
         if let Some(sub) = &self.active_subrepo {
             &sub.selected
         } else {
@@ -1654,12 +1706,9 @@ impl State {
         let Some(repo) = self.active_repo_view() else {
             return;
         };
-        let paths: Vec<String> = repo
-            .files
-            .iter()
-            .filter(|f| f.status != Change::Conflicted)
-            .map(|f| f.path.clone())
-            .collect();
+        let Some(paths) = repo.commit_paths(None) else {
+            return;
+        };
         if !(1..=1000).contains(&paths.len()) {
             return;
         }
@@ -1693,12 +1742,9 @@ impl State {
             .map(str::to_owned)
             .or_else(|| self.draft.pr.guide.target_base.clone());
         let on_default = repo.branch.is_some() && repo.branch == default_branch.as_deref();
-        let committable: Vec<String> = repo
-            .files
-            .iter()
-            .filter(|f| f.status != Change::Conflicted)
-            .map(|f| f.path.clone())
-            .collect();
+        let Some(committable) = repo.commit_paths(None) else {
+            return;
+        };
         let has_committable = !committable.is_empty();
         let needs_push = repo.can_push().is_some_and(|(_, _, set_up)| set_up)
             || repo.upstream.is_some_and(|up| up.ahead > 0);
@@ -2314,7 +2360,7 @@ impl State {
             return;
         }
         self.dialog = Some(GitDialog::Discard {
-            entries: vec![DiscardEntry {
+            entries: vec![ChangeKey {
                 path: repo_path.to_owned(),
                 status,
             }],
@@ -2648,11 +2694,10 @@ impl State {
             let Some(repo) = sub.repo() else {
                 return;
             };
-            let selectable: Vec<String> = repo.selectable().map(str::to_owned).collect();
-            let chosen: BTreeSet<String> = match &ask.only_paths {
-                None => selectable.into_iter().collect(),
+            let chosen = match &ask.only_paths {
+                None => selectable(&repo.files).collect(),
                 Some(only) => {
-                    let matched: BTreeSet<String> = repo
+                    let matched: BTreeSet<_> = repo
                         .files
                         .iter()
                         .filter(|f| {
@@ -2664,10 +2709,10 @@ impl State {
                                         })
                                 })
                         })
-                        .map(|f| f.path.clone())
+                        .map(File::key)
                         .collect();
                     if matched.is_empty() {
-                        selectable.into_iter().collect()
+                        selectable(&repo.files).collect()
                     } else {
                         matched
                     }
@@ -2683,8 +2728,8 @@ impl State {
             return;
         };
         let workspace = self.workspace.clone();
-        let chosen: BTreeSet<String> = match &ask.only_paths {
-            None => repo.selectable().map(str::to_owned).collect(),
+        let chosen = match &ask.only_paths {
+            None => selectable(&repo.files).collect(),
             Some(only) => {
                 let mut matched = BTreeSet::new();
                 for target in only {
@@ -2692,11 +2737,11 @@ impl State {
                         && let Some(file) = repo.files.get(idx)
                         && file.status != Change::Conflicted
                     {
-                        matched.insert(file.path.clone());
+                        matched.insert(file.key());
                     }
                 }
                 if matched.is_empty() {
-                    repo.selectable().map(str::to_owned).collect()
+                    selectable(&repo.files).collect()
                 } else {
                     matched
                 }
@@ -3553,44 +3598,14 @@ impl State {
         let Some(Snapshot::Repo(repo)) = &self.status else {
             return;
         };
-        let selected = &mut self.draft.selected;
-        if let Some(index) = index {
-            if let Some(file) = repo.files.get(index)
-                && file.status != Change::Conflicted
-                && !selected.remove(&file.path)
-            {
-                selected.insert(file.path.clone());
-            }
-        } else if selected.len() == repo.selectable().count() {
-            selected.clear();
-        } else {
-            *selected = repo.selectable().map(str::to_owned).collect();
-        }
+        toggle_selection(&repo.files, &mut self.draft.selected, index);
     }
 
     fn selected_committable_paths(&self) -> Option<(Vec<String>, Option<String>)> {
-        if let Some(sub) = &self.active_subrepo {
-            let repo = sub.repo()?;
-            if repo.blocked() {
-                return None;
-            }
-            let paths: Vec<_> = repo
-                .selectable()
-                .filter(|p| sub.selected.contains(*p))
-                .map(str::to_owned)
-                .collect();
-            return Some((paths, Some(sub.handle.clone())));
-        }
-        let repo = self.repo()?;
-        if repo.blocked() {
-            return None;
-        }
-        let paths: Vec<_> = repo
-            .selectable()
-            .filter(|p| self.draft.selected.contains(*p))
-            .map(str::to_owned)
-            .collect();
-        Some((paths, None))
+        let paths = self
+            .active_repo_view()?
+            .commit_paths(Some(self.active_selected()))?;
+        Some((paths, self.active_handle().map(str::to_owned)))
     }
 
     /// Upstream CommitBox submits immediately without an extra confirmation dialog.
@@ -3680,33 +3695,12 @@ impl State {
         {
             return;
         }
-        let entries: Vec<DiscardEntry> = if let Some(sub) = &self.active_subrepo {
-            let Some(repo) = sub.repo() else { return };
-            if repo.blocked() {
-                return;
-            }
-            repo.files
-                .iter()
-                .filter(|f| f.status != Change::Conflicted && sub.selected.contains(&f.path))
-                .map(|f| DiscardEntry {
-                    path: f.path.clone(),
-                    status: f.status,
-                })
-                .collect()
-        } else {
-            let Some(repo) = self.repo() else { return };
-            if repo.blocked() {
-                return;
-            }
-            repo.files
-                .iter()
-                .filter(|f| f.status != Change::Conflicted && self.draft.selected.contains(&f.path))
-                .map(|f| DiscardEntry {
-                    path: f.path.clone(),
-                    status: f.status,
-                })
-                .collect()
+        let Some(repo) = self.active_repo_view().filter(|r| !r.blocked()) else {
+            return;
         };
+        let entries: Vec<_> = selectable(repo.files)
+            .filter(|key| self.active_selected().contains(key))
+            .collect();
         if !(1..=1000).contains(&entries.len()) {
             return;
         }
@@ -3722,31 +3716,12 @@ impl State {
         {
             return;
         }
-        let entry = if let Some(sub) = &self.active_subrepo {
-            let Some(repo) = sub.repo() else { return };
-            if repo.blocked() {
-                return;
-            }
-            repo.files
-                .get(index)
-                .filter(|f| f.status != Change::Conflicted)
-                .map(|f| DiscardEntry {
-                    path: f.path.clone(),
-                    status: f.status,
-                })
-        } else {
-            let Some(repo) = self.repo() else { return };
-            if repo.blocked() {
-                return;
-            }
-            repo.files
-                .get(index)
-                .filter(|f| f.status != Change::Conflicted)
-                .map(|f| DiscardEntry {
-                    path: f.path.clone(),
-                    status: f.status,
-                })
-        };
+        let entry = self
+            .active_repo_view()
+            .filter(|r| !r.blocked())
+            .and_then(|r| r.files.get(index))
+            .filter(|f| f.status != Change::Conflicted)
+            .map(File::key);
         let Some(entry) = entry else { return };
         self.dialog = Some(GitDialog::Discard {
             entries: vec![entry],
@@ -3765,17 +3740,13 @@ impl State {
             return;
         }
         let handle = self.active_handle().map(str::to_owned);
-        let serialized: Vec<Value> = entries
-            .iter()
-            .map(|e| json!({"path": e.path, "status": e.status}))
-            .collect();
         let data = Self::attach_handle(
             json!({
                 "action": "discard",
                 "project": self.workspace,
                 "version": self.version,
                 "confirmed": true,
-                "entries": serialized,
+                "entries": entries,
             }),
             handle.as_deref(),
         );
@@ -4844,6 +4815,9 @@ impl State {
                 && data["handle"] == sub.handle
             {
                 sub.refresh();
+                if matches!(self.dialog, Some(GitDialog::Discard { .. })) {
+                    self.dialog = None;
+                }
                 if self.pending.is_some_and(|(_, r)| r.is_subrepo()) {
                     self.pending = None;
                 }
@@ -4909,16 +4883,15 @@ impl State {
                 stage,
             } => match stage {
                 PrGuideFollowUpStage::CommitThenPush => {
-                    let committable: Vec<String> = self
+                    let Some(committable) = self
                         .active_repo_view()
-                        .map(|repo| {
-                            repo.files
-                                .iter()
-                                .filter(|f| f.status != Change::Conflicted)
-                                .map(|f| f.path.clone())
-                                .collect()
-                        })
-                        .unwrap_or_default();
+                        .and_then(|repo| repo.commit_paths(None))
+                    else {
+                        self.draft.pr.guide.phase = None;
+                        self.draft.pr.guide.failed_step = Some(DefaultBranchPrStep::Commit);
+                        self.draft.pr.guide.error = Some("step_failed".to_owned());
+                        return;
+                    };
                     if let Some(msg) = commit_message.filter(|m| !m.trim().is_empty())
                         && !committable.is_empty()
                     {
@@ -5003,10 +4976,8 @@ impl State {
                         }
                         let draft = &mut self.draft;
                         draft.pr.sync_branch(repo.branch.as_deref());
-                        draft.selected = repo
-                            .selectable()
-                            .filter(|p| !draft.initialized || draft.selected.contains(*p))
-                            .map(str::to_owned)
+                        draft.selected = selectable(&repo.files)
+                            .filter(|key| !draft.initialized || draft.selected.contains(key))
                             .collect();
                         draft.initialized = true;
                     }
@@ -6963,6 +6934,18 @@ impl Workbench {
                         ),
                     ),
                 }
+            } else if write.request == Request::Discard
+                && result
+                    .as_ref()
+                    .is_err_and(|code| code == "discard_unverified")
+            {
+                (
+                    WriteOutcome::Failed,
+                    t.tr(
+                        "Nothing discarded. Some files could not be verified. Check read access and exclude files over 20 MiB.",
+                        "未还原任何更改。部分文件无法核验，请检查读取权限并排除超过 20 MiB 的文件。",
+                    ),
+                )
             } else if let Ok(data) = &result
                 && data["kind"] == "dirtyConflict"
                 && let Some(op) = write.dirty_retry_op.clone()
@@ -7009,8 +6992,8 @@ impl Workbench {
                     ),
                     (Request::Discard, true) => t.tr("Changes discarded", "已还原更改"),
                     (Request::Discard, false) => t.tr(
-                        "Could not discard changes. Refresh and try again.",
-                        "还原更改失败，请刷新后重试。",
+                        "Could not discard changes. Refresh and review the files again.",
+                        "还原更改失败，请刷新并重新核对文件。",
                     ),
                     (Request::Switch, true) => t.tr("Branch switched", "已切换分支"),
                     (Request::Switch, false) => t.tr(
@@ -7518,6 +7501,64 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_path_rows_are_independent_for_discard_and_block_path_only_commits() {
+        for subrepo in [false, true] {
+            let mut state = State::default();
+            state.bind(2, "/work");
+            let data = json!({
+                "handle":"child",
+                "kind":"repo","branch":"local","oid":null,"detached":false,"operation":null,
+                "conflicts":0,"insertions":2,"deletions":1,"commits":[],"omitted":0,
+                "files":[
+                    {"path":"a","status":"deleted","insertions":0,"deletions":1},
+                    {"path":"a","status":"untracked","insertions":1,"deletions":0},
+                    {"path":"b","status":"modified","insertions":1,"deletions":0}
+                ]
+            });
+            if subrepo {
+                load(&mut state, 4, &["root"]);
+                let mut sub = SubRepoState::new("child".into(), "child".into(), None);
+                sub.status = Some(serde_json::from_value(data).unwrap());
+                sub.sync_selection();
+                state.active_subrepo = Some(sub);
+            } else {
+                state.pending = Some((4, Request::Status));
+                state.apply(
+                    4,
+                    Request::Status,
+                    ReadResult::decode(Request::Status, Ok(data)),
+                );
+            }
+            assert_eq!(state.active_selected().len(), 3);
+            state.submit_commit("both");
+            assert!(state.take_queued_write().is_none());
+            state.select(None);
+            assert!(state.active_selected().is_empty());
+            state.select(Some(2));
+            state.submit_commit("unrelated");
+            assert_eq!(
+                state.take_queued_write().unwrap().data["paths"],
+                json!(["b"])
+            );
+            state.select(Some(2));
+            state.select(Some(0));
+            assert_eq!(state.active_selected().len(), 1);
+            state.submit_commit("deletion");
+            assert!(state.take_queued_write().is_none());
+            state.request_commit_message();
+            assert!(!state.commit_message_loading);
+            state.review_discard_selected();
+            state.confirm_discard();
+            let write = state.take_queued_write().unwrap();
+            assert_eq!(
+                write.data["entries"],
+                json!([{"path":"a","status":"deleted"}])
+            );
+            assert_eq!(write.data["handle"].as_str(), subrepo.then_some("child"));
+        }
+    }
+
+    #[test]
     fn commit_executes_immediately_bound_to_selected_files_and_version() {
         let mut state = State::default();
         state.bind(2, "/work");
@@ -7544,7 +7585,13 @@ mod tests {
         assert!(state.invalidate(&json!({"action":"changed","version":4,"project":"/work"})));
         load(&mut state, 5, &["a", "b", "new"]);
         assert!(state.take_queued_write().is_none());
-        assert_eq!(state.draft.selected, BTreeSet::from(["b".to_owned()]));
+        assert_eq!(
+            state.draft.selected,
+            BTreeSet::from([ChangeKey {
+                path: "b".into(),
+                status: Change::Modified
+            }])
+        );
         state.submit_commit("ok");
         assert!(state.take_queued_write().is_some());
         state.begin_write(6, Request::Commit);
@@ -7854,7 +7901,10 @@ mod tests {
         state.bind(2, "/repo");
         assert!(state.writing());
         assert!(state.read().is_none());
-        state.draft.selected = BTreeSet::from(["other.rs".to_owned()]);
+        state.draft.selected = BTreeSet::from([ChangeKey {
+            path: "other.rs".into(),
+            status: Change::Modified,
+        }]);
         state.draft.initialized = true;
 
         // Wrong token or wrong row id never completes the in-flight write.
@@ -7868,7 +7918,10 @@ mod tests {
         let _ = state.finish_write(&completed, WriteOutcome::Done);
         assert_eq!(
             state.draft.selected,
-            BTreeSet::from(["other.rs".to_owned()])
+            BTreeSet::from([ChangeKey {
+                path: "other.rs".into(),
+                status: Change::Modified
+            }])
         );
         assert!(state.draft.initialized);
         // Session 2 can now load its own workspace.
@@ -9076,7 +9129,7 @@ mod tests {
         assert_eq!(
             state.dialog,
             Some(GitDialog::Discard {
-                entries: vec![DiscardEntry {
+                entries: vec![ChangeKey {
                     path: "src/main.rs".into(),
                     status: Change::Modified,
                 }]
@@ -9580,7 +9633,10 @@ mod tests {
         );
         assert_eq!(
             state.active_selected(),
-            &BTreeSet::from(["src/app.ts".to_owned()])
+            &BTreeSet::from([ChangeKey {
+                path: "src/app.ts".into(),
+                status: Change::Modified
+            }])
         );
 
         // Focusing an individual file inside the subrepo opens and expands that diff row.
