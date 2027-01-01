@@ -8,7 +8,7 @@ use gpui::{
 
 mod inline;
 use inline::InlineText;
-pub(super) use inline::{InlineCode, Layout};
+pub(super) use inline::{InlineRuns, Layout};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) struct SelectableId {
@@ -246,7 +246,7 @@ impl SelectionState {
                         .layout
                         .position_for_index(range.start)
                         .map_or(seg.bounds.top(), |p| p.y);
-                    let line_h = seg.layout.line_height().max(px(16.0));
+                    let line_h = seg.layout.height_at(top).max(px(16.0));
                     return Some((top, top + line_h));
                 }
                 last_hit = Some((seg, range));
@@ -258,7 +258,7 @@ impl SelectionState {
             .layout
             .position_for_index(range.start)
             .map_or(seg.bounds.top(), |p| p.y);
-        let line_h = seg.layout.line_height().max(px(16.0));
+        let line_h = seg.layout.height_at(top).max(px(16.0));
         Some((top, top + line_h))
     }
 
@@ -424,7 +424,6 @@ impl SelectionState {
             |span: AnchorSpan| !has_vp || (span.bottom > vp.top() && span.top < vp.bottom());
 
         let first_line_span = |seg: &PaintedSegment, from_ix: usize, to_ix: usize| -> AnchorSpan {
-            let line_h = seg.layout.line_height().max(px(18.0));
             let seg_left = seg.bounds.left();
             let seg_right = seg.bounds.right().max(seg_left);
             let from = clamp_char_boundary(&seg.raw_text, from_ix);
@@ -433,6 +432,7 @@ impl SelectionState {
                 .layout
                 .position_for_index(from)
                 .unwrap_or(seg.bounds.origin);
+            let line_h = seg.layout.height_at(start_pt.y).max(px(18.0));
             let end_pt = seg
                 .layout
                 .position_for_index(to)
@@ -777,12 +777,12 @@ impl SelectableText {
         node: SelectableId,
         raw_text: SharedString,
         highlights: Vec<(Range<usize>, HighlightStyle)>,
-        code: Option<InlineCode>,
+        runs: Option<InlineRuns>,
         selection_color: Hsla,
         selection: Rc<RefCell<SelectionState>>,
     ) -> Self {
-        let body = if let Some(code) = code {
-            TextBody::Inline(InlineText::new(raw_text.clone(), highlights, code))
+        let body = if let Some(runs) = runs {
+            TextBody::Inline(InlineText::new(raw_text.clone(), highlights, runs))
         } else {
             let mut text = StyledText::new(raw_text.clone());
             if !highlights.is_empty() {
@@ -1116,13 +1116,13 @@ fn paint_link_icon(
     if start >= end {
         return;
     }
-    let line_h = layout.line_height();
-    if line_h <= px(0.0) {
-        return;
-    }
     let Some(start_pos) = layout.position_for_index(start) else {
         return;
     };
+    let line_h = layout.height_at(start_pos.y);
+    if line_h <= px(0.0) {
+        return;
+    }
     let end_pos = layout
         .position_for_index(end)
         .unwrap_or_else(|| point(bounds.right(), start_pos.y));
@@ -1204,14 +1204,13 @@ fn paint_span_quads(
         return;
     }
 
-    let line_h = layout.line_height();
-    if line_h <= px(0.0) {
-        return;
-    }
-
     let Some(start_pos) = layout.position_for_index(start) else {
         return;
     };
+    let line_h = layout.height_at(start_pos.y);
+    if line_h <= px(0.0) {
+        return;
+    }
     let end_pos = layout
         .position_for_index(end)
         .unwrap_or_else(|| point(bounds.right(), start_pos.y));
@@ -1238,7 +1237,9 @@ fn paint_span_quads(
 
     // Middle full-width rows
     let mut y = start_pos.y + line_h;
-    while y + line_h * 0.5 < end_pos.y {
+    while y + layout.line_height() * 0.5 < end_pos.y {
+        let line_h = layout.height_at(y);
+        let h = (line_h - inset_y * 2.0).max(px(2.0));
         let full_w = bounds.size.width.max(px(3.0));
         let rect = Bounds::new(point(bounds.left(), y + inset_y), size(full_w, h));
         window.paint_quad(fill(rect, color).corner_radii(Corners::all(px(1.5))));
@@ -1248,6 +1249,7 @@ fn paint_span_quads(
     // Last partial row
     let last_w = (end_pos.x - bounds.left()).max(px(0.0));
     if last_w > px(1.0) {
+        let h = (layout.height_at(end_pos.y) - inset_y * 2.0).max(px(2.0));
         let rect = Bounds::new(point(bounds.left(), end_pos.y + inset_y), size(last_w, h));
         window.paint_quad(fill(rect, color).corner_radii(Corners::all(radius)));
     }
@@ -1267,14 +1269,13 @@ fn paint_underline_quads(
         return;
     }
 
-    let line_h = layout.line_height();
-    if line_h <= px(0.0) {
-        return;
-    }
-
     let Some(start_pos) = layout.position_for_index(start) else {
         return;
     };
+    let line_h = layout.height_at(start_pos.y);
+    if line_h <= px(0.0) {
+        return;
+    }
     let end_pos = layout
         .position_for_index(end)
         .unwrap_or_else(|| point(bounds.right(), start_pos.y));
@@ -1301,7 +1302,9 @@ fn paint_underline_quads(
     }
 
     let mut y = start_pos.y + line_h;
-    while y + line_h * 0.5 < end_pos.y {
+    while y + layout.line_height() * 0.5 < end_pos.y {
+        let line_h = layout.height_at(y);
+        let offset_y = (line_h - px(2.5)).max(px(1.0));
         let full_w = bounds.size.width.max(px(2.0));
         let rect = Bounds::new(point(bounds.left(), y + offset_y), size(full_w, thickness));
         window.paint_quad(fill(rect, color));
@@ -1310,6 +1313,7 @@ fn paint_underline_quads(
 
     let last_w = (end_pos.x - bounds.left()).max(px(0.0));
     if last_w > px(1.0) {
+        let offset_y = (layout.height_at(end_pos.y) - px(2.5)).max(px(1.0));
         let rect = Bounds::new(
             point(bounds.left(), end_pos.y + offset_y),
             size(last_w, thickness),

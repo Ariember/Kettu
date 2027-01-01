@@ -156,7 +156,7 @@ impl SyntaxTheme {
 }
 
 /// Math typesetting styling tokens.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MathTheme {
     /// Serif/OpenType Math font family for Latin variables, operators & numerals.
     pub math_font_family: SharedString,

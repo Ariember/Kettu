@@ -41,7 +41,7 @@ fn thread_code_tracks_prose_code_preference_and_zoom() {
     let MdBlockKind::Paragraph(text) = &doc.blocks[0].kind else {
         panic!("expected paragraph");
     };
-    let code = text.inline_code(t, &settings).unwrap();
+    let code = text.inline_runs(t, &settings).unwrap();
     assert_eq!(code.ranges.len(), 1);
     assert_eq!(&text.raw_text[code.ranges[0].clone()], "check");
     assert!((code.size(px(t.prose)) - px(12.134)).abs() < px(0.001));
@@ -51,7 +51,7 @@ fn thread_code_tracks_prose_code_preference_and_zoom() {
     settings.zoom_pct = 150;
     settings.sync_typography_to_theme(&mut t);
     assert_eq!(super::markdown::thread_code_size(t, &settings), 21.75);
-    let code = text.inline_code(t, &settings).unwrap();
+    let code = text.inline_runs(t, &settings).unwrap();
     assert!((code.size(px(t.prose)) - px(22.3)).abs() < px(0.001));
 }
 

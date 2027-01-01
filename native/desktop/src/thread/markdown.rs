@@ -20,19 +20,23 @@ use crate::{
 use super::{
     CopiedTarget,
     selection::{
-        InlineCode, LinkIcon, LinkSpan, SelectableId, SelectableText, SelectionState,
+        InlineRuns, LinkIcon, LinkSpan, SelectableId, SelectableText, SelectionState,
         SourceSegment, link_icon_for_url, push_link_icon_pad,
     },
 };
 
 pub(crate) mod command;
+mod math_delimiters;
 mod media;
 pub(crate) mod mermaid;
 pub(super) mod reply;
+mod svg;
 mod tail;
 
 const CODE_FOLD_THRESHOLD: usize = 20;
 const CODE_FOLD_HEAD_LINES: usize = 7;
+// Bound synchronous TeX shaping per expression. Longer input stays selectable as source.
+const MAX_MATH_BYTES: usize = 8192;
 
 pub(super) const INLINE_CODE_PAD: char = '\u{00A0}';
 
@@ -116,12 +120,19 @@ pub(super) struct InlineSpan {
     pub link: bool,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct MathSpan {
+    pub range: Range<usize>,
+    pub display: bool,
+}
+
 #[derive(Clone, Default)]
 pub(super) struct RichTextData {
     pub raw_text: SharedString,
     pub spans: Arc<[InlineSpan]>,
     pub pad_bytes: Arc<[usize]>,
     pub code_pills: Arc<[Range<usize>]>,
+    math: Arc<[MathSpan]>,
     pub links: Arc<[LinkSpan]>,
     gallery: Option<usize>,
 }
@@ -131,16 +142,27 @@ impl RichTextData {
         self.raw_text.is_empty()
     }
 
-    pub(super) fn inline_code(
+    pub(super) fn inline_runs(
         &self,
         t: Theme,
         settings: &crate::settings::Settings,
-    ) -> Option<InlineCode> {
-        (!self.code_pills.is_empty()).then(|| InlineCode {
+    ) -> Option<InlineRuns> {
+        (!self.code_pills.is_empty() || !self.math.is_empty()).then(|| InlineRuns {
             ranges: self.code_pills.clone(),
             font: settings.code_font(),
             offset: px(code_size_offset(settings)),
             bg: t.c("bg-code-inline"),
+            math: self.math.clone(),
+            math_theme: (!self.math.is_empty()).then(|| {
+                Box::new(
+                    crate::panes::markdown::base_theme(
+                        t,
+                        settings.prose_family(),
+                        settings.code_family(),
+                    )
+                    .math,
+                )
+            }),
         })
     }
 
@@ -200,7 +222,7 @@ impl RichTextData {
             node,
             self.raw_text.clone(),
             highlights,
-            self.inline_code(t, rctx.settings),
+            self.inline_runs(t, rctx.settings),
             t.c("selection"),
             rctx.selection.clone(),
         )
@@ -353,7 +375,7 @@ impl CachedMarkdown {
         out
     }
 
-    /// Returns `code_ix` indices of Mermaid fences containing at least one match for `words`,
+    /// Returns `code_ix` indices of diagram fences containing at least one match for `words`,
     /// so in-page Find can switch them to Source mode when navigating to a match.
     pub(super) fn mermaid_code_indices_matching(&self, words: &[String]) -> Vec<usize> {
         let mut code_ix = 0;
@@ -375,7 +397,7 @@ fn collect_matching_mermaid_code(
         MdBlockKind::Code(code) => {
             let cur = *code_ix;
             *code_ix += 1;
-            if mermaid::is_mermaid_fence(code)
+            if (mermaid::is_mermaid_fence(code) || svg::is_svg_fence(code))
                 && !super::find::find_match_ranges(&code.code, words, &[], 1).is_empty()
             {
                 out.push(cur);
@@ -557,6 +579,7 @@ struct InlineAcc {
     spans: Vec<InlineSpan>,
     pad_bytes: Vec<usize>,
     code_pills: Vec<Range<usize>>,
+    math: Vec<MathSpan>,
     links: Vec<LinkSpan>,
     bold_depth: usize,
     italic_depth: usize,
@@ -663,6 +686,27 @@ impl InlineAcc {
         }
     }
 
+    fn push_math(&mut self, latex: &str, display: bool) {
+        let latex = latex.trim();
+        if latex.is_empty() {
+            return;
+        }
+        if display && !self.buf.is_empty() && !self.buf.ends_with('\n') {
+            self.push_styled("\n", false);
+        }
+        self.push_styled(latex, false);
+        let end = self.buf.len();
+        if latex.len() <= MAX_MATH_BYTES {
+            self.math.push(MathSpan {
+                range: end - latex.len()..end,
+                display,
+            });
+        }
+        if display {
+            self.push_styled("\n", false);
+        }
+    }
+
     fn push_text_with_autolinks(&mut self, s: &str) {
         if s.is_empty() {
             return;
@@ -727,6 +771,7 @@ impl InlineAcc {
             spans: std::mem::take(&mut self.spans).into(),
             pad_bytes: std::mem::take(&mut self.pad_bytes).into(),
             code_pills: std::mem::take(&mut self.code_pills).into(),
+            math: std::mem::take(&mut self.math).into(),
             links: std::mem::take(&mut self.links).into(),
         }
     }
@@ -809,7 +854,7 @@ fn parse_blocks(
         });
     };
 
-    for (event, range) in prepared.events(md_options()) {
+    for (event, range) in math_delimiters::events(slice, &prepared, md_options()) {
         match event {
             Event::Start(tag) => match tag {
                 Tag::Paragraph => {
@@ -1051,6 +1096,18 @@ fn parse_blocks(
                                 original,
                                 base_offset + start,
                             )))
+                        } else if is_fenced
+                            && matches!(
+                                info.trim().to_ascii_lowercase().as_str(),
+                                "math" | "latex" | "katex"
+                            )
+                            && !buf.trim().is_empty()
+                            && buf.len() <= MAX_MATH_BYTES
+                            && !has_unclosed_code_fence(&slice[start..range.end])
+                        {
+                            let mut inline = InlineAcc::default();
+                            inline.push_math(&buf, true);
+                            MdBlockKind::Paragraph(inline.finish())
                         } else {
                             MdBlockKind::Code(build_code_block_data_with_fence(
                                 &info, &buf, is_fenced,
@@ -1253,15 +1310,21 @@ fn parse_blocks(
             }
             Event::InlineMath(math) => {
                 if let Some(inline) = active_inline(&mut stack) {
-                    inline.push_styled(&math, true);
+                    inline.push_math(&math, false);
                 }
             }
             Event::DisplayMath(math) => {
-                let data = build_code_block_data_with_fence("math", &math, false);
-                push_kind(&mut stack, &mut top_blocks, range, MdBlockKind::Code(data));
+                if let Some(inline) = active_inline(&mut stack) {
+                    inline.push_math(&math, true);
+                }
             }
             Event::SoftBreak | Event::HardBreak => {
-                if let Some(inline) = active_inline(&mut stack) {
+                if let Some(inline) = active_inline(&mut stack)
+                    && !inline
+                        .math
+                        .last()
+                        .is_some_and(|m| m.display && m.range.end + 1 == inline.buf.len())
+                {
                     inline.push_styled("\n", false);
                 }
             }
@@ -1917,10 +1980,21 @@ fn render_block_kind(
                 seg_ix: *seg_ix,
             };
             *seg_ix += 1;
-            div()
-                .w_full()
-                .min_w_0()
-                .child(rich.render("md-p", node, rctx, None))
+            let text = rich.render("md-p", node, rctx, None);
+            let paragraph = div().w_full().min_w_0();
+            if let [span] = rich.math.as_ref()
+                && span.display
+                && span.range.len() == rich.raw_text.len()
+            {
+                let id = ((node.msg_ix as u64) << 24) | node.seg_ix as u64;
+                paragraph.child(
+                    kettu_markdown::HorizontalScrollBox::new(("md-equation", id), text, t.dark)
+                        .center_when_fits(true)
+                        .pad_bottom(px(4.)),
+                )
+            } else {
+                paragraph.child(text)
+            }
         }
         MdBlockKind::Heading { level, text } => {
             let node = SelectableId {
@@ -2223,15 +2297,16 @@ fn render_code_frame(
     let t = rctx.theme;
     let key = (rctx.session_ix, rctx.msg_ix, code_ix);
     let is_mermaid = mermaid::is_mermaid_fence(code);
-    let mermaid_source_mode = is_mermaid && rctx.mermaid_source.contains(&key);
+    let is_svg = svg::is_svg_fence(code);
+    let source_mode = rctx.mermaid_source.contains(&key);
     let is_copied = rctx.copied == Some(CopiedTarget::CodeBlock(key));
-    if is_mermaid && is_incomplete && !mermaid_source_mode {
+    if is_mermaid && is_incomplete && !source_mode {
         return mermaid::render_mermaid_streaming_placeholder(key, t, cx);
     }
     let mermaid_parsed = (is_mermaid && !is_incomplete)
         .then(|| mermaid::parse_mermaid_cached(code.code.as_ref(), t.zh));
     if let Some((source_hash, Ok(ref diagram))) = mermaid_parsed
-        && !mermaid_source_mode
+        && !source_mode
     {
         return mermaid::render_mermaid_diagram_stage(
             key,
@@ -2245,7 +2320,11 @@ fn render_code_frame(
     }
     let runnable_command = reply_commands
         .filter(|_| {
-            !is_mermaid && !is_incomplete && !rctx.is_streaming_tail && !rctx.unclosed_fence
+            !is_mermaid
+                && !is_svg
+                && !is_incomplete
+                && !rctx.is_streaming_tail
+                && !rctx.unclosed_fence
         })
         .and_then(|_| {
             command::extract_local_reply_command(
@@ -2277,13 +2356,9 @@ fn render_code_frame(
             (code.code.clone(), 0, code.spans.clone())
         };
 
-    let highlights: Vec<(Range<usize>, HighlightStyle)> = active_spans
-        .iter()
-        .map(|(r, k)| (r.clone(), k.style(t)))
-        .collect();
-
     let compact = !is_runnable
         && !is_mermaid
+        && !is_svg
         && !is_incomplete
         && code.filename.is_none()
         && code.line_count <= 3
@@ -2349,12 +2424,19 @@ fn render_code_frame(
             t,
         });
 
+    if is_svg && !source_mode {
+        return svg::render(key, &code.code, is_incomplete, copy_btn, rctx, cx);
+    }
     if let Some((_, Err(ref err))) = mermaid_parsed
-        && !mermaid_source_mode
+        && !source_mode
     {
         return mermaid::render_mermaid_error_bar(key, &err.to_string(), copy_btn, t, cx);
     }
 
+    let highlights: Vec<(Range<usize>, HighlightStyle)> = active_spans
+        .iter()
+        .map(|(r, k)| (r.clone(), k.style(t)))
+        .collect();
     let wrap_btn = button("code-wrap", t.tr("Wrap lines", "自动换行"))
         .aria_toggled(wrap.into())
         .when(wrap, |d| d.bg(t.c("bg-selected")))
@@ -2550,11 +2632,11 @@ fn render_code_frame(
             })
             .child(div().flex_1())
             .when(
-                is_mermaid && mermaid_parsed.as_ref().is_some_and(|(_, r)| r.is_ok()),
+                is_svg || mermaid_parsed.as_ref().is_some_and(|(_, r)| r.is_ok()),
                 |d| {
                     d.child(mermaid::render_mermaid_source_switch(
                         key,
-                        mermaid_source_mode,
+                        source_mode,
                         t,
                         cx,
                     ))
@@ -2832,6 +2914,66 @@ fn image_fallback_label(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{CachedMarkdown, MdBlockKind, block_gap, heading_style, parse_markdown_slice};
+
+    #[test]
+    fn streaming_math_keeps_prose_order_and_code_ranges() {
+        let mut doc = CachedMarkdown::default();
+        let source = "条件 \\(\\omega=0\\) 处，\n\\[\n2\\omega_c<B\n\\]\n再取 $x_1$ 和 `$y$`。\n\n前$$\\frac{a}{b}$$后";
+        for (i, ch) in source.char_indices() {
+            doc.sync(&source[..i + ch.len_utf8()]);
+        }
+        assert_eq!(doc.blocks.len(), 2);
+        let MdBlockKind::Paragraph(first) = &doc.blocks[0].kind else {
+            panic!("missing prose")
+        };
+        let math = first
+            .math
+            .iter()
+            .map(|m| (&first.raw_text[m.range.clone()], m.display))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            math,
+            [(r"\omega=0", false), (r"2\omega_c<B", true), ("x_1", false)]
+        );
+        assert_eq!(first.code_pills.len(), 1);
+        assert_eq!(&first.raw_text[first.code_pills[0].clone()], "$y$");
+        let mut segments = Vec::new();
+        doc.collect_segments(0, &mut segments);
+        assert_eq!(segments.len(), 2);
+        assert!(
+            segments[0]
+                .raw_text
+                .starts_with("条件 \\omega=0 处，\n2\\omega_c<B\n再取 x_1 和 ")
+        );
+        assert_eq!(segments[1].raw_text.as_ref(), "前\n\\frac{a}{b}\n后");
+    }
+
+    #[test]
+    fn only_complete_formula_fences_are_typeset() {
+        for lang in ["math", "latex", "katex"] {
+            let source = format!("~~~{lang}\n\\begin{{aligned}}\na &= b\n\\end{{aligned}}\n");
+            let mut doc = CachedMarkdown::default();
+            doc.sync(&source);
+            assert!(matches!(doc.blocks[0].kind, MdBlockKind::Code(_)));
+            doc.sync(&format!("{source}~~~"));
+            let MdBlockKind::Paragraph(rich) = &doc.blocks[0].kind else {
+                panic!("missing formula")
+            };
+            assert_eq!(rich.math.len(), 1);
+            assert!(rich.math[0].display);
+            assert_eq!(
+                &rich.raw_text[rich.math[0].range.clone()],
+                "\\begin{aligned}\na &= b\n\\end{aligned}"
+            );
+        }
+    }
+
+    #[test]
+    fn find_exposes_svg_source_at_its_code_index() {
+        let mut doc = CachedMarkdown::default();
+        doc.sync("```rs\nlet x = 1;\n```\n\n```svg\n<svg><path id='mainlobe'/></svg>\n```");
+        assert_eq!(doc.mermaid_code_indices_matching(&["mainlobe".into()]), [1]);
+    }
 
     #[test]
     fn streaming_preserves_cjk_emphasis_breaks_and_source_offsets() {

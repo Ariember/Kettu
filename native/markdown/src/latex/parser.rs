@@ -11,9 +11,22 @@ use super::symbols::{lookup_big_op, lookup_operator_name, lookup_symbol};
 /// Never panics on malformed or partial input — gracefully recovers and preserves
 /// unrecognized commands so live editing never breaks rendering.
 pub fn parse_latex(input: &str) -> MathNode {
-    let mut parser = LatexParser::new(input);
+    parse_at_depth(input, 0)
+}
+
+fn parse_at_depth(input: &str, depth: usize) -> MathNode {
+    let mut parser = LatexParser {
+        src: input,
+        pos: 0,
+        depth,
+        exceeded: false,
+    };
     let nodes = parser.parse_sequence(&[]);
-    collapse_row(nodes)
+    if parser.exceeded {
+        MathNode::UnknownCommand(input.to_owned())
+    } else {
+        collapse_row(nodes)
+    }
 }
 
 fn collapse_row(mut nodes: Vec<MathNode>) -> MathNode {
@@ -27,11 +40,21 @@ fn collapse_row(mut nodes: Vec<MathNode>) -> MathNode {
 struct LatexParser<'a> {
     src: &'a str,
     pos: usize,
+    depth: usize,
+    exceeded: bool,
 }
 
 impl<'a> LatexParser<'a> {
-    fn new(src: &'a str) -> Self {
-        Self { src, pos: 0 }
+    // Untrusted messages can nest both groups and commands without braces.
+    // Bound the parser stack and the depth of the resulting layout tree.
+    fn enter(&mut self) -> bool {
+        if self.depth >= 32 {
+            self.exceeded = true;
+            self.pos = self.src.len();
+            return false;
+        }
+        self.depth += 1;
+        true
     }
 
     fn rest(&self) -> &'a str {
@@ -100,6 +123,9 @@ impl<'a> LatexParser<'a> {
 
     fn parse_sequence(&mut self, stop_tokens: &[&str]) -> Vec<MathNode> {
         let mut nodes = Vec::new();
+        if !self.enter() {
+            return nodes;
+        }
         loop {
             self.skip_ws();
             if self.pos >= self.src.len() {
@@ -120,6 +146,7 @@ impl<'a> LatexParser<'a> {
                 self.bump_char();
             }
         }
+        self.depth -= 1;
         nodes
     }
 
@@ -336,6 +363,15 @@ impl<'a> LatexParser<'a> {
     }
 
     fn parse_command(&mut self) -> Option<MathNode> {
+        if !self.enter() {
+            return None;
+        }
+        let node = self.parse_command_inner();
+        self.depth -= 1;
+        node
+    }
+
+    fn parse_command_inner(&mut self) -> Option<MathNode> {
         let cmd = self.read_command_name()?;
 
         // Explicit spacing commands
@@ -430,7 +466,7 @@ impl<'a> LatexParser<'a> {
                 self.skip_ws();
                 let index = if self.peek_char() == Some('[') {
                     let raw = self.parse_bracket_raw();
-                    Some(Box::new(parse_latex(&raw)))
+                    Some(Box::new(parse_at_depth(&raw, self.depth)))
                 } else {
                     None
                 };
@@ -947,6 +983,13 @@ fn is_cjk_or_ideograph(ch: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deeply_nested_formulas_retain_their_source() {
+        for input in ["{".repeat(1000), r"\sqrt".repeat(1000)] {
+            assert_eq!(parse_latex(&input), MathNode::UnknownCommand(input));
+        }
+    }
 
     #[test]
     fn parses_bayes_boxed_equation() {

@@ -2,6 +2,77 @@
 use super::{CASES, Harness, Message, MouseButton, bounds, px, size};
 
 #[test]
+fn chat_math_fraction_paints_a_rule_and_copies_the_selected_tex() {
+    let latex = "\\frac{\\text{first\nline}}{c}";
+    let mut h = Harness::new(
+        true,
+        true,
+        680.,
+        640.,
+        vec![Message::Assistant(format!("$$\n{latex}\n$$"))],
+    );
+    let formula = bounds("math-display").unwrap();
+    h.window.update(|_, window, _| {
+        let area = formula.scale(window.scale_factor());
+        assert!(window.painted_quads().iter().any(|quad| {
+            area.contains(&quad.bounds.center())
+                && quad.bounds.size.width > area.size.width * 0.8
+                && quad.bounds.size.height < area.size.height * 0.1
+        }));
+    });
+    let start = gpui::point(formula.left() + px(1.), formula.center().y);
+    let end = gpui::point(formula.right() - px(1.), formula.center().y);
+    h.window.simulate_mouse_down(start, MouseButton::Left);
+    h.window.simulate_event(gpui::MouseMoveEvent {
+        position: end,
+        pressed_button: Some(MouseButton::Left),
+        modifiers: Default::default(),
+    });
+    h.window.simulate_mouse_up(end, MouseButton::Left);
+    h.draw();
+    h.update(|app, _, cx| {
+        assert!(app.copy_thread_selection(cx));
+        assert_eq!(
+            cx.read_from_clipboard().unwrap().text().as_deref(),
+            Some(latex)
+        );
+    });
+}
+
+#[test]
+fn chat_math_and_svg_paint_in_prose_and_keep_source_available() {
+    let svg = r#"<svg width="100%" viewBox="0 0 600 220"><path d="M10 10L590 180" stroke="currentColor"/></svg>"#;
+    for (zh, dark, width, height) in CASES {
+        let reply =
+            format!("A `code` \\(\\omega=0\\) 处，\n\\[\n2\\omega_c<B\n\\]\n\n```svg\n{svg}\n```");
+        let mut h = Harness::new(zh, dark, width, height, vec![Message::Assistant(reply)]);
+        h.draw();
+        let inline = bounds("math-inline").unwrap();
+        let display = bounds("math-display").unwrap();
+        let graphic = bounds("svg-preview").unwrap();
+        assert!(inline.size.width > px(0.) && display.size.width > inline.size.width);
+        assert!(inline.bottom() <= display.top() && display.bottom() <= graphic.top());
+        assert!((graphic.size.height - graphic.size.width * (220. / 600.)).abs() < px(2.));
+        assert!(!h.read(|app, _| app.thread.painted_in_thread("<path")));
+        h.window
+            .simulate_click(bounds("code-copy").unwrap().center(), MouseButton::Left);
+        h.read(|_, cx| {
+            assert_eq!(
+                cx.read_from_clipboard().unwrap().text().unwrap().trim(),
+                svg
+            )
+        });
+        h.window.simulate_click(
+            bounds("mermaid-source-toggle").unwrap().center(),
+            MouseButton::Left,
+        );
+        h.draw();
+        assert!(h.read(|app, _| app.thread.painted_in_thread("<path")));
+        assert!(bounds("svg-preview").is_err());
+    }
+}
+
+#[test]
 fn typing_keeps_the_visible_reply_and_paused_scroll_position() {
     for (zh, dark, width, height) in CASES {
         let reply: String = (0..60)

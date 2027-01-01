@@ -1,25 +1,33 @@
 //! GPUI's StyledText uses one size per paragraph. Shape only Markdown with
-//! inline code in separate runs, retaining the original UTF-8 coordinates.
+//! inline code or math in separate runs, retaining the original UTF-8 coordinates.
 use std::{cell::RefCell, ops::Range, rc::Rc, sync::Arc};
 
+use super::super::markdown::MathSpan;
 use gpui::{
     App, AvailableSpace, Bounds, Corners, Font, GlobalElementId, HighlightStyle, Hsla, LayoutId,
     Pixels, Point, ShapedLine, SharedString, Size, TextAlign, TextLayout, TextStyle, WhiteSpace,
     Window, fill, point, px, size,
 };
 use icu_segmenter::LineSegmenter;
+use kettu_markdown::{
+    MathBox, MathStyle, MathTheme,
+    latex::{layout_math, paint_math_box},
+    parse_latex,
+};
 
 const PAD: usize = super::super::markdown::INLINE_CODE_PAD.len_utf8();
 
 #[derive(PartialEq)]
-pub(in crate::thread) struct InlineCode {
+pub(in crate::thread) struct InlineRuns {
     pub ranges: Arc<[Range<usize>]>,
     pub font: Font,
     pub offset: Pixels,
     pub bg: Hsla,
+    pub math: Arc<[MathSpan]>,
+    pub math_theme: Option<Box<MathTheme>>,
 }
 
-impl InlineCode {
+impl InlineRuns {
     pub(in crate::thread) fn size(&self, surrounding: Pixels) -> Pixels {
         surrounding * 0.8667 + self.offset
     }
@@ -29,7 +37,7 @@ impl InlineCode {
 struct Content {
     text: SharedString,
     highlights: Vec<(Range<usize>, HighlightStyle)>,
-    code: InlineCode,
+    runs: InlineRuns,
 }
 
 pub(super) struct InlineText {
@@ -41,13 +49,13 @@ impl InlineText {
     pub(super) fn new(
         text: SharedString,
         highlights: Vec<(Range<usize>, HighlightStyle)>,
-        code: InlineCode,
+        runs: InlineRuns,
     ) -> Self {
         Self {
             content: Rc::new(Content {
                 text,
                 highlights,
-                code,
+                runs,
             }),
             measured: None,
         }
@@ -128,13 +136,22 @@ pub(in crate::thread) struct Rows {
 struct Row {
     range: Range<usize>,
     width: Pixels,
+    top: Pixels,
+    height: Pixels,
+    baseline: Pixels,
+    display: bool,
     pieces: Vec<Piece>,
+}
+
+enum Run {
+    Text(Box<ShapedLine>),
+    Math { layout: Box<MathBox>, len: usize },
 }
 
 struct Piece {
     start: usize,
     x: Pixels,
-    line: Box<ShapedLine>,
+    run: Run,
     code: bool,
     left: Pixels,
     right: Pixels,
@@ -152,34 +169,49 @@ impl Measure {
 
         let mut rows = Vec::new();
         let mut start = 0;
-        let mut ranges = key.content.code.ranges.iter().peekable();
-        for text in key.content.text.split('\n') {
-            let end = start + text.len();
-            let mut row = Row {
-                range: start..end,
-                ..Default::default()
-            };
+        let runs = &key.content.runs;
+        let mut ranges = runs.ranges.iter().peekable();
+        let mut math = runs.math.iter().peekable();
+        let source = key.content.text.as_str();
+        let mut breaks = source.match_indices('\n').map(|(i, _)| i);
+        loop {
             let mut at = start;
-            while let Some(code) = ranges.next_if(|r| r.start < end) {
-                key.push(&mut row, at..code.start - PAD, false, window);
-                key.push(&mut row, code.clone(), true, window);
-                at = code.end + PAD;
+            let mut end = breaks.next().unwrap_or(source.len());
+            let mut row = Row::default();
+            while let Some(span) = math.next_if(|s| s.range.start < end) {
+                // Newlines inside a matrix or aligned equation belong to TeX.
+                while end < span.range.end {
+                    end = breaks.next().unwrap_or(source.len());
+                }
+                key.push_text(&mut row, at..span.range.start, &mut ranges, window);
+                key.push_math(&mut row, span, window);
+                at = span.range.end;
             }
-            key.push(&mut row, at..end, false, window);
-            if let Some(width) = width.filter(|w| *w < row.width) {
-                row.wrap(text, width, &mut rows);
+            key.push_text(&mut row, at..end, &mut ranges, window);
+            row.range = start..end;
+            if let Some(width) = width.filter(|w| *w < row.width && !row.display) {
+                row.wrap(&source[start..end], width, &mut rows);
             } else {
                 rows.push(row);
             }
+            if end == source.len() {
+                break;
+            }
             start = end + 1;
+        }
+        let mut height = px(0.);
+        for row in &mut rows {
+            row.top = height;
+            row.measure_height(key.line_height, key.font_size);
+            height += row.height;
         }
         let widest = rows.iter().map(|row| row.width).fold(px(0.), Pixels::max);
         let rows = Rc::new(Rows {
             width,
-            size: size(widest.ceil(), key.line_height * rows.len() as f32),
+            size: size(widest.ceil(), height),
             line_height: key.line_height,
             align: key.style.text_align,
-            bg: key.content.code.bg,
+            bg: runs.bg,
             rows,
         });
         self.cached.replace(Some(rows.clone()));
@@ -188,6 +220,55 @@ impl Measure {
 }
 
 impl Key {
+    fn push_text<'a>(
+        &self,
+        row: &mut Row,
+        range: Range<usize>,
+        codes: &mut std::iter::Peekable<impl Iterator<Item = &'a Range<usize>>>,
+        window: &Window,
+    ) {
+        let mut at = range.start;
+        while let Some(code) = codes.next_if(|r| r.start < range.end) {
+            self.push(row, at..code.start - PAD, false, window);
+            self.push(row, code.clone(), true, window);
+            at = code.end + PAD;
+        }
+        self.push(row, at..range.end, false, window);
+    }
+
+    fn push_math(&self, row: &mut Row, span: &MathSpan, window: &Window) {
+        let theme = self.content.runs.math_theme.as_ref().expect("math theme");
+        let source = &self.content.text[span.range.clone()];
+        let (style, size) = if span.display {
+            (MathStyle::Display, theme.display_font_size)
+        } else {
+            (
+                MathStyle::Text,
+                f32::from(self.font_size) * theme.inline_scale,
+            )
+        };
+        let layout = layout_math(&parse_latex(source), size, style, theme, window);
+        if layout.ops.is_empty() || !layout.width.is_finite() || layout.width <= 0. {
+            self.push(row, span.range.clone(), false, window);
+            return;
+        }
+        let pad = px(1.);
+        let x = row.width + pad;
+        row.width = x + px(layout.width) + pad;
+        row.display = span.display;
+        row.pieces.push(Piece {
+            start: span.range.start,
+            x,
+            run: Run::Math {
+                layout: Box::new(layout),
+                len: span.range.len(),
+            },
+            code: false,
+            left: pad,
+            right: pad,
+        });
+    }
+
     fn push(&self, row: &mut Row, range: Range<usize>, code: bool, window: &Window) {
         if range.is_empty() {
             return;
@@ -212,7 +293,7 @@ impl Key {
             runs.push(self.style.to_run(range.end - at));
         }
         let (font_size, pad) = if code {
-            let spec = &self.content.code;
+            let spec = &self.content.runs;
             for run in &mut runs {
                 run.font = Font {
                     weight: run.font.weight,
@@ -225,7 +306,13 @@ impl Key {
         } else {
             (self.font_size, px(0.))
         };
-        let text = SharedString::new(&self.content.text[range.clone()]);
+        // Preserve byte offsets when showing the source of an empty multiline equation.
+        let raw = &self.content.text[range.clone()];
+        let text = if raw.contains('\n') {
+            SharedString::from(raw.replace('\n', " "))
+        } else {
+            SharedString::new(raw)
+        };
         let line = window
             .text_system()
             .shape_line(text, font_size, &runs, None);
@@ -234,7 +321,7 @@ impl Key {
         row.pieces.push(Piece {
             start: range.start,
             x,
-            line: Box::new(line),
+            run: Run::Text(Box::new(line)),
             code,
             left: pad,
             right: pad,
@@ -278,6 +365,38 @@ fn wrap_stops(stops: &[Stop], text: &str, width: Pixels) -> Vec<Stop> {
 }
 
 impl Row {
+    fn measure_height(&mut self, line_height: Pixels, font_size: Pixels) {
+        if !self
+            .pieces
+            .iter()
+            .any(|p| matches!(p.run, Run::Math { .. }))
+        {
+            self.height = line_height;
+            return;
+        }
+        let baseline = self
+            .pieces
+            .iter()
+            .find_map(|piece| match &piece.run {
+                Run::Text(line) if !piece.code => {
+                    Some((line_height + line.ascent - line.descent) * 0.5)
+                }
+                _ => None,
+            })
+            .unwrap_or(line_height * 0.5 + font_size * 0.3);
+        let mut above = baseline;
+        let mut below = line_height - baseline;
+        for piece in &self.pieces {
+            if let Run::Math { layout, .. } = &piece.run {
+                let pad = if self.display { 4. } else { 1. };
+                above = above.max(px(layout.ascent + pad));
+                below = below.max(px(layout.descent + pad));
+            }
+        }
+        self.height = (above + below).ceil();
+        self.baseline = above;
+    }
+
     fn wrap(self, text: &str, width: Pixels, rows: &mut Vec<Row>) {
         let mut stops = Vec::new();
         for piece in &self.pieces {
@@ -285,7 +404,10 @@ impl Row {
                 byte: piece.start - if piece.code { PAD } else { 0 },
                 x: piece.x - piece.left,
             });
-            for glyph in piece.line.runs.iter().flat_map(|r| r.glyphs.iter()) {
+            let Run::Text(line) = &piece.run else {
+                continue;
+            };
+            for glyph in line.runs.iter().flat_map(|r| r.glyphs.iter()) {
                 let byte = piece.start + glyph.index;
                 if glyph.index > 0 && byte > stops.last().unwrap().byte {
                     stops.push(Stop {
@@ -304,20 +426,25 @@ impl Row {
         rows.extend(cuts.windows(2).map(|p| Row {
             range: p[0].byte..p[1].byte,
             width: p[1].x - p[0].x,
-            pieces: Vec::new(),
+            ..Default::default()
         }));
         let mut index = 0;
         for mut piece in self.pieces {
             while cuts[index + 1].byte <= piece.start {
                 index += 1;
             }
-            let end = piece.start + piece.line.len();
+            let Run::Text(line) = &piece.run else {
+                piece.x -= cuts[index].x;
+                rows[base + index].pieces.push(piece);
+                continue;
+            };
+            let end = piece.start + line.len();
             if end <= cuts[index + 1].byte {
                 piece.x -= cuts[index].x;
                 rows[base + index].pieces.push(piece);
                 continue;
             }
-            let mut cursor = piece.line.cursor();
+            let mut cursor = line.cursor();
             let mut start = piece.start;
             while start < end {
                 let next = end.min(cuts[index + 1].byte);
@@ -329,7 +456,7 @@ impl Row {
                     } else {
                         px(0.)
                     },
-                    line: Box::new(line),
+                    run: Run::Text(Box::new(line)),
                     code: piece.code,
                     left: if start == piece.start {
                         piece.left
@@ -355,13 +482,18 @@ pub(in crate::thread) enum Layout {
 
 impl Rows {
     fn origin(&self, bounds: Bounds<Pixels>, index: usize) -> Point<Pixels> {
-        let extra = bounds.size.width - self.rows[index].width;
-        let x = match self.align {
+        let row = &self.rows[index];
+        let extra = (bounds.size.width - row.width).max(px(0.));
+        let x = match if row.display {
+            TextAlign::Center
+        } else {
+            self.align
+        } {
             TextAlign::Left => px(0.),
             TextAlign::Center => extra * 0.5,
             TextAlign::Right => extra,
         };
-        bounds.origin + point(x, self.line_height * index as f32)
+        bounds.origin + point(x, row.top)
     }
 }
 
@@ -371,6 +503,18 @@ impl Layout {
             Self::Plain(layout) => layout.line_height(),
             Self::Inline(_, rows) => rows.line_height,
         }
+    }
+
+    pub(super) fn height_at(&self, y: Pixels) -> Pixels {
+        let Self::Inline(bounds, rows) = self else {
+            return self.line_height();
+        };
+        let index = rows
+            .rows
+            .partition_point(|row| row.top + row.height <= y - bounds.top());
+        rows.rows
+            .get(index)
+            .map_or(rows.line_height, |row| row.height)
     }
 
     pub(in crate::thread) fn position_for_index(&self, byte: usize) -> Option<Point<Pixels>> {
@@ -392,9 +536,16 @@ impl Layout {
                 x = piece.x - piece.left;
                 break;
             }
-            if byte <= piece.start + piece.line.len() {
-                x = piece.x + piece.line.x_for_index(byte - piece.start);
-                break;
+            match &piece.run {
+                Run::Text(line) if byte <= piece.start + line.len() => {
+                    x = piece.x + line.x_for_index(byte - piece.start);
+                    break;
+                }
+                Run::Math { layout, len } if byte <= piece.start + len => {
+                    x = piece.x + px(layout.width) * ((byte - piece.start) as f32 / *len as f32);
+                    break;
+                }
+                _ => {}
             }
         }
         Some(rows.origin(bounds, index) + point(x, px(0.)))
@@ -408,7 +559,9 @@ impl Layout {
         if pos.y < bounds.top() {
             return Err(0);
         }
-        let index = ((pos.y - bounds.top()) / rows.line_height) as usize;
+        let index = rows
+            .rows
+            .partition_point(|r| r.top + r.height <= pos.y - bounds.top());
         let Some(row) = rows.rows.get(index) else {
             return Err(rows.rows.last().unwrap().range.end);
         };
@@ -420,11 +573,23 @@ impl Layout {
             if x < piece.x {
                 return Ok(piece.start);
             }
-            if let Some(ix) = piece.line.index_for_x(x - piece.x) {
-                return Ok(piece.start + ix);
-            }
-            if x < piece.x + piece.line.width() + piece.right {
-                return Ok(piece.start + piece.line.len());
+            match &piece.run {
+                Run::Text(line) => {
+                    if let Some(ix) = line.index_for_x(x - piece.x) {
+                        return Ok(piece.start + ix);
+                    }
+                    if x < piece.x + line.width() + piece.right {
+                        return Ok(piece.start + line.len());
+                    }
+                }
+                Run::Math { layout, len } if x < piece.x + px(layout.width) + piece.right => {
+                    return Ok(if x - piece.x < px(layout.width * 0.5) {
+                        piece.start
+                    } else {
+                        piece.start + len
+                    });
+                }
+                _ => {}
             }
         }
         Err(row.range.end)
@@ -441,11 +606,13 @@ impl Layout {
                 for (index, row) in rows.rows.iter().enumerate() {
                     let origin = rows.origin(*bounds, index);
                     for piece in row.pieces.iter().filter(|p| p.code) {
-                        let line = &piece.line;
+                        let Run::Text(line) = &piece.run else {
+                            continue;
+                        };
                         let height = (line.ascent + line.descent + line.font_size * 0.1334)
                             .min(rows.line_height);
                         let rect = Bounds::new(
-                            origin + point(piece.x - piece.left, (rows.line_height - height) * 0.5),
+                            origin + point(piece.x - piece.left, (row.height - height) * 0.5),
                             size(line.width() + piece.left + piece.right, height),
                         );
                         window.paint_quad(fill(rect, rows.bg).corner_radii(Corners::all(px(4.2))));
@@ -466,15 +633,46 @@ impl Layout {
                 for (index, row) in rows.rows.iter().enumerate() {
                     let origin = rows.origin(*bounds, index);
                     for piece in &row.pieces {
-                        if let Err(err) = piece.line.paint(
-                            origin + point(piece.x, px(0.)),
-                            rows.line_height,
-                            TextAlign::Left,
-                            None,
-                            window,
-                            cx,
-                        ) {
-                            eprintln!("Failed to paint inline text: {err}");
+                        match &piece.run {
+                            Run::Math { layout, .. } => {
+                                #[cfg(feature = "visual-tests")]
+                                crate::visual_tests::record_target(
+                                    if row.display {
+                                        "math-display"
+                                    } else {
+                                        "math-inline"
+                                    },
+                                    Bounds::new(
+                                        origin + point(piece.x, row.baseline - px(layout.ascent)),
+                                        size(px(layout.width), px(layout.total_height())),
+                                    ),
+                                );
+                                paint_math_box(
+                                    layout,
+                                    origin.x + piece.x,
+                                    origin.y + row.baseline,
+                                    window,
+                                    cx,
+                                );
+                            }
+                            Run::Text(line) => {
+                                let y = if row.height == rows.line_height || piece.code {
+                                    (row.height - rows.line_height) * 0.5
+                                } else {
+                                    row.baseline
+                                        - (rows.line_height + line.ascent - line.descent) * 0.5
+                                };
+                                if let Err(err) = line.paint(
+                                    origin + point(piece.x, y),
+                                    rows.line_height,
+                                    TextAlign::Left,
+                                    None,
+                                    window,
+                                    cx,
+                                ) {
+                                    eprintln!("Failed to paint inline text: {err}");
+                                }
+                            }
                         }
                     }
                 }

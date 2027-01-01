@@ -438,6 +438,14 @@ impl<'a, S: TextShaper + ?Sized> LayoutCtx<'a, S> {
         if text.is_empty() {
             return MathBox::default();
         }
+        // A TeX text argument can span source lines. GPUI shapes one line at a time.
+        let single_line;
+        let text = if text.contains(['\r', '\n']) {
+            single_line = text.replace("\r\n", " ").replace(['\r', '\n'], " ");
+            &single_line
+        } else {
+            text
+        };
         let shaped = self.shaper.shape_single(text, font, size_px, color);
         let m = self.shaper.metrics(&shaped);
         // Tight visual italic overhang for serif math variables (improves `f^2`, `x_1`, `p(`).

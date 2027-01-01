@@ -134,7 +134,7 @@ pub(crate) fn build_mermaid_theme(
     m
 }
 
-pub(crate) fn build_theme(t: Theme, body_font: &str, mono_font: &str) -> MarkdownTheme {
+pub(crate) fn base_theme(t: Theme, body_font: &str, mono_font: &str) -> MarkdownTheme {
     kettu_markdown::i18n::set_language(t.zh);
     let mut theme = MarkdownTheme::for_dark(t.dark)
         .with_bg(t.c("bg-surface"))
@@ -147,6 +147,14 @@ pub(crate) fn build_theme(t: Theme, body_font: &str, mono_font: &str) -> Markdow
         theme.math.math_font_family = gpui::SharedString::from("Source Serif 4");
     }
 
+    theme.math.color = t.c("text-primary");
+    theme.math.error_color = t.c("danger");
+    theme.math.box_border = t.c("border-strong");
+    theme
+}
+
+pub(crate) fn build_theme(t: Theme, body_font: &str, mono_font: &str) -> MarkdownTheme {
+    let mut theme = base_theme(t, body_font, mono_font);
     theme.mermaid = build_mermaid_theme(t, body_font, mono_font, t.c("bg-surface"));
 
     theme.text_primary = t.c("text-primary");
@@ -168,9 +176,6 @@ pub(crate) fn build_theme(t: Theme, body_font: &str, mono_font: &str) -> Markdow
     theme.checkbox_checked_bg = t.c("control-on");
     theme.checkbox_checked_fg = t.c("on-fill");
     theme.checkbox_border = t.c("border-strong");
-    theme.math.color = t.c("text-primary");
-    theme.math.error_color = t.c("danger");
-    theme.math.box_border = t.c("border-strong");
 
     if let Some(color) = syntax_style(t, "editor").and_then(|s| s.color) {
         theme.syntax.plain = color;
