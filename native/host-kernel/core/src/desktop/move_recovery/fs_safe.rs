@@ -451,7 +451,7 @@ pub(super) fn ensure_safe_subdir(parent: &Path, child: &str) -> ResultOf<PathBuf
 
 pub(super) fn strip_windows_prefix(value: &str) -> String {
     let slashed = value.replace('/', "\\");
-    if slashed.len() >= 8 && slashed[..8].eq_ignore_ascii_case(r"\\?\UNC\") {
+    if slashed.len() >= 8 && slashed.as_bytes()[..8].eq_ignore_ascii_case(br"\\?\UNC\") {
         return format!(r"\\{}", &slashed[8..]);
     }
     if let Some(rest) = slashed.strip_prefix(r"\\?\") {

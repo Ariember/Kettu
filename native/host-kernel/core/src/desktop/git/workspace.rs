@@ -1319,7 +1319,7 @@ fn canonical_key(path: &Path, is_windows: bool) -> Result<String, &'static str> 
 
 fn strip_windows_prefix(value: &str) -> String {
     let slashed = value.replace('/', "\\");
-    if slashed.len() >= 8 && slashed[..8].eq_ignore_ascii_case(r"\\?\UNC\") {
+    if slashed.len() >= 8 && slashed.as_bytes()[..8].eq_ignore_ascii_case(br"\\?\UNC\") {
         format!(r"\\{}", &slashed[8..])
     } else if let Some(rest) = slashed.strip_prefix(r"\\?\") {
         rest.to_owned()

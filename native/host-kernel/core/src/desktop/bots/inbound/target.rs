@@ -482,7 +482,8 @@ fn resolve_official_connector_origin(raw: EnvVar) -> Result<String, &'static str
         return Err("operation_restricted");
     }
     let no_slash = trimmed.trim_end_matches('/');
-    let rest = if no_slash.len() >= 8 && no_slash[..8].eq_ignore_ascii_case("https://") {
+    let rest = if no_slash.len() >= 8 && no_slash.as_bytes()[..8].eq_ignore_ascii_case(b"https://")
+    {
         &no_slash[8..]
     } else {
         return Err("operation_restricted");

@@ -720,7 +720,7 @@ fn redact_named_secret_values(text: &str) -> String {
     while let Some(m) = p.named_secret_word.find_at(text, search_from) {
         let matched = m.as_str();
         if matched.len() >= 7
-            && matched[..7].eq_ignore_ascii_case("signing")
+            && matched.as_bytes()[..7].eq_ignore_ascii_case(b"signing")
             && !is_word_or_camel_boundary(text, m.start())
         {
             search_from = m.end();

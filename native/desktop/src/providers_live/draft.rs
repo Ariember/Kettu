@@ -339,9 +339,9 @@ pub(crate) fn parse_endpoint_url(
         r
     } else if let Some(r) = trimmed.strip_prefix("http://") {
         r
-    } else if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+    } else if trimmed.len() >= 8 && trimmed.as_bytes()[..8].eq_ignore_ascii_case(b"https://") {
         &trimmed[8..]
-    } else if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
+    } else if trimmed.len() >= 7 && trimmed.as_bytes()[..7].eq_ignore_ascii_case(b"http://") {
         &trimmed[7..]
     } else {
         return Err(DraftError::EndpointInvalid(protocol));
@@ -632,6 +632,10 @@ mod tests {
         );
         assert_eq!(
             parse_endpoint_url(Protocol::Chat, "https://example.com:99999/v1"),
+            Err(DraftError::EndpointInvalid(Protocol::Chat))
+        );
+        assert_eq!(
+            parse_endpoint_url(Protocol::Chat, "中文端点地址测试"),
             Err(DraftError::EndpointInvalid(Protocol::Chat))
         );
     }

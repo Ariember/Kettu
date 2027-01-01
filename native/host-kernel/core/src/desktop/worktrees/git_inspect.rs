@@ -1454,7 +1454,7 @@ pub(super) fn parse_dot_git_pointer(text: &str) -> Option<String> {
     let pointer = first_line
         .strip_prefix("gitdir:")
         .or_else(|| {
-            (first_line.len() >= 7 && first_line[..7].eq_ignore_ascii_case("gitdir:"))
+            (first_line.len() >= 7 && first_line.as_bytes()[..7].eq_ignore_ascii_case(b"gitdir:"))
                 .then(|| &first_line[7..])
         })
         .map(str::trim)

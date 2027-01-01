@@ -372,7 +372,7 @@ fn relative_suffix_preserving_case(base: &str, value: &str, is_windows: bool) ->
 }
 
 pub(super) fn move_path(value: &str, mv: &PathMove) -> Option<String> {
-    if value.len() >= 7 && value[..7].eq_ignore_ascii_case("file://") {
+    if value.len() >= 7 && value.as_bytes()[..7].eq_ignore_ascii_case(b"file://") {
         return move_uri(value, mv);
     }
     if !is_absolute_path(value, mv.is_windows) {

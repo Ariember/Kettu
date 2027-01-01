@@ -564,10 +564,7 @@ pub struct NativeCodexDiscoveryResult {
 
 fn codex_trailing_id(name: &str) -> Option<String> {
     let stem = name.strip_suffix(".jsonl")?;
-    if stem.len() < 36 {
-        return None;
-    }
-    let id = &stem[stem.len() - 36..];
+    let id = stem.get(stem.len().checked_sub(36)?..)?;
     is_uuid_36(id).then(|| id.to_ascii_lowercase())
 }
 
@@ -577,7 +574,7 @@ fn codex_leading_id(name: &str) -> Option<String> {
     if bytes.len() < 73 || bytes[bytes.len() - 37] != b'_' {
         return None;
     }
-    let id = &stem[bytes.len() - 73..bytes.len() - 37];
+    let id = stem.get(bytes.len() - 73..bytes.len() - 37)?;
     is_uuid_36(id).then(|| id.to_ascii_lowercase())
 }
 

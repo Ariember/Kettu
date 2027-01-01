@@ -526,9 +526,9 @@ pub(crate) fn sanitize_http_url_no_creds(raw: &str, max_len: usize) -> Option<St
     {
         return None;
     }
-    let rest = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
+    let rest = if trimmed.len() >= 7 && trimmed.as_bytes()[..7].eq_ignore_ascii_case(b"http://") {
         &trimmed[7..]
-    } else if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+    } else if trimmed.len() >= 8 && trimmed.as_bytes()[..8].eq_ignore_ascii_case(b"https://") {
         &trimmed[8..]
     } else {
         return None;

@@ -341,7 +341,7 @@ fn app_display_name(program: &str) -> String {
 fn valid_program(program: &str, runtime: &dyn EditorRuntime) -> bool {
     if cfg!(target_os = "macos")
         && program.len() > 4
-        && program[program.len() - 4..].eq_ignore_ascii_case(".app")
+        && program.as_bytes()[program.len() - 4..].eq_ignore_ascii_case(b".app")
     {
         return runtime.is_dir(program);
     }
@@ -351,7 +351,7 @@ fn valid_program(program: &str, runtime: &dyn EditorRuntime) -> bool {
 fn build_editor_launch_spec(program: &str, target: &str) -> EditorLaunchSpec {
     if cfg!(target_os = "macos")
         && program.len() > 4
-        && program[program.len() - 4..].eq_ignore_ascii_case(".app")
+        && program.as_bytes()[program.len() - 4..].eq_ignore_ascii_case(b".app")
     {
         return EditorLaunchSpec {
             executable: "/usr/bin/open".to_owned(),

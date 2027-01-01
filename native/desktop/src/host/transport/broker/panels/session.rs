@@ -104,7 +104,8 @@ pub(super) fn json_safe_nonneg_u64(val: &Value) -> Option<u64> {
 pub(super) fn parse_rfc3339_ms(raw: &str) -> Option<i64> {
     let s = raw.trim();
     let b = s.as_bytes();
-    if b.len() < 19
+    if !b.is_ascii()
+        || b.len() < 19
         || b[4] != b'-'
         || b[7] != b'-'
         || (b[10] != b'T' && b[10] != b't' && b[10] != b' ')
@@ -478,4 +479,15 @@ pub(super) fn path_if_safe_file(path: PathBuf) -> Option<PathBuf> {
         return None;
     }
     Some(path)
+}
+
+#[cfg(test)]
+mod utf8_tests {
+    use super::*;
+
+    #[test]
+    fn parse_rfc3339_ms_rejects_multibyte_utf8_without_panicking() {
+        assert_eq!(parse_rfc3339_ms("2026-01-01T12:34:中文"), None);
+        assert_eq!(parse_rfc3339_ms("2026-01-01T12:34:56+中文"), None);
+    }
 }

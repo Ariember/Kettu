@@ -159,7 +159,7 @@ pub(super) fn canonical_to_local_action_path(path: &Path) -> Option<String> {
             return None;
         }
         let stripped = strip_windows_prefix(raw);
-        if stripped.len() >= 5 && stripped[..5].eq_ignore_ascii_case("pipe\\") {
+        if stripped.len() >= 5 && stripped.as_bytes()[..5].eq_ignore_ascii_case(b"pipe\\") {
             return None;
         }
         validate_local_action_path(&stripped)

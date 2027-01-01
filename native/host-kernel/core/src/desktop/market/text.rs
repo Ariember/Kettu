@@ -1569,8 +1569,8 @@ pub(crate) fn sanitize_market_multiline(value: &str, max_chars: usize) -> String
         .get_or_init(|| Regex::new(r"(?i)[a-z][a-z0-9+.-]*://\S+").unwrap())
         .replace_all(&cleaned, |caps: &regex::Captures<'_>| {
             let raw = &caps[0];
-            if (raw.len() >= 7 && raw[..7].eq_ignore_ascii_case("http://")
-                || raw.len() >= 8 && raw[..8].eq_ignore_ascii_case("https://"))
+            if (raw.len() >= 7 && raw.as_bytes()[..7].eq_ignore_ascii_case(b"http://")
+                || raw.len() >= 8 && raw.as_bytes()[..8].eq_ignore_ascii_case(b"https://"))
                 && scrub_url_credentials(raw) == raw
             {
                 raw.to_owned()
@@ -2003,5 +2003,15 @@ pub(crate) fn format_harness_label(agent_id: &str) -> String {
         base
     } else {
         format!("{base} ({suffix})")
+    }
+}
+
+#[cfg(test)]
+mod utf8_tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_market_multiline_handles_multibyte_utf8_schemes() {
+        assert_eq!(sanitize_market_multiline("a://中文", 128), "[link]");
     }
 }

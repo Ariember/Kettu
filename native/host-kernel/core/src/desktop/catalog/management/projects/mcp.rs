@@ -1281,9 +1281,9 @@ fn is_valid_http_mcp_url(raw: &str) -> bool {
     if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) || has_control_char(trimmed) {
         return false;
     }
-    let rest = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
+    let rest = if trimmed.len() >= 7 && trimmed.as_bytes()[..7].eq_ignore_ascii_case(b"http://") {
         &trimmed[7..]
-    } else if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+    } else if trimmed.len() >= 8 && trimmed.as_bytes()[..8].eq_ignore_ascii_case(b"https://") {
         &trimmed[8..]
     } else {
         return false;

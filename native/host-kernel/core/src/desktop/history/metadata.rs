@@ -974,10 +974,10 @@ fn build_validated_utc_ms(
 }
 
 fn parse_datetime_prefix(s: &str) -> Option<(i64, &str)> {
-    if s.len() < 16 {
+    let bytes = s.as_bytes();
+    if !bytes.is_ascii() || bytes.len() < 16 {
         return None;
     }
-    let bytes = s.as_bytes();
     if bytes[4] != b'-'
         || bytes[7] != b'-'
         || (bytes[10] != b' ' && bytes[10] != b'T')

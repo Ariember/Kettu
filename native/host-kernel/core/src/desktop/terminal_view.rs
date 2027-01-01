@@ -1709,7 +1709,7 @@ fn redact_named_secret_values<'a>(text: &'a str, p: &RedactPatterns) -> Cow<'a, 
         };
         let matched = m.as_str();
         if matched.len() >= 7
-            && matched[..7].eq_ignore_ascii_case("signing")
+            && matched.as_bytes()[..7].eq_ignore_ascii_case(b"signing")
             && !is_word_or_camel_boundary(bytes, m.start())
         {
             pos = m.end();
@@ -1753,12 +1753,13 @@ fn redact_named_secret_values<'a>(text: &'a str, p: &RedactPatterns) -> Cow<'a, 
             pos = key_end;
             continue;
         }
+        let matched_bytes = matched.as_bytes();
         let mask_numbers = suffix.is_empty()
-            && matched.len() >= 8
-            && matched[..4].eq_ignore_ascii_case("pass")
-            && (matched[matched.len() - 4..].eq_ignore_ascii_case("code")
-                || (matched.len() >= 10
-                    && matched[matched.len() - 6..].eq_ignore_ascii_case("phrase")));
+            && matched_bytes.len() >= 8
+            && matched_bytes[..4].eq_ignore_ascii_case(b"pass")
+            && (matched_bytes[matched_bytes.len() - 4..].eq_ignore_ascii_case(b"code")
+                || (matched_bytes.len() >= 10
+                    && matched_bytes[matched_bytes.len() - 6..].eq_ignore_ascii_case(b"phrase")));
         if let Some((rep, end)) = apply_key_redaction(
             text,
             key_end,

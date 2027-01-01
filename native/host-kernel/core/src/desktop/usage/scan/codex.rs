@@ -1105,10 +1105,7 @@ struct DiscoveredRollout {
 
 fn codex_trailing_id(name: &str) -> Option<String> {
     let stem = name.strip_suffix(".jsonl")?;
-    if stem.len() < 36 {
-        return None;
-    }
-    let id = &stem[stem.len() - 36..];
+    let id = stem.get(stem.len().checked_sub(36)?..)?;
     is_uuid_36(id).then(|| id.to_ascii_lowercase())
 }
 
@@ -1118,7 +1115,7 @@ fn codex_leading_id(name: &str) -> Option<String> {
     if bytes.len() < 73 || bytes[bytes.len() - 37] != b'_' {
         return None;
     }
-    let id = &stem[bytes.len() - 73..bytes.len() - 37];
+    let id = stem.get(bytes.len() - 73..bytes.len() - 37)?;
     is_uuid_36(id).then(|| id.to_ascii_lowercase())
 }
 
@@ -1392,4 +1389,17 @@ pub(super) fn scan_codex(
     }
 
     Ok((true, had_error))
+}
+
+#[cfg(test)]
+mod utf8_tests {
+    use super::*;
+
+    #[test]
+    fn codex_rollout_id_parsers_handle_multibyte_utf8_names() {
+        let trailing = format!("a{}.jsonl", "测试".repeat(10));
+        let leading = format!("a{}_{}.jsonl", "测试".repeat(10), "记录".repeat(6));
+        assert_eq!(codex_trailing_id(&trailing), None);
+        assert_eq!(codex_leading_id(&leading), None);
+    }
 }

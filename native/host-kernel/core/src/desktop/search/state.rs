@@ -398,7 +398,7 @@ fn load_bot_show_work_in_projects(profile: &Path, bot_id: &str) -> Result<bool, 
 
 fn strip_windows_prefix(value: &str) -> String {
     let slashed = value.replace('/', "\\");
-    if slashed.len() >= 8 && slashed[..8].eq_ignore_ascii_case("\\\\?\\UNC\\") {
+    if slashed.len() >= 8 && slashed.as_bytes()[..8].eq_ignore_ascii_case(br"\\?\UNC\") {
         format!("\\\\{}", &slashed[8..])
     } else if let Some(rest) = slashed.strip_prefix("\\\\?\\") {
         rest.to_owned()

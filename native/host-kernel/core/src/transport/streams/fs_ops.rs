@@ -245,7 +245,7 @@ pub(crate) fn is_absolute_root_path(root: &Path) -> bool {
         }
         let stripped = strip_windows_prefix(raw);
         let bytes = stripped.as_bytes();
-        if stripped.len() >= 5 && stripped[..5].eq_ignore_ascii_case("pipe\\") {
+        if bytes.len() >= 5 && bytes[..5].eq_ignore_ascii_case(b"pipe\\") {
             return false;
         }
         let is_drive = bytes.len() >= 3

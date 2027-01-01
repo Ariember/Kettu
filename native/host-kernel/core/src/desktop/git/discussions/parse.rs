@@ -578,6 +578,9 @@ fn parse_utc_offset(tz: &str) -> Option<UtcOffset> {
         _ => return None,
     };
     let rest = &tz[1..];
+    if !rest.is_ascii() {
+        return None;
+    }
     let (h_str, m_str) = match rest.len() {
         5 if rest.as_bytes()[2] == b':' => (&rest[0..2], &rest[3..5]),
         4 => (&rest[0..2], &rest[2..4]),

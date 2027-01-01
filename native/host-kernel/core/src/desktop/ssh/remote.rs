@@ -1223,7 +1223,7 @@ fn ssh_target_text(value: &str) -> Option<&str> {
 /// Mirrors `parseSshTarget` in `src/shared/remote/hosts.ts`.
 fn parse_ssh_target(value: &str) -> Option<String> {
     let target = ssh_target_text(value)?;
-    if target.len() >= 6 && target[..6].eq_ignore_ascii_case("ssh://") {
+    if target.len() >= 6 && target.as_bytes()[..6].eq_ignore_ascii_case(b"ssh://") {
         let rest = &target[6..];
         let address = rest.strip_suffix('/').unwrap_or(rest);
         let at = address.rfind('@');

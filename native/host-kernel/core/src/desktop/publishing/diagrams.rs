@@ -164,7 +164,7 @@ fn fallback_copy(locale: PublishLocale) -> FallbackCopy {
 }
 
 pub fn is_kettu_target(target: &str) -> bool {
-    target.len() >= 6 && target[..6].eq_ignore_ascii_case("kettu:")
+    target.len() >= 6 && target.as_bytes()[..6].eq_ignore_ascii_case(b"kettu:")
 }
 
 pub fn diagram_ref_key(r: &DiagramRef) -> String {
@@ -2306,4 +2306,15 @@ pub fn render_diagram_svg(page: &Value, dark: bool) -> (String, u32, u32) {
 
     out.push_str("</svg>\n");
     (out, vw, vh)
+}
+
+#[cfg(test)]
+mod utf8_tests {
+    use super::*;
+
+    #[test]
+    fn is_kettu_target_handles_multibyte_utf8() {
+        assert!(!is_kettu_target("图片链接"));
+        assert!(is_kettu_target("KETTU:diagram/1"));
+    }
 }

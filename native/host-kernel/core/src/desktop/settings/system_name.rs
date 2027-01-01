@@ -305,15 +305,16 @@ fn parse_windows_product_label(product: &str) -> Option<String> {
     let trimmed = product.trim();
     let bytes = trimmed.as_bytes();
     let mut rest = trimmed;
-    if bytes.len() >= 10 && trimmed[..10].eq_ignore_ascii_case("Microsoft ") {
+    if bytes.len() >= 10 && bytes[..10].eq_ignore_ascii_case(b"Microsoft ") {
         rest = &trimmed[10..];
     }
-    if rest.len() < 8 || !rest[..8].eq_ignore_ascii_case("Windows ") {
+    let rest_bytes = rest.as_bytes();
+    if rest_bytes.len() < 8 || !rest_bytes[..8].eq_ignore_ascii_case(b"Windows ") {
         return None;
     }
     let after = &rest[8..];
     let after_bytes = after.as_bytes();
-    let len = if after.len() >= 6 && after[..6].eq_ignore_ascii_case("Server") {
+    let len = if after_bytes.len() >= 6 && after_bytes[..6].eq_ignore_ascii_case(b"Server") {
         let mut idx = 6;
         if after_bytes.len() >= idx + 5
             && after_bytes[idx] == b' '
@@ -321,7 +322,7 @@ fn parse_windows_product_label(product: &str) -> Option<String> {
         {
             idx += 5;
         }
-        if after.len() >= idx + 3 && after[idx..idx + 3].eq_ignore_ascii_case(" R2") {
+        if after_bytes.len() >= idx + 3 && after_bytes[idx..idx + 3].eq_ignore_ascii_case(b" R2") {
             idx += 3;
         }
         idx
@@ -423,4 +424,19 @@ pub(super) fn format_system_name(
         return format!("{}, {trimmed_arch})", &release[..release.len() - 1]);
     }
     format!("{release} ({trimmed_arch})")
+}
+
+#[cfg(test)]
+mod utf8_tests {
+    use super::*;
+
+    #[test]
+    fn parse_windows_product_label_handles_multibyte_utf8() {
+        assert_eq!(parse_windows_product_label("微软视窗系统 11"), None);
+        assert_eq!(parse_windows_product_label("Microsoft 视窗系统 11"), None);
+        assert_eq!(
+            parse_windows_product_label("Windows Server 2022 中文"),
+            Some("Server 2022".to_owned())
+        );
+    }
 }

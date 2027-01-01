@@ -134,7 +134,7 @@ fn deletions_in(profile: &Path, dir_name: &str) -> ResultOf<BTreeMap<String, Del
 }
 
 fn free_name(name: &str, taken: &HashSet<String>, kept: &HashSet<String>) -> String {
-    if name.len() >= 3 && name[name.len() - 3..].eq_ignore_ascii_case(".md") {
+    if name.len() >= 3 && name.as_bytes()[name.len() - 3..].eq_ignore_ascii_case(b".md") {
         let stem = &name[..name.len() - 3];
         for n in 2u64.. {
             let end = format!("-{n}");
@@ -504,4 +504,16 @@ pub(super) fn memory_folders_total_bytes(profile: &Path, mv: &PathMove) -> Resul
         }
     }
     Ok(total)
+}
+
+#[cfg(test)]
+mod utf8_tests {
+    use super::*;
+
+    #[test]
+    fn free_name_handles_multibyte_utf8_without_md_suffix() {
+        let taken = HashSet::new();
+        let kept = HashSet::new();
+        assert_eq!(free_name("测试a", &taken, &kept), "测试a-2");
+    }
 }
