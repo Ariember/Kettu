@@ -1058,9 +1058,11 @@ impl Workbench {
                     self.live.as_mut().unwrap().startup_project = None;
                 }
                 self.load_live_settings(cx);
-                if !self.native_host() && !self.is_remote_workspace() {
+                if !self.is_remote_workspace() {
                     self.load_live_account(cx);
-                    self.load_live_hosting(cx);
+                    if !self.native_host() {
+                        self.load_live_hosting(cx);
+                    }
                 }
                 if !window.is_visible() {
                     self.sync_host_visibility(false, cx);

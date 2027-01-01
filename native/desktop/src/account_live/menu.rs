@@ -135,7 +135,7 @@ impl Workbench {
             return;
         }
         if self.live_account_signed_in() {
-            self.request_account(Action::Refresh, cx);
+            self.refresh_account_if_due(cx);
         } else if self.live_account.failed
             || matches!(
                 self.live_account.account(),

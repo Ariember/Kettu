@@ -1,5 +1,6 @@
-//! Direct TCP uses two-byte lengths. Browser channels use exactly one binary
+//! Direct TCP uses two-byte lengths. WebSocket channels use exactly one binary
 //! WebSocket message per Noise record. Both feed the same authenticated channel.
+use super::super::relay::Socket;
 use super::server::Web;
 use crate::transport::channel::{ChannelMessage, FramedChannel};
 use crate::transport::framer::encode_stream_frame;
@@ -10,7 +11,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::{sleep, timeout};
 use tokio_tungstenite::{
-    WebSocketStream, accept_hdr_async_with_config,
+    MaybeTlsStream, accept_hdr_async_with_config,
     tungstenite::{
         Message,
         handshake::server::{ErrorResponse, Request, Response},
@@ -21,7 +22,7 @@ use tokio_tungstenite::{
 
 pub(super) enum Wire {
     Socket(TcpStream),
-    Browser(Box<WebSocketStream<TcpStream>>),
+    WebSocket { socket: Box<Socket>, relayed: bool },
 }
 
 fn upgrade(req: &Request, response: Response) -> Result<Response, ErrorResponse> {
@@ -82,10 +83,17 @@ impl Wire {
                 let config = WebSocketConfig::default()
                     .max_message_size(Some(u16::MAX as usize))
                     .max_frame_size(Some(u16::MAX as usize));
-                let socket = accept_hdr_async_with_config(socket, upgrade, Some(config))
-                    .await
-                    .map_err(|_| io::ErrorKind::InvalidData)?;
-                return Ok(Some(Self::Browser(Box::new(socket))));
+                let socket = accept_hdr_async_with_config(
+                    MaybeTlsStream::Plain(socket),
+                    upgrade,
+                    Some(config),
+                )
+                .await
+                .map_err(|_| io::ErrorKind::InvalidData)?;
+                return Ok(Some(Self::WebSocket {
+                    socket: Box::new(socket),
+                    relayed: false,
+                }));
             }
             header.truncate(end + 4);
             socket.read_exact(&mut header).await?;
@@ -110,9 +118,10 @@ impl Wire {
         }
     }
 
-    async fn binary(ws: &mut WebSocketStream<TcpStream>) -> io::Result<Vec<u8>> {
+    async fn binary(ws: &mut Socket, relayed: bool) -> io::Result<Vec<u8>> {
         while let Some(message) = ws.next().await {
             match message.map_err(|_| io::ErrorKind::InvalidData)? {
+                Message::Text(_) if relayed => continue,
                 Message::Binary(data) if !data.is_empty() => return Ok(data.to_vec()),
                 Message::Ping(_) | Message::Pong(_) => continue,
                 _ => return Err(io::ErrorKind::InvalidData.into()),
@@ -132,7 +141,7 @@ impl Wire {
                 socket.read_exact(&mut message).await?;
                 message
             }
-            Self::Browser(ws) => Self::binary(ws).await?,
+            Self::WebSocket { socket, relayed } => Self::binary(socket, *relayed).await?,
         };
         if !(96..=4096).contains(&message.len()) {
             return Err(io::ErrorKind::InvalidData.into());
@@ -147,7 +156,7 @@ impl Wire {
                     encode_stream_frame(&response).map_err(|_| io::ErrorKind::InvalidData)?;
                 socket.write_all(&framed).await
             }
-            Self::Browser(ws) => ws
+            Self::WebSocket { socket, .. } => socket
                 .send(Message::Binary(response.into()))
                 .await
                 .map_err(|_| io::ErrorKind::BrokenPipe.into()),
@@ -157,8 +166,8 @@ impl Wire {
     pub(super) async fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         match self {
             Self::Socket(socket) => socket.read(buffer).await,
-            Self::Browser(ws) => {
-                let data = Self::binary(ws).await?;
+            Self::WebSocket { socket, relayed } => {
+                let data = Self::binary(socket, *relayed).await?;
                 let len = data.len();
                 buffer[..2].copy_from_slice(&(len as u16).to_be_bytes());
                 buffer[2..len + 2].copy_from_slice(&data);
@@ -183,7 +192,7 @@ impl Wire {
             for frame in frames {
                 match self {
                     Self::Socket(socket) => socket.write_all(&frame).await?,
-                    Self::Browser(ws) => ws
+                    Self::WebSocket { socket, .. } => socket
                         .send(Message::Binary(frame[2..].to_vec().into()))
                         .await
                         .map_err(|_| io::ErrorKind::BrokenPipe)?,

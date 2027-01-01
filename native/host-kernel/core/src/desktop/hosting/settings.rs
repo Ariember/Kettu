@@ -393,7 +393,7 @@ pub(super) fn load_effective_settings(
     })
 }
 
-fn is_region_id(value: &str) -> bool {
+pub(super) fn is_region_id(value: &str) -> bool {
     let bytes = value.as_bytes();
     if bytes.is_empty() || bytes.len() > 32 {
         return false;

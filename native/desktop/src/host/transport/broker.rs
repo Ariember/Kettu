@@ -888,6 +888,7 @@ fn serve_profile(
                     }
                 }
             }
+            services.refresh_relays(path);
             let mut deferred = VecDeque::new();
             services.resume_publishing(path, responses)?;
             while !requests.is_closed() {
@@ -1279,6 +1280,7 @@ fn serve_profile(
             }
             if !requests.is_closed()
                 && let Some(direct) = services.direct.take()
+                && direct.bound_port() != 0
             {
                 resume.direct = Some(direct.handoff(&mut direct_relays)?);
             }

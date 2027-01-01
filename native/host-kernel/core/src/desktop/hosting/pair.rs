@@ -9,7 +9,7 @@
 //! Security invariants:
 //! - Uses `crate::transport::channel` (`HandshakeResponder`, `ResponderConfig`, `StaticKeypair`)
 //!   exclusively for Noise cryptography; no custom crypto and no outbound dialing.
-//! - Direct-only: never dials relays, never accepts discovery handshakes, never advertises
+//! - Never dials relays, never accepts discovery handshakes, never advertises
 //!   remote browser capability (`browser` feature stripped).
 //! - Fails closed on missing/corrupt/undecryptable/newer-schema files, symlinks/reparse points,
 //!   unknown keys, `data` role from unpaired peers, and cross-account peers.
@@ -50,6 +50,7 @@ use super::parse::{
     json_safe_u64, normalize_device_name, parse_direct_status, require_positive_int, sanitize_str,
     utf16_len,
 };
+use super::relay::Route;
 use super::store::{MAX_DEVICES_SHOWN, other_account};
 
 use devices::{
@@ -57,10 +58,7 @@ use devices::{
     load_device_store_strict, note_device_connected, persist_paired_device,
 };
 use identity::load_or_create_host_identity;
-use link::{
-    DirectBrowserLink, direct_browser_links, direct_pairing_link, pairing_verification_code,
-    validate_direct_pairing_link,
-};
+use link::{DirectBrowserLink, direct_browser_links, pairing_link, pairing_verification_code};
 
 /// How long a pairing code stays open (5 minutes, matching `PAIRING_TTL_MS`).
 const PAIRING_TTL_MS: i64 = 5 * 60_000;
@@ -428,11 +426,11 @@ impl Pairing {
     /// Handles already-validated local owner pairing requests (`invite`, `cancel`, `answer`,
     /// `copy`, `display`), preserving monotonic `codeId`/`requestId`/`linkRevision` identity
     /// and rejecting unsupported or stale requests with precise error codes.
-    pub fn request(
+    pub(super) fn request(
         &self,
         request: &Value,
         direct_status: &Value,
-        computer_name: &str,
+        route: Option<Route>,
     ) -> Result<(), &'static str> {
         let obj = request.as_object().ok_or(INVALID_REQUEST)?;
         let action = obj
@@ -440,11 +438,12 @@ impl Pairing {
             .and_then(Value::as_str)
             .ok_or(INVALID_REQUEST)?;
         match action {
-            "invite" => self.handle_invite(obj, direct_status, computer_name),
+            "invite" => self.handle_invite(obj, direct_status, route),
             "cancel" => self.handle_cancel(obj),
-            "answer" => self.handle_answer(obj, direct_status),
+            "answer" => self.handle_answer(obj, direct_status, route.is_some()),
             "copy" | "display" => {
-                let mut result = self.handle_copy_or_display(obj, direct_status)?;
+                let mut result =
+                    self.handle_copy_or_display(obj, direct_status, route.is_some())?;
                 scrub_copy_result(&mut result);
                 Ok(())
             }
@@ -455,7 +454,12 @@ impl Pairing {
 
     /// Validates a local owner `copy` or `display` request and returns the exact
     /// `WireHostingCopyResult` payload carrying the invite link only to the local owner.
-    pub fn copy_link(&self, request: &Value, direct_status: &Value) -> Result<Value, &'static str> {
+    pub(super) fn copy_link(
+        &self,
+        request: &Value,
+        direct_status: &Value,
+        relayed: bool,
+    ) -> Result<Value, &'static str> {
         let obj = request.as_object().ok_or(INVALID_REQUEST)?;
         let action = obj
             .get("action")
@@ -464,7 +468,7 @@ impl Pairing {
         if action != "copy" && action != "display" {
             return Err(INVALID_REQUEST);
         }
-        self.handle_copy_or_display(obj, direct_status)
+        self.handle_copy_or_display(obj, direct_status, relayed)
     }
 
     /// Cancels all invitations that have not yet committed their device record.
@@ -513,15 +517,16 @@ impl Pairing {
         &self,
         obj: &Map<String, Value>,
         direct_status: &Value,
-        _computer_name: &str,
+        route: Option<Route>,
     ) -> Result<(), &'static str> {
         check_allowed_keys(obj, &["action"])?;
         let parsed = parse_direct_status(direct_status).ok_or(HOST_START_FAILED)?;
         let addresses = match parsed {
             DirectStatus::Listening { addresses, .. } => addresses,
+            DirectStatus::Off | DirectStatus::Failed { .. } if route.is_some() => Vec::new(),
             DirectStatus::Off | DirectStatus::Failed { .. } => return Err(HOST_START_FAILED),
         };
-        if addresses.is_empty() {
+        if addresses.is_empty() && route.is_none() {
             return Err(AGENT_UNAVAILABLE);
         }
 
@@ -529,7 +534,7 @@ impl Pairing {
         getrandom::fill(&mut secret).map_err(|_| REQUEST_FAILED)?;
 
         let host_key = self.inner.static_key.public_key();
-        let link = match direct_pairing_link(host_key, &secret, &addresses) {
+        let link = match pairing_link(host_key, &secret, &addresses, route.as_ref()) {
             Ok(link) => link,
             Err(err) => {
                 zero_bytes(&mut secret);
@@ -546,7 +551,7 @@ impl Pairing {
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        state.open_new_code(secret, addresses, link, browsers, now, ttl);
+        state.open_new_code(secret, addresses, route, link, browsers, now, ttl);
         zero_bytes(&mut secret);
         Ok(())
     }
@@ -576,6 +581,7 @@ impl Pairing {
         &self,
         obj: &Map<String, Value>,
         direct_status: &Value,
+        relayed: bool,
     ) -> Result<(), &'static str> {
         check_allowed_keys(obj, &["action", "codeId", "requestId", "accept"])?;
         let code_id = require_positive_int(obj.get("codeId"))?;
@@ -587,6 +593,7 @@ impl Pairing {
 
         match parse_direct_status(direct_status) {
             Some(DirectStatus::Listening { .. }) => {}
+            Some(_) if relayed => {}
             _ => return Err(OPERATION_RESTRICTED),
         }
 
@@ -651,6 +658,7 @@ impl Pairing {
         &self,
         obj: &Map<String, Value>,
         direct_status: &Value,
+        relayed: bool,
     ) -> Result<Value, &'static str> {
         check_allowed_keys(obj, &["action", "codeId", "browserIndex", "linkRevision"])?;
         let code_id = require_positive_int(obj.get("codeId"))?;
@@ -669,6 +677,7 @@ impl Pairing {
 
         let current_addresses = match parse_direct_status(direct_status) {
             Some(DirectStatus::Listening { addresses, .. }) => addresses,
+            Some(_) if relayed => Vec::new(),
             _ => return Err(OPERATION_RESTRICTED),
         };
 
@@ -689,7 +698,19 @@ impl Pairing {
         let (expired, link_valid) = match state.pending_link.as_ref() {
             Some(pending) if pending.code_id == code_id => (
                 now >= pending.expires_at,
-                validate_direct_pairing_link(&pending.link),
+                state.active_code.as_ref().is_some_and(|code| {
+                    let Ok(mut expected) = pairing_link(
+                        self.inner.static_key.public_key(),
+                        &code.secret,
+                        &code.addresses,
+                        code.route.as_ref(),
+                    ) else {
+                        return false;
+                    };
+                    let valid = pending.link == expected;
+                    zero_string(&mut expected);
+                    valid
+                }),
             ),
             _ => return Err(CONFLICT),
         };
@@ -1252,6 +1273,7 @@ struct ActiveCode {
     code_id: u64,
     secret: [u8; PSK_LEN],
     addresses: Vec<DirectAddress>,
+    route: Option<Route>,
     expires_at: i64,
     attempts: u32,
     phase: CodePhase,
@@ -1433,6 +1455,7 @@ impl PairingStateMachine {
         &mut self,
         secret: [u8; PSK_LEN],
         addresses: Vec<DirectAddress>,
+        route: Option<Route>,
         link: String,
         browsers: Vec<DirectBrowserLink>,
         now: i64,
@@ -1456,6 +1479,7 @@ impl PairingStateMachine {
             code_id,
             secret,
             addresses,
+            route,
             expires_at,
             attempts: 0,
             phase: CodePhase::Open,
@@ -1717,7 +1741,11 @@ impl PairingStateMachine {
             (code.secret, code.addresses.clone(), code.expires_at)
         };
 
-        let link_res = direct_pairing_link(host_key, &secret, &addresses);
+        let route = self
+            .active_code
+            .as_ref()
+            .and_then(|code| code.route.as_ref());
+        let link_res = pairing_link(host_key, &secret, &addresses, route);
         let direct_web = is_direct_web_enabled(profile);
         let browsers = direct_browser_links(host_key, &secret, &addresses, direct_web);
         zero_bytes(&mut secret);

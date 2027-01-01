@@ -483,8 +483,11 @@ fn native_startup_defers_background_services_until_handoff() {
     sent.extend(h.update(&mut dispatch));
     assert!(sent.iter().any(|a| a == "settings.get"), "{sent:?}");
     assert!(sent.iter().any(|a| a == "usage.limits"), "{sent:?}");
+    let account: Vec<_> = sent.iter().filter(|a| a.starts_with("account.")).collect();
+    assert_eq!(account, ["account.profile"], "{sent:?}");
     h.update(|app, window, cx| {
         assert!(app.native_host());
+        assert!(app.live_account_loaded() && !app.live_account_signed_in());
         assert!(app.live.as_ref().unwrap().startup.is_none());
         assert!(app.onboarding.is_none());
         app.fixture_update(
@@ -501,6 +504,7 @@ fn native_startup_defers_background_services_until_handoff() {
             _ => None,
         })
         .collect();
+    assert!(!services.contains(&"account"), "{services:?}");
     for name in ["inbox", "tasks", "usage"] {
         assert!(
             services.contains(&name),

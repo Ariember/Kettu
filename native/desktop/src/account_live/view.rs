@@ -736,7 +736,7 @@ impl Workbench {
             && self.live_account.refresh_epoch != Some(self.settings.scroll_epoch)
         {
             self.live_account.refresh_epoch = Some(self.settings.scroll_epoch);
-            self.request_account(Action::Refresh, cx);
+            self.refresh_account_if_due(cx);
         }
         let mut page = col().min_w_0().child(page_header(
             t,

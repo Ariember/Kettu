@@ -91,6 +91,7 @@ struct SignInRunning {
 
 #[derive(Default)]
 pub(super) struct Cloud {
+    pub(super) signing_out: bool,
     schedule: Option<Schedule>,
     running: Option<Running>,
     sign_in: Option<SignInRunning>,
@@ -347,7 +348,14 @@ impl Local {
                     .start(task, Some((id, token)), is_sync, self.turns.wake.clone())
             });
         match result {
-            Ok(()) => true,
+            Ok(()) => {
+                if action == "sign-out" {
+                    // Retire sockets before waiting for the remote revoke response.
+                    self.cloud.signing_out = true;
+                    self.refresh_relays(path);
+                }
+                true
+            }
             Err(reason) => {
                 self.cloud.error = Some(reason);
                 false
@@ -425,6 +433,7 @@ impl Local {
             let _ = finished.join.join();
             if !cancelled && !handoff {
                 self.cloud.schedule = None;
+                self.refresh_relays(path);
                 self.publishing_account_changed(path, responses)?;
                 if let Some(Ok(snapshot)) = final_result {
                     services::notify(responses, "account", vec![snapshot])?;
@@ -454,6 +463,8 @@ impl Local {
             if worker.join.join().is_err() {
                 result = Err("request_failed");
             }
+            self.cloud.signing_out = false;
+            self.refresh_relays(path);
             let mut changed = false;
             let mut signed_out = false;
             if let Ok(outcome) = &result {

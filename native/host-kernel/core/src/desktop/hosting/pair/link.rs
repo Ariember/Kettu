@@ -1,4 +1,4 @@
-//! Direct-only v1 pairing link encoding/decoding, browser pairing links, and
+//! Direct and cloud relay pairing link encoding, browser pairing links, and
 //! deterministic 6-digit out-of-band verification codes matching
 //! `src/shared/remote/pairing.ts` and `src/shared/remote/pair-links.ts`.
 
@@ -53,18 +53,56 @@ fn is_pairing_host_chars(host: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b':' | b'_' | b'-'))
 }
 
-/// Encodes a direct-only v1 pairing payload into base64url (without padding), matching
-/// `encodePairing` in `src/shared/remote/pairing.ts`.
 pub(super) fn encode_direct_pairing(
     host_key: &[u8; KEY_LEN],
     secret: &[u8; PSK_LEN],
     addresses: &[DirectAddress],
+) -> Result<String, &'static str> {
+    encode_pairing(host_key, secret, addresses, None)
+}
+
+fn encode_pairing(
+    host_key: &[u8; KEY_LEN],
+    secret: &[u8; PSK_LEN],
+    addresses: &[DirectAddress],
+    route: Option<&super::Route>,
 ) -> Result<String, &'static str> {
     let mut bytes =
         Vec::with_capacity(HEADER_BYTES + addresses.len().min(MAX_PAIRING_ADDRESSES) * 20);
     bytes.push(DIRECT_PAIRING_VERSION);
     bytes.extend_from_slice(host_key);
     bytes.extend_from_slice(secret);
+
+    if let Some(route) = route {
+        // Kettu v2 is community-only. v5 also carries the entitled groups and routing order.
+        let extended = route.groups.contains(&"official");
+        bytes[0] = if extended { 5 } else { 2 };
+        bytes.extend_from_slice(&route.bytes);
+        if extended {
+            let flags =
+                u8::from(route.priority) | 2 | (u8::from(route.groups.contains(&"community")) << 2);
+            bytes.push(flags);
+        }
+        bytes.push(route.urls.len().min(4) as u8);
+        for url in route.urls.iter().take(4) {
+            if !url.is_ascii() || url.len() > u8::MAX as usize {
+                zero_bytes(&mut bytes);
+                return Err("invalid_request");
+            }
+            bytes.push(url.len() as u8);
+            bytes.extend_from_slice(url.as_bytes());
+        }
+        if extended {
+            bytes.push(0); // No private endpoints in a cloud route.
+            bytes.push(route.groups.len() as u8);
+            bytes.extend(
+                route
+                    .groups
+                    .iter()
+                    .map(|slot| u8::from(*slot == "community")),
+            );
+        }
+    }
 
     for addr in addresses.iter().take(MAX_PAIRING_ADDRESSES) {
         if !is_pairing_host_chars(&addr.host) || addr.port == 0 {
@@ -82,61 +120,16 @@ pub(super) fn encode_direct_pairing(
     Ok(encoded)
 }
 
-/// Builds the direct-only v1 pairing link (`https://kettu.sh/pair#<base64url>`).
-pub(super) fn direct_pairing_link(
+pub(super) fn pairing_link(
     host_key: &[u8; KEY_LEN],
     secret: &[u8; PSK_LEN],
     addresses: &[DirectAddress],
+    route: Option<&super::Route>,
 ) -> Result<String, &'static str> {
-    let mut encoded = encode_direct_pairing(host_key, secret, addresses)?;
+    let mut encoded = encode_pairing(host_key, secret, addresses, route)?;
     let link = format!("{PAIRING_URL}#{encoded}");
     zero_string(&mut encoded);
     Ok(link)
-}
-
-/// Validates that `link` is a well-formed direct-only v1 `https://kettu.sh/pair#...` link.
-pub(super) fn validate_direct_pairing_link(link: &str) -> bool {
-    let Some((prefix, fragment)) = link.split_once('#') else {
-        return false;
-    };
-    if prefix != PAIRING_URL || fragment.is_empty() || fragment.len() % 4 == 1 {
-        return false;
-    }
-    if !fragment
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
-        return false;
-    }
-    let Ok(mut bytes) = URL_SAFE_NO_PAD.decode(fragment.as_bytes()) else {
-        return false;
-    };
-    let valid = (|| {
-        if bytes.len() < HEADER_BYTES || bytes[0] != DIRECT_PAIRING_VERSION {
-            return false;
-        }
-        let mut offset = HEADER_BYTES;
-        let mut count = 0usize;
-        while offset < bytes.len() {
-            let len = bytes[offset] as usize;
-            if len == 0 || offset + 1 + len + 2 > bytes.len() {
-                return false;
-            }
-            let Ok(host) = std::str::from_utf8(&bytes[offset + 1..offset + 1 + len]) else {
-                return false;
-            };
-            offset += 1 + len;
-            let port = u16::from_be_bytes([bytes[offset], bytes[offset + 1]]);
-            offset += 2;
-            if !is_pairing_host_chars(host) || port == 0 || count >= MAX_PAIRING_ADDRESSES {
-                return false;
-            }
-            count += 1;
-        }
-        true
-    })();
-    zero_bytes(&mut bytes);
-    valid
 }
 
 /// Builds direct HTTP browser pairing links when direct web client serving is enabled.

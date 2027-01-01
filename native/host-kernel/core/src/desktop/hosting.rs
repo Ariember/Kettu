@@ -8,6 +8,7 @@ pub mod direct;
 mod fs_safe;
 mod pair;
 mod parse;
+mod relay;
 mod settings;
 mod status;
 mod store;
@@ -108,7 +109,10 @@ impl Hosting {
         check_hosting_paths(profile)?;
         assert_supported_devices_version(profile)?;
         let mut settings = load_effective_settings(profile, raw)?;
-        if !settings.remote.direct.enabled {
+        if !settings.remote.direct.enabled
+            && !(settings.cloud
+                && (settings.remote.community_relay || settings.remote.official_relay))
+        {
             return Err(if settings.remote.has_any_relay_enabled(settings.cloud) {
                 "relay_unavailable"
             } else {
@@ -126,7 +130,9 @@ impl Hosting {
             direct::random_direct_port,
         )?
         .ok_or(HOST_START_FAILED)?;
-        settings.remote.direct.port = Some(plan.port);
+        if plan.direct_enabled {
+            settings.remote.direct.port = Some(plan.port);
+        }
         Ok(Activation { plan, settings })
     }
 
@@ -190,21 +196,19 @@ impl Hosting {
         if let Some(server) = server {
             match request {
                 ParsedRequest::Invite | ParsedRequest::Cancel | ParsedRequest::Answer => {
-                    let host = effective
-                        .remote
-                        .name
-                        .clone()
-                        .or_else(|| normalize_device_name(&self.hostname()))
-                        .unwrap_or_else(|| "Oinas".to_owned());
-                    server
-                        .pair()
-                        .request(data, direct.ok_or(HOST_START_FAILED)?, &host)?;
+                    server.pair().request(
+                        data,
+                        direct.ok_or(HOST_START_FAILED)?,
+                        server.relays().route(),
+                    )?;
                     request = ParsedRequest::Status;
                 }
                 ParsedRequest::CopyOrDisplay => {
-                    return server
-                        .pair()
-                        .copy_link(data, direct.ok_or(HOST_START_FAILED)?);
+                    return server.pair().copy_link(
+                        data,
+                        direct.ok_or(HOST_START_FAILED)?,
+                        server.relays().route().is_some(),
+                    );
                 }
                 ParsedRequest::DisconnectDevice => {
                     if data["revision"] != self.revision {
@@ -217,7 +221,11 @@ impl Hosting {
                     server.disconnect(device)?;
                     request = ParsedRequest::Status;
                 }
-                ParsedRequest::RetryRelay | ParsedRequest::Measure | ParsedRequest::ShortCode => {
+                ParsedRequest::RetryRelay | ParsedRequest::Measure => {
+                    server.relays().probe(request == ParsedRequest::Measure)?;
+                    request = ParsedRequest::Status;
+                }
+                ParsedRequest::ShortCode => {
                     return Err("relay_unavailable");
                 }
                 ParsedRequest::RefreshPorts
@@ -253,6 +261,7 @@ impl Hosting {
                 }
                 snapshot["pairing"] = server.pair().snapshot();
                 snapshot["plainTextKey"] = json!(server.pair().plain_text_key());
+                server.relays().project(&mut snapshot["relay"]);
             }
         }
         Ok(snapshot)

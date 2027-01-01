@@ -228,12 +228,26 @@ fn sidebar_account_uses_the_local_profile_and_waits_for_sign_out() {
     projects_click(&mut h, "sidebar-account");
     h.update(|app, window, cx| {
         let (id, token) = request("refresh");
+        app.refresh_sidebar_account(cx);
+        assert_eq!(app.account_name(true), "Reviewer");
         app.receive_account(id, token, Ok(profile(2, true)), window, cx);
         assert_eq!(app.account_name(true), crate::account_live::ACCOUNT_MASK);
+        let _ = app.render_live_account(cx);
     });
     h.draw();
     projects_click(&mut h, "acc-header");
     h.read(|app, _| assert!(app.sidebar.has_popup()));
+    projects_click(&mut h, "sidebar-account");
+    projects_click(&mut h, "sidebar-account");
+    while let Ok(command) = commands.try_recv() {
+        assert!(!matches!(
+            command.request,
+            Request::Service {
+                service: "account",
+                ..
+            }
+        ));
+    }
     projects_click(&mut h, "acc-sign-out");
     h.update(|app, window, cx| {
         let (id, token) = request("sign-out");

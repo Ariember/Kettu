@@ -295,6 +295,24 @@ fn identity_creation_gating_isolation_and_fail_closed() {
 }
 
 #[test]
+fn premium_pairing_encodes_group_flags_and_order_without_a_bare_ip() {
+    let relay = super::Route {
+        id: "eh7ddx5bksrgcytl7bkai36se4".into(),
+        bytes: [7; 16],
+        urls: vec![],
+        groups: vec!["official"],
+        priority: true,
+    };
+    let link = super::link::pairing_link(&[1; 32], &[2; 32], &[], Some(&relay)).unwrap();
+    let bytes = URL_SAFE_NO_PAD
+        .decode(link.split_once('#').unwrap().1)
+        .unwrap();
+    assert_eq!(bytes[0], 5);
+    assert_eq!(&bytes[65..81], &relay.bytes);
+    assert_eq!(&bytes[81..], &[3, 0, 0, 1, 0]);
+}
+
+#[test]
 fn pairing_link_format_and_verification_code_are_interoperable() {
     let host_key: [u8; 32] = std::array::from_fn(|i| i as u8);
     let secret: [u8; 32] = std::array::from_fn(|i| (255 - i) as u8);
@@ -323,7 +341,7 @@ fn full_pairing_confirmation_polling_and_subsequent_ik_auth() {
 
     // Open invite.
     pairing
-        .request(&json!({ "action": "invite" }), &direct, "Studio")
+        .request(&json!({ "action": "invite" }), &direct, None)
         .unwrap();
     assert!(pairing.poll());
     assert!(!pairing.poll());
@@ -336,7 +354,7 @@ fn full_pairing_confirmation_polling_and_subsequent_ik_auth() {
 
     // Copy link returns secret fragment only to local owner.
     let copied = pairing
-        .copy_link(&json!({ "action": "copy", "codeId": 1 }), &direct)
+        .copy_link(&json!({ "action": "copy", "codeId": 1 }), &direct, false)
         .unwrap();
     let link = copied["link"].as_str().unwrap();
     let (link_key, secret) = decode_pairing_secret_from_link(link);
@@ -344,11 +362,7 @@ fn full_pairing_confirmation_polling_and_subsequent_ik_auth() {
 
     // Raw request("display") validates cleanly too.
     pairing
-        .request(
-            &json!({ "action": "display", "codeId": 1 }),
-            &direct,
-            "Studio",
-        )
+        .request(&json!({ "action": "display", "codeId": 1 }), &direct, None)
         .unwrap();
 
     // Device completes IKpsk1 handshake and polls hello while owner confirms.
@@ -376,7 +390,7 @@ fn full_pairing_confirmation_polling_and_subsequent_ik_auth() {
         .request(
             &json!({ "action": "answer", "codeId": 1, "requestId": 1, "accept": true }),
             &direct,
-            "Studio",
+            None,
         )
         .unwrap();
     assert_eq!(pairing.snapshot()["approved"], true);
@@ -421,10 +435,10 @@ fn rejects_unpaired_data_role_unknown_keys_and_five_wrong_psk_attempts() {
     let pairing = new_test_pairing(&profile, &cipher).unwrap();
     let direct = direct_listening_status();
     pairing
-        .request(&json!({ "action": "invite" }), &direct, "Studio")
+        .request(&json!({ "action": "invite" }), &direct, None)
         .unwrap();
     let copied = pairing
-        .copy_link(&json!({ "action": "copy", "codeId": 1 }), &direct)
+        .copy_link(&json!({ "action": "copy", "codeId": 1 }), &direct, false)
         .unwrap();
     let (_, secret) = decode_pairing_secret_from_link(copied["link"].as_str().unwrap());
 
@@ -473,10 +487,10 @@ fn drop_releases_claim_and_expiry_and_stop_cancel_unconfirmed() {
     let pairing = new_test_pairing(&profile, &cipher).unwrap();
     let direct = direct_listening_status();
     pairing
-        .request(&json!({ "action": "invite" }), &direct, "Studio")
+        .request(&json!({ "action": "invite" }), &direct, None)
         .unwrap();
     let copied = pairing
-        .copy_link(&json!({ "action": "copy", "codeId": 1 }), &direct)
+        .copy_link(&json!({ "action": "copy", "codeId": 1 }), &direct, false)
         .unwrap();
     let (_, secret) = decode_pairing_secret_from_link(copied["link"].as_str().unwrap());
     let psk = Psk::new(secret);
@@ -507,7 +521,7 @@ fn drop_releases_claim_and_expiry_and_stop_cancel_unconfirmed() {
     // stop() cancels unconfirmed invite.
     set_now(&pairing, BASE_NOW_MS + super::PAIRING_TTL_MS + 10);
     pairing
-        .request(&json!({ "action": "invite" }), &direct, "Studio")
+        .request(&json!({ "action": "invite" }), &direct, None)
         .unwrap();
     assert_eq!(pairing.snapshot()["codeId"], 2);
     pairing.stop();
@@ -527,10 +541,10 @@ fn cross_account_guard_and_allowed_fail_closed_on_revoked_hidden_and_other_accou
     let pairing = new_test_pairing(&profile, &cipher).unwrap();
     let direct = direct_listening_status();
     pairing
-        .request(&json!({ "action": "invite" }), &direct, "Studio")
+        .request(&json!({ "action": "invite" }), &direct, None)
         .unwrap();
     let copied = pairing
-        .copy_link(&json!({ "action": "copy", "codeId": 1 }), &direct)
+        .copy_link(&json!({ "action": "copy", "codeId": 1 }), &direct, false)
         .unwrap();
     let (_, secret) = decode_pairing_secret_from_link(copied["link"].as_str().unwrap());
     let psk = Psk::new(secret);
@@ -555,7 +569,7 @@ fn cross_account_guard_and_allowed_fail_closed_on_revoked_hidden_and_other_accou
         .request(
             &json!({ "action": "answer", "codeId": 1, "requestId": req_id, "accept": true }),
             &direct,
-            "Studio",
+            None,
         )
         .unwrap();
     let peer = ok_attempt.hello(&ok_hello).unwrap().expect("peer");

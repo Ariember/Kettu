@@ -304,6 +304,7 @@ impl Local {
                 self.cloud.settings_changed(&self.raw, &raw);
                 self.publishing.settings_changed(&self.raw, &raw);
                 self.raw = raw;
+                self.refresh_relays(path);
                 self.settings = settings;
                 self.reschedule(path);
             }
@@ -708,6 +709,7 @@ impl Local {
                     self.cloud.settings_changed(&self.raw, &raw);
                     self.publishing.settings_changed(&self.raw, &raw);
                     self.raw = raw;
+                    self.refresh_relays(path);
                     self.settings = snapshot;
                     if action == "patch" {
                         self.reschedule(path);
@@ -744,7 +746,11 @@ impl Local {
             ),
             "account" => {
                 let reply = self.cloud.service(path, &self.raw, data)?;
-                if matches!(action, "signOut" | "signIn" | "logout") {
+                if matches!(
+                    action,
+                    "sign-out" | "sign-in" | "signOut" | "signIn" | "logout"
+                ) {
+                    self.refresh_relays(path);
                     self.publishing_account_changed(path, responses)?;
                 }
                 Ok(reply)

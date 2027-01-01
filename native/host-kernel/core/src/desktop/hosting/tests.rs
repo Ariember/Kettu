@@ -61,6 +61,32 @@ fn write_account(profile: &Path, account_id: &str) {
 }
 
 #[test]
+fn cloud_relay_only_activation_does_not_open_or_persist_a_direct_port() {
+    let dir = tempdir().unwrap();
+    let profile = dir.path();
+    let raw = json!({
+        "version": 1, "cloud": {"enabled":true},
+        "hosting":{"enabled":false, "direct":{"enabled":false}, "communityRelay":true}
+    });
+    let request = json!({"action":"start", "confirmed":true});
+    let activation = test_hosting()
+        .prepare_start(profile, &raw, &request, &[])
+        .unwrap();
+    assert!(!activation.plan.direct_enabled);
+    assert!(activation.plan.bind.is_empty());
+    assert_eq!(
+        activation.plan.status(&[], &[], &[]).unwrap(),
+        json!({"state":"off"})
+    );
+    activation.commit(profile, &raw).unwrap();
+    let saved: Value =
+        serde_json::from_slice(&fs::read(profile.join("settings.json")).unwrap()).unwrap();
+    assert_eq!(saved["hosting"]["enabled"], true);
+    assert_eq!(saved["hosting"]["direct"]["enabled"], false);
+    assert!(saved["hosting"]["direct"]["port"].is_null());
+}
+
+#[test]
 fn activation_requires_confirmation_and_rechecks_profile_before_commit() {
     let dir = tempdir().unwrap();
     let profile = dir.path();

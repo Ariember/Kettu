@@ -1,4 +1,4 @@
-//! Pure direct-only cold remote listener planning, validated `DirectStatus`
+//! Cold remote listener planning, validated `DirectStatus`
 //! projection from actual bound socket addresses, and `listenChoices` matching
 //! `live-hosting.ts`, `src/remote-host/direct.ts`, `src/remote-host/addresses.ts`,
 //! and `src/shared/remote/listen.ts`.
@@ -8,6 +8,7 @@
 mod server;
 pub mod web;
 mod wire;
+pub(super) use server::Host;
 pub use server::{Server, WebResponder};
 
 use std::collections::{HashMap, HashSet};
@@ -161,6 +162,7 @@ pub(super) fn build_plan(
     let (port, random_port) = match direct.port {
         Some(p) if p >= MIN_OWN_PORT => (p, false),
         Some(_) => return Err(OPERATION_RESTRICTED),
+        None if !direct.enabled => (0, false),
         None => (pick_random_port()?, true),
     };
     let scoped = direct.listen.is_some();

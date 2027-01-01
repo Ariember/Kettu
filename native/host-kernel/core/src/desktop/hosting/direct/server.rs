@@ -1,6 +1,8 @@
 //! Listener-owned Noise responder. No inbound socket is ever forwarded to a
 //! worker. Only confirmed device records can reach the desktop Data Lane.
 use super::super::pair::{Pairing, Peer};
+use super::super::relay::{Relays, Socket};
+use super::super::settings::load_effective_settings;
 #[cfg(all(test, windows))]
 mod tests;
 use super::wire::Wire;
@@ -18,7 +20,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, oneshot};
 use tokio::time::{sleep, timeout};
 
@@ -47,10 +49,12 @@ struct Clients {
     live: HashMap<u64, Live>,
 }
 
-struct Host {
+pub(in super::super) struct Host {
     name: String,
     addresses: Value,
     pair: Pairing,
+    relays: Relays,
+    relay_only: bool,
     clients: Mutex<Clients>,
     web: Option<Web>,
     listeners: AtomicUsize,
@@ -124,7 +128,7 @@ impl Drop for Connection {
     }
 }
 
-/// Owns all accepted sessions on the direct listener.
+/// Owns the same authenticated responder for direct and relayed sessions.
 pub struct Server {
     host: Arc<Host>,
     stop: Option<oneshot::Sender<()>>,
@@ -138,8 +142,9 @@ impl Server {
         addresses: Value,
         sockets: Vec<Bound>,
         web: Option<(PathBuf, WebResponder)>,
+        direct_enabled: bool,
     ) -> Result<Self, &'static str> {
-        if sockets.is_empty() {
+        if sockets.is_empty() == direct_enabled {
             return Err("host_start_failed");
         }
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -162,6 +167,8 @@ impl Server {
             name,
             addresses,
             pair: Pairing::new(profile)?,
+            relays: Relays::new(),
+            relay_only: !direct_enabled,
             clients: Mutex::new(Clients::default()),
             web: web.map(|(root, serve)| Web {
                 root,
@@ -186,7 +193,10 @@ impl Server {
                             host.changed.store(true, Ordering::Release);
                         });
                     }
-                    let _ = stopped.await;
+                    tokio::select! {
+                        _ = stopped => {}
+                        _ = owner.relays.serve(owner.clone()) => {}
+                    }
                 });
                 runtime.shutdown_timeout(Duration::from_millis(500));
             })
@@ -199,7 +209,7 @@ impl Server {
     }
 
     pub fn listening(&self) -> bool {
-        self.host.listeners.load(Ordering::Acquire) != 0
+        (self.host.relay_only || self.host.listeners.load(Ordering::Acquire) != 0)
             && !self.host.stopped.load(Ordering::Acquire)
             && self.worker.as_ref().is_some_and(|w| !w.is_finished())
     }
@@ -208,8 +218,29 @@ impl Server {
         &self.host.pair
     }
 
+    pub(in super::super) fn relays(&self) -> &Relays {
+        &self.host.relays
+    }
+
+    pub fn refresh_relays(&self, profile: &Path, raw: &Value, signing_out: bool) {
+        if signing_out {
+            self.host.relays.stop();
+            self.host.changed.store(true, Ordering::Release);
+            return;
+        }
+        match load_effective_settings(profile, raw) {
+            Ok(settings) => self.host.relays.configure(profile, &settings),
+            Err(reason) => {
+                self.host.relays.stop();
+                eprintln!("Could not apply relay settings ({reason})");
+            }
+        }
+    }
+
     pub fn changed(&self) -> bool {
-        self.host.pair.poll() | self.host.changed.swap(false, Ordering::AcqRel)
+        self.host.pair.poll()
+            | self.host.relays.changed()
+            | self.host.changed.swap(false, Ordering::AcqRel)
     }
 
     pub(crate) fn online(&self) -> HashSet<String> {
@@ -267,7 +298,7 @@ async fn serve(listener: TcpListener, host: Arc<Host>) {
         if let Some(conn) = Connection::new(host.clone(), address.ip()) {
             tokio::spawn(async move {
                 // Peer-controlled framing failures close only this socket.
-                let _ = session(conn, socket).await;
+                let _ = session(conn, Wire::Socket(socket)).await;
             });
         }
     }
@@ -281,12 +312,37 @@ fn decode(channel: &mut FramedChannel, bytes: &[u8]) -> io::Result<Vec<ChannelMe
     Ok(incoming)
 }
 
-async fn session(conn: Connection, socket: TcpStream) -> io::Result<()> {
+impl Host {
+    pub(in super::super) async fn accept_relay(self: Arc<Self>, socket: Box<Socket>) {
+        let Ok(remote) = socket.get_ref().get_ref().peer_addr() else {
+            return;
+        };
+        if let Some(conn) = Connection::new(self, remote.ip()) {
+            // A relay authenticates the host, never the connecting device.
+            let _ = session(
+                conn,
+                Wire::WebSocket {
+                    socket,
+                    relayed: true,
+                },
+            )
+            .await;
+        }
+    }
+}
+
+async fn session(conn: Connection, incoming: Wire) -> io::Result<()> {
     let host = &conn.host;
     let mut buffer = vec![0; u16::MAX as usize + 2];
     let opened = timeout(HELLO, async {
-        let Some(mut wire) = Wire::accept(socket, host.web.clone()).await? else {
-            return Ok::<_, io::Error>(None);
+        let mut wire = match incoming {
+            Wire::Socket(socket) => {
+                let Some(wire) = Wire::accept(socket, host.web.clone()).await? else {
+                    return Ok::<_, io::Error>(None);
+                };
+                wire
+            }
+            other => other,
         };
         let first = wire.first().await?;
         let pair = host.pair.clone();
@@ -379,13 +435,16 @@ async fn session(conn: Connection, socket: TcpStream) -> io::Result<()> {
     } else {
         "linux"
     };
-    let welcome = json!({
+    let mut welcome = json!({
         "type":"welcome", "protocol":version,
         "host":{"name":host.name, "platform":platform, "version":env!("CARGO_PKG_VERSION")},
         "features":[DATA_LANE_FEATURE], "role":"owner", "terminal":false,
         "device":{"id":peer.id,"name":peer.name},
         "addresses":if data { json!([]) } else { host.addresses.clone() },
     });
+    if !data && let Some(route) = host.relays.route() {
+        welcome["relay"] = route.welcome();
+    }
     wire.send(&mut channel, ChannelMessage::Json(welcome))
         .await?;
     let started = Instant::now();

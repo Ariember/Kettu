@@ -80,7 +80,7 @@ impl Direct {
     }
 
     pub(in super::super) fn bound_port(&self) -> u16 {
-        if self.server().is_some() {
+        if self.plan.direct_enabled && self.server().is_some() {
             self.plan.port
         } else {
             0
@@ -111,12 +111,8 @@ impl Direct {
             }
         }
         let status = self.plan.status(&bound, &failures, &self.interfaces)?;
-        if sockets.is_empty() {
-            return Err(if self.plan.direct_enabled {
-                "listener_bind_failed"
-            } else {
-                "relay_unavailable"
-            });
+        if sockets.is_empty() && self.plan.direct_enabled {
+            return Err("listener_bind_failed");
         }
         let web = self
             .web
@@ -125,9 +121,13 @@ impl Direct {
         self.running = Some(Server::start(
             &self.profile,
             self.plan.computer_name.clone(),
-            status["addresses"].clone(),
+            status
+                .get("addresses")
+                .cloned()
+                .unwrap_or_else(|| json!([])),
             sockets,
             web,
+            self.plan.direct_enabled,
         )?);
         self.status = Some(status);
         Ok(())
@@ -151,6 +151,12 @@ impl Direct {
 }
 
 impl Local {
+    pub(in super::super) fn refresh_relays(&self, path: &Path) {
+        if let Some(server) = self.direct.as_ref().and_then(Direct::server) {
+            server.refresh_relays(path, &self.raw, self.cloud.signing_out);
+        }
+    }
+
     fn hosting_snapshot(&mut self, path: &Path, data: &Value) -> ResultOf<Value> {
         let server = self.direct.as_ref().and_then(Direct::server);
         let status = self.direct.as_ref().and_then(|d| d.status.as_ref());
@@ -269,7 +275,11 @@ impl Local {
                             self.reload_settings(path);
                         }
                         self.direct = Some(listener);
+                        self.refresh_relays(path);
                     }
+                    return self.hosting_snapshot(path, &json!({"action":"status"}));
+                }
+                if action == "configure" {
                     return self.hosting_snapshot(path, &json!({"action":"status"}));
                 }
             }
@@ -467,6 +477,35 @@ mod tests {
         let pushed = pushed.unwrap();
         assert_eq!(pushed["pairing"], invite["pairing"]);
         assert!(pushed["revision"].as_u64().unwrap() > invite["revision"].as_u64().unwrap());
+        finish(connection);
+    }
+
+    #[test]
+    fn relay_only_startup_reports_signed_out_without_opening_a_direct_listener() {
+        use crate::host::transport::broker::{
+            integration::ask,
+            tests::{cold, finish},
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let path = resolve_profile(Some(temp.path()), false).unwrap();
+        let lock = ProfileLock::acquire(&path).unwrap();
+        let raw = json!({
+            "version":1, "cloud":{"enabled":true},
+            "hosting":{"enabled":true, "direct":{"enabled":false}, "communityRelay":true}
+        });
+        std::fs::write(path.join("settings.json"), raw.to_string()).unwrap();
+        lock.release().unwrap();
+        let connection = cold(temp.path());
+        let status = ask(&connection, "hosting", 3, json!({"action":"status"}), false).unwrap();
+        assert_eq!(status["enabled"], true);
+        assert_eq!(status["directEnabled"], false);
+        assert_eq!(status["state"], "off");
+        assert!(status.get("port").is_none());
+        assert_eq!(status["addresses"], json!([]));
+        assert_eq!(status["relay"]["issue"], "signed_out");
+        let stopped = ask(&connection, "hosting", 4, json!({"action":"stop"}), false).unwrap();
+        assert_eq!(stopped["enabled"], false);
+        assert!(stopped["relay"].get("issue").is_none());
         finish(connection);
     }
 
