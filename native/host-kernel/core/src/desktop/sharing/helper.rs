@@ -16,8 +16,19 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+use super::fs_safe::hex_lower;
 use super::manifest::{REMOTE_DESKTOP_IPC_PROTOCOL_VERSION, REMOTE_DESKTOP_PLUGIN_ID};
 use super::parse::SharingMode;
+
+mod bus;
+mod protocol;
+#[cfg(test)]
+mod tests;
+mod transport;
+
+pub use bus::{ViewerBus, ViewerEvent, ViewerStreams};
+
+use bus::BusOwner;
 
 const READY_TIMEOUT: Duration = Duration::from_secs(10);
 const RPC_TIMEOUT: Duration = Duration::from_secs(10);
@@ -86,6 +97,9 @@ pub struct ViewerSummary {
 pub(super) trait HelperBridge: Send {
     fn run_state(&self) -> HelperRunState;
     fn state(&self) -> HelperState;
+    fn bus(&self) -> Option<ViewerBus> {
+        None
+    }
     fn poll_state(&mut self);
     fn ensure_started(&mut self, binary_path: &Path) -> Result<HelperState, HelperError>;
     fn probe(&mut self) -> Result<HelperState, HelperError>;
@@ -145,6 +159,7 @@ struct RunningHelper {
     stdin: ChildStdin,
     events: Receiver<StdioEvent>,
     reader: Option<JoinHandle<()>>,
+    bus: BusOwner,
 }
 
 /// Production helper bridge speaking `kettu.handshake` and `rd.*` JSON-line stdio IPC.
@@ -187,6 +202,12 @@ impl LocalHelperBridge {
                 accessibility: acc,
             };
         }
+        if let Some(raw_displays) = msg.get("displays")
+            && let Some(displays) = protocol::parse_displays(raw_displays)
+            && let Some(running) = self.running.as_ref()
+        {
+            running.bus.set_displays(displays);
+        }
     }
 
     fn write_json_line(stdin: &mut ChildStdin, payload: &Value) -> Result<(), HelperError> {
@@ -201,9 +222,38 @@ impl LocalHelperBridge {
             .map_err(|_| HelperError::Unavailable)
     }
 
+    fn write_sensitive_json_line(
+        stdin: &mut ChildStdin,
+        payload: &Value,
+    ) -> Result<(), HelperError> {
+        let mut line = serde_json::to_string(payload).map_err(|_| HelperError::Unavailable)?;
+        if line.len() > MAX_STDIO_LINE_BYTES {
+            // SAFETY: Replacing bytes in a temporary owned string right before drop.
+            unsafe {
+                protocol::zero_bytes(line.as_bytes_mut());
+            }
+            return Err(HelperError::Unavailable);
+        }
+        line.push('\n');
+        let res = stdin
+            .write_all(line.as_bytes())
+            .and_then(|()| stdin.flush())
+            .map_err(|_| HelperError::Unavailable);
+        // SAFETY: Replacing bytes in a temporary owned string right before drop.
+        unsafe {
+            protocol::zero_bytes(line.as_bytes_mut());
+        }
+        res
+    }
+
     fn spawn_and_handshake(&mut self, binary_path: &Path) -> Result<HelperState, HelperError> {
         self.stop();
         self.run_state = HelperRunState::Starting;
+
+        let (bus, socket_path, mut token) = BusOwner::start().map_err(|_| {
+            self.run_state = HelperRunState::Failed(HelperFailureReason::Crashed);
+            HelperError::Unavailable
+        })?;
 
         let mut cmd = Command::new(binary_path);
         cmd.env_clear()
@@ -218,24 +268,36 @@ impl LocalHelperBridge {
             cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         }
 
-        let mut child = cmd.spawn().map_err(|_| {
-            self.run_state = HelperRunState::Failed(HelperFailureReason::Missing);
-            HelperError::Unavailable
-        })?;
-        let mut stdin = child.stdin.take().ok_or_else(|| {
-            let _ = child.kill();
-            let _ = child.wait();
-            self.run_state = HelperRunState::Failed(HelperFailureReason::Missing);
-            HelperError::Unavailable
-        })?;
-        let stdout = child.stdout.take().ok_or_else(|| {
-            let _ = child.kill();
-            let _ = child.wait();
-            self.run_state = HelperRunState::Failed(HelperFailureReason::Missing);
-            HelperError::Unavailable
-        })?;
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(_) => {
+                protocol::zero_bytes(&mut token);
+                self.run_state = HelperRunState::Failed(HelperFailureReason::Missing);
+                return Err(HelperError::Unavailable);
+            }
+        };
+        let mut stdin = match child.stdin.take() {
+            Some(stdin) => stdin,
+            None => {
+                protocol::zero_bytes(&mut token);
+                let _ = child.kill();
+                let _ = child.wait();
+                self.run_state = HelperRunState::Failed(HelperFailureReason::Missing);
+                return Err(HelperError::Unavailable);
+            }
+        };
+        let stdout = match child.stdout.take() {
+            Some(stdout) => stdout,
+            None => {
+                protocol::zero_bytes(&mut token);
+                let _ = child.kill();
+                let _ = child.wait();
+                self.run_state = HelperRunState::Failed(HelperFailureReason::Missing);
+                return Err(HelperError::Unavailable);
+            }
+        };
 
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(32);
         let reader = thread::Builder::new()
             .name("rd-helper-stdout".into())
             .spawn(move || {
@@ -245,7 +307,7 @@ impl LocalHelperBridge {
                     line.clear();
                     match read_bounded_line(&mut reader, &mut line, MAX_STDIO_LINE_BYTES) {
                         Ok(LineRead::Eof) | Err(_) => {
-                            let _ = tx.send(StdioEvent::Closed);
+                            let _ = tx.try_send(StdioEvent::Closed);
                             break;
                         }
                         Ok(LineRead::Oversized) => continue,
@@ -261,7 +323,7 @@ impl LocalHelperBridge {
                                         .and_then(Value::as_str)
                                         .is_some_and(|t| !t.trim().is_empty() && t.len() <= 64)
                                 {
-                                    if tx.send(StdioEvent::Message(val)).is_err() {
+                                    if tx.try_send(StdioEvent::Message(val)).is_err() {
                                         break;
                                     }
                                 }
@@ -272,12 +334,30 @@ impl LocalHelperBridge {
             })
             .ok();
 
-        let handshake = json!({
+        let mut token_hex = hex_lower(&token);
+        protocol::zero_bytes(&mut token);
+        let mut handshake = json!({
             "type": "kettu.handshake",
             "protocolVersion": REMOTE_DESKTOP_IPC_PROTOCOL_VERSION,
             "pluginId": REMOTE_DESKTOP_PLUGIN_ID,
+            "streamBus": {
+                "socketPath": socket_path,
+                "tokenHex": token_hex,
+                "protocolVersion": protocol::PLUGIN_STREAM_BUS_PROTOCOL_VERSION,
+            },
         });
-        if Self::write_json_line(&mut stdin, &handshake).is_err() {
+        // SAFETY: Zeroing owned ASCII hex buffer immediately before drop.
+        unsafe {
+            protocol::zero_bytes(token_hex.as_bytes_mut());
+        }
+        drop(token_hex);
+
+        let write_ok = Self::write_sensitive_json_line(&mut stdin, &handshake).is_ok();
+        if let Value::String(token) = &mut handshake["streamBus"]["tokenHex"] {
+            crate::desktop::account::vault::zero_string(token);
+        }
+        drop(handshake);
+        if !write_ok {
             let _ = child.kill();
             let _ = child.wait();
             self.run_state = HelperRunState::Failed(HelperFailureReason::Crashed);
@@ -290,6 +370,7 @@ impl LocalHelperBridge {
             stdin,
             events: rx,
             reader,
+            bus,
         });
 
         let deadline = Instant::now() + READY_TIMEOUT;
@@ -310,6 +391,17 @@ impl LocalHelperBridge {
             match event {
                 Ok(StdioEvent::Message(msg)) => match msg.get("type").and_then(Value::as_str) {
                     Some("rd.ready") => {
+                        // The stdio handshake cannot authorize the binary transport.
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if !self
+                            .running
+                            .as_ref()
+                            .is_some_and(|r| r.bus.authenticated(remaining))
+                        {
+                            self.stop();
+                            self.run_state = HelperRunState::Failed(HelperFailureReason::Crashed);
+                            return Err(HelperError::Unavailable);
+                        }
                         self.apply_state_fields(&msg);
                         self.run_state = HelperRunState::Running;
                         return Ok(self.state.clone());
@@ -346,20 +438,34 @@ impl HelperBridge for LocalHelperBridge {
         self.state.clone()
     }
 
+    fn bus(&self) -> Option<ViewerBus> {
+        if self.run_state == HelperRunState::Running {
+            self.running
+                .as_ref()
+                .filter(|r| r.bus.authenticated(Duration::ZERO))
+                .map(|r| r.bus.viewer_bus())
+        } else {
+            None
+        }
+    }
+
     fn poll_state(&mut self) {
         let mut closed = false;
         let mut updates = Vec::new();
         if let Some(running) = self.running.as_mut() {
-            while let Ok(event) = running.events.try_recv() {
-                match event {
-                    StdioEvent::Message(msg) => updates.push(msg),
-                    StdioEvent::Closed => {
+            for _ in 0..32 {
+                match running.events.try_recv() {
+                    Ok(StdioEvent::Message(msg)) => updates.push(msg),
+                    Ok(StdioEvent::Closed) | Err(mpsc::TryRecvError::Disconnected) => {
                         closed = true;
                         break;
                     }
+                    Err(mpsc::TryRecvError::Empty) => break,
                 }
             }
-            if !closed && matches!(running.child.try_wait(), Ok(Some(_))) {
+            if !running.bus.authenticated(Duration::ZERO)
+                || !matches!(running.child.try_wait(), Ok(None))
+            {
                 closed = true;
             }
         }
@@ -460,6 +566,7 @@ impl HelperBridge for LocalHelperBridge {
             if let Some(reader) = running.reader.take() {
                 let _ = reader.join();
             }
+            running.bus.shutdown();
         }
         self.run_state = HelperRunState::Off;
     }

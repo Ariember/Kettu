@@ -139,9 +139,7 @@ pub(super) fn build_snapshot(inputs: SnapshotInputs<'_>) -> Value {
     };
 
     let own_addresses = project_addresses(&remote.direct.addresses);
-    let devices: Vec<Value> = if active {
-        Vec::new()
-    } else {
+    let devices: Vec<Value> = {
         let account = inputs.cloud.then_some(inputs.current_account).flatten();
         inputs
             .off_devices

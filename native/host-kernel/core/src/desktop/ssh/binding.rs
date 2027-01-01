@@ -34,11 +34,14 @@ use super::wsl::parse_wsl_distro_name;
 
 pub use rows::SavedRow;
 
-const NEEDS_HOST: &str = "needs_host";
 const INVALID_REQUEST: &str = "invalid_request";
 const OPERATION_RESTRICTED: &str = "operation_restricted";
 const NOT_FOUND: &str = "not_found";
 const UNSUPPORTED_PLATFORM: &str = "unsupported_platform";
+const UNSUPPORTED_OP: &str = "unsupported_op";
+const UNSUPPORTED_VERSION: &str = "unsupported_version";
+const REQUEST_FAILED: &str = "request_failed";
+const HOST_START_FAILED: &str = "host_start_failed";
 
 const HOSTS_SCHEMA_VERSION: i64 = 1;
 const MAX_HOSTS_FILE_BYTES: u64 = 2 * 1024 * 1024;
@@ -243,10 +246,9 @@ struct LoadedSavedHosts {
 /// Reads and preflight-validates the complete saved host set from `<profile>/remote/hosts.json`
 /// in stored order without mutating disk, creating identities, or opening connections.
 ///
-/// Fails closed with `Err("needs_host")` if ANY entry cannot be faithfully driven and projected
-/// natively (unsupported provider/route/login, removed records requiring projection, stale
-/// account bindings, unknown features/fields, mismatched pins, or invalid state). Never skips
-/// unsupported hosts.
+/// Fails closed with precise domain errors if ANY entry cannot be faithfully driven and projected
+/// natively (unsupported provider/route/login, removed records, account bindings, unknown
+/// features/fields, mismatched pins, or corrupt state). Never skips unsupported hosts.
 pub fn directory(profile: &Path) -> Result<Vec<SavedRow>, &'static str> {
     directory_with_env(profile, cfg!(windows))
 }
@@ -289,7 +291,7 @@ pub fn connections(
     directory_records(profile, cfg!(windows))?
         .into_iter()
         .map(|record| {
-            let key = identity.ok_or(NEEDS_HOST)?;
+            let key = identity.ok_or(HOST_START_FAILED)?;
             let config = build_config(
                 profile,
                 &record,
@@ -308,18 +310,18 @@ fn directory_records(
 ) -> Result<Vec<SavedHostRecord>, &'static str> {
     let loaded = load_saved_hosts(profile)?;
     if loaded.has_unknown_root_fields {
-        return Err(NEEDS_HOST);
+        return Err(UNSUPPORTED_VERSION);
     }
     let mut ssh_kh_checked = false;
     for record in &loaded.records {
-        if record.id_mismatch
-            || record.removed
-            || record.has_unknown_fields
-            || record.has_direct_addresses
-            || record.has_relay
-            || record.has_account_binding
-        {
-            return Err(NEEDS_HOST);
+        if record.id_mismatch || record.removed {
+            return Err(OPERATION_RESTRICTED);
+        }
+        if record.has_unknown_fields {
+            return Err(UNSUPPORTED_VERSION);
+        }
+        if record.has_direct_addresses || record.has_relay || record.has_account_binding {
+            return Err(UNSUPPORTED_OP);
         }
         match &record.transport {
             SavedTransport::Ssh(ssh) => {
@@ -334,20 +336,18 @@ fn directory_records(
                     ssh_kh_checked = true;
                 }
                 if parse_ssh_target(&ssh.target).is_none() {
-                    return Err(NEEDS_HOST);
+                    return Err(UNSUPPORTED_OP);
                 }
-                if let Some(key_path) = ssh.identity_file.as_deref()
-                    && validate_identity_file(key_path, is_windows).is_err()
-                {
-                    return Err(NEEDS_HOST);
+                if let Some(key_path) = ssh.identity_file.as_deref() {
+                    let _ = validate_identity_file(key_path, is_windows)?;
                 }
             }
             SavedTransport::Wsl(_) => {
                 if !is_windows {
-                    return Err(NEEDS_HOST);
+                    return Err(UNSUPPORTED_PLATFORM);
                 }
             }
-            SavedTransport::UnsupportedProvider => return Err(NEEDS_HOST),
+            SavedTransport::UnsupportedProvider => return Err(UNSUPPORTED_OP),
         }
     }
     Ok(loaded.records)
@@ -420,7 +420,10 @@ fn load_saved_hosts(profile: &Path) -> Result<LoadedSavedHosts, &'static str> {
                 records: Vec::new(),
             });
         }
-        Err(_) => return Err(NEEDS_HOST),
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            return Err(OPERATION_RESTRICTED);
+        }
+        Err(_) => return Err(REQUEST_FAILED),
     }
     let _ = check_regular_file_exists(&remote_dir.join("hosts.json.tmp"))?;
     let Some(bytes) = read_checked_file(&remote_dir.join("hosts.json"), MAX_HOSTS_FILE_BYTES)?
@@ -430,12 +433,14 @@ fn load_saved_hosts(profile: &Path) -> Result<LoadedSavedHosts, &'static str> {
             records: Vec::new(),
         });
     };
-    let text = String::from_utf8(bytes).map_err(|_| NEEDS_HOST)?;
+    let text = String::from_utf8(bytes).map_err(|_| REQUEST_FAILED)?;
     let doc: Value = serde_json::from_str(text.strip_prefix('\u{feff}').unwrap_or(&text))
-        .map_err(|_| NEEDS_HOST)?;
-    let obj = doc.as_object().ok_or(NEEDS_HOST)?;
-    if json_i64_opt(obj.get("version")) != Some(HOSTS_SCHEMA_VERSION) {
-        return Err(NEEDS_HOST);
+        .map_err(|_| REQUEST_FAILED)?;
+    let obj = doc.as_object().ok_or(REQUEST_FAILED)?;
+    match json_i64_opt(obj.get("version")) {
+        Some(HOSTS_SCHEMA_VERSION) => {}
+        Some(v) if v > HOSTS_SCHEMA_VERSION => return Err(UNSUPPORTED_VERSION),
+        _ => return Err(REQUEST_FAILED),
     }
     let has_unknown_root_fields = obj
         .keys()
@@ -443,16 +448,16 @@ fn load_saved_hosts(profile: &Path) -> Result<LoadedSavedHosts, &'static str> {
     let items = obj
         .get("hosts")
         .and_then(Value::as_array)
-        .ok_or(NEEDS_HOST)?;
+        .ok_or(REQUEST_FAILED)?;
     if items.len() > MAX_STORED_HOSTS {
-        return Err(NEEDS_HOST);
+        return Err(REQUEST_FAILED);
     }
     let mut seen_ids = HashSet::with_capacity(items.len());
     let mut records = Vec::with_capacity(items.len());
     for item in items {
-        let record = parse_host_entry(item.as_object().ok_or(NEEDS_HOST)?)?;
+        let record = parse_host_entry(item.as_object().ok_or(REQUEST_FAILED)?)?;
         if !record.id_mismatch && !seen_ids.insert(record.id.clone()) {
-            return Err(NEEDS_HOST);
+            return Err(REQUEST_FAILED);
         }
         records.push(record);
     }
@@ -463,7 +468,7 @@ fn load_saved_hosts(profile: &Path) -> Result<LoadedSavedHosts, &'static str> {
 }
 
 fn req_str<'a>(map: &'a Map<String, Value>, key: &str) -> Result<&'a str, &'static str> {
-    map.get(key).and_then(Value::as_str).ok_or(NEEDS_HOST)
+    map.get(key).and_then(Value::as_str).ok_or(REQUEST_FAILED)
 }
 
 fn is_hex_id(value: &str) -> bool {
@@ -518,14 +523,15 @@ fn is_known_host_key(key: &str) -> bool {
 fn parse_host_entry(host: &Map<String, Value>) -> Result<SavedHostRecord, &'static str> {
     let id = req_str(host, "id")?;
     if !is_hex_id(id) {
-        return Err(NEEDS_HOST);
+        return Err(REQUEST_FAILED);
     }
-    let public_key = decode_canonical_x25519_key(req_str(host, "publicKey")?).ok_or(NEEDS_HOST)?;
+    let public_key =
+        decode_canonical_x25519_key(req_str(host, "publicKey")?).ok_or(REQUEST_FAILED)?;
     let id_mismatch = derive_host_id(&public_key) != id;
     let removed = match host.get("removed") {
         None => false,
         Some(Value::Bool(flag)) => *flag,
-        Some(_) => return Err(NEEDS_HOST),
+        Some(_) => return Err(REQUEST_FAILED),
     };
     let ok = |k: &str, max: usize, no_ws: bool| {
         host.get(k).is_none_or(|v| {
@@ -543,12 +549,12 @@ fn parse_host_entry(host: &Map<String, Value>) -> Result<SavedHostRecord, &'stat
         Some(Value::String(s)) if !s.is_empty() && utf16_len(s) <= 256 && !s.contains('\0') => {
             Some(s.clone())
         }
-        Some(_) => return Err(NEEDS_HOST),
+        Some(_) => return Err(REQUEST_FAILED),
     };
     let system_name = match host.get("systemName") {
         None => None,
         Some(Value::String(s)) if is_host_alias(s) => Some(s.clone()),
-        Some(_) => return Err(NEEDS_HOST),
+        Some(_) => return Err(REQUEST_FAILED),
     };
     let display_name = match host.get("displayName") {
         None => None,
@@ -558,35 +564,35 @@ fn parse_host_entry(host: &Map<String, Value>) -> Result<SavedHostRecord, &'stat
         {
             Some(s.clone())
         }
-        Some(_) => return Err(NEEDS_HOST),
+        Some(_) => return Err(REQUEST_FAILED),
     };
     if host
         .get("deviceId")
         .is_some_and(|v| !v.as_str().is_some_and(is_hex_id))
     {
-        return Err(NEEDS_HOST);
+        return Err(REQUEST_FAILED);
     }
     let has_direct_addresses = match host.get("addresses") {
         None => false,
         Some(Value::Array(addrs)) if addrs.len() <= MAX_HOST_ADDRESSES => !addrs.is_empty(),
-        Some(_) => return Err(NEEDS_HOST),
+        Some(_) => return Err(REQUEST_FAILED),
     };
     let added_at = match host.get("addedAt") {
         None => None,
-        Some(v) => Some(parse_timestamp(v).ok_or(NEEDS_HOST)?),
+        Some(v) => Some(parse_timestamp(v).ok_or(REQUEST_FAILED)?),
     };
     let last_online_at = match host.get("lastOnlineAt") {
         None | Some(Value::Null) => None,
-        Some(v) => Some(parse_timestamp(v).ok_or(NEEDS_HOST)?),
+        Some(v) => Some(parse_timestamp(v).ok_or(REQUEST_FAILED)?),
     };
     if let Some(aliases) = host.get("aliases") {
-        let items = aliases.as_array().ok_or(NEEDS_HOST)?;
+        let items = aliases.as_array().ok_or(REQUEST_FAILED)?;
         if items.len() > MAX_HOST_ALIASES
             || !items
                 .iter()
                 .all(|item| item.as_str().is_some_and(is_host_alias))
         {
-            return Err(NEEDS_HOST);
+            return Err(REQUEST_FAILED);
         }
     }
     let account_ok = host.get("account").is_none_or(Value::is_null) || ok("account", 128, true);
@@ -596,7 +602,7 @@ fn parse_host_entry(host: &Map<String, Value>) -> Result<SavedHostRecord, &'stat
         && ok("otherAccount", 128, true)
         && ok("clientId", 128, true))
     {
-        return Err(NEEDS_HOST);
+        return Err(REQUEST_FAILED);
     }
     let platform = host
         .get("platform")
@@ -613,7 +619,7 @@ fn parse_host_entry(host: &Map<String, Value>) -> Result<SavedHostRecord, &'stat
         {
             Some(raw.clone())
         }
-        Some(_) => return Err(NEEDS_HOST),
+        Some(_) => return Err(REQUEST_FAILED),
     };
     let has_relay = host.contains_key("relay") || host.contains_key("relayRoute");
     let has_account_binding = host.get("account").is_some_and(|v| !v.is_null())
@@ -637,7 +643,7 @@ fn parse_host_entry(host: &Map<String, Value>) -> Result<SavedHostRecord, &'stat
                 parse_wsl_route(wsl)?
             }
         }
-        _ => return Err(NEEDS_HOST),
+        _ => return Err(REQUEST_FAILED),
     };
     Ok(SavedHostRecord {
         id: id.to_owned(),
@@ -678,12 +684,12 @@ fn parse_ssh_route(ssh: &Map<String, Value>) -> Result<SavedTransport, &'static 
     }
     let raw_target = req_str(ssh, "target")?;
     if !is_kept_ssh_target_text(raw_target) {
-        return Err(NEEDS_HOST);
+        return Err(REQUEST_FAILED);
     }
-    let port = parse_port(ssh.get("port")).ok_or(NEEDS_HOST)?;
+    let port = parse_port(ssh.get("port")).ok_or(REQUEST_FAILED)?;
     let ssh_port = ssh
         .get("sshPort")
-        .map(|v| parse_port(Some(v)).ok_or(NEEDS_HOST))
+        .map(|v| parse_port(Some(v)).ok_or(REQUEST_FAILED))
         .transpose()?;
     let identity_file = match ssh.get("identityFile") {
         None => None,
@@ -695,7 +701,7 @@ fn parse_ssh_route(ssh: &Map<String, Value>) -> Result<SavedTransport, &'static 
         {
             Some(s.clone())
         }
-        Some(_) => return Err(NEEDS_HOST),
+        Some(_) => return Err(REQUEST_FAILED),
     };
     let server_id = match ssh.get("serverId") {
         Some(Value::String(id))
@@ -707,7 +713,7 @@ fn parse_ssh_route(ssh: &Map<String, Value>) -> Result<SavedTransport, &'static 
         None => None,
     };
     let startup = ssh.get("startup").map_or(Ok(StartupMode::OnLaunch), |v| {
-        parse_startup_mode(v).ok_or(NEEDS_HOST)
+        parse_startup_mode(v).ok_or(REQUEST_FAILED)
     })?;
     let idle_timeout_minutes = match ssh.get("idleTimeoutMinutes") {
         None => None,
@@ -715,7 +721,7 @@ fn parse_ssh_route(ssh: &Map<String, Value>) -> Result<SavedTransport, &'static 
             json_i64_opt(Some(v))
                 .filter(|m| (0..=1_440).contains(m))
                 .map(|m| m as u16)
-                .ok_or(NEEDS_HOST)?,
+                .ok_or(REQUEST_FAILED)?,
         ),
     };
     Ok(SavedTransport::Ssh(SavedSshRoute {
@@ -737,22 +743,22 @@ fn parse_wsl_route(wsl: &Map<String, Value>) -> Result<SavedTransport, &'static 
         return Ok(SavedTransport::UnsupportedProvider);
     }
     let raw_distro = req_str(wsl, "distro")?;
-    let distro = parse_wsl_distro_name(raw_distro).ok_or(NEEDS_HOST)?;
+    let distro = parse_wsl_distro_name(raw_distro).ok_or(REQUEST_FAILED)?;
     if distro != raw_distro {
-        return Err(NEEDS_HOST);
+        return Err(REQUEST_FAILED);
     }
     let managed_run = match wsl.get("managedRun") {
         None => false,
         Some(Value::Bool(flag)) => *flag,
-        Some(_) => return Err(NEEDS_HOST),
+        Some(_) => return Err(REQUEST_FAILED),
     };
     Ok(SavedTransport::Wsl(SavedWslRoute {
         distro,
-        port: parse_port(wsl.get("port")).ok_or(NEEDS_HOST)?,
+        port: parse_port(wsl.get("port")).ok_or(REQUEST_FAILED)?,
         startup: wsl
             .get("startup")
             .and_then(parse_startup_mode)
-            .ok_or(NEEDS_HOST)?,
+            .ok_or(REQUEST_FAILED)?,
         managed_run,
     }))
 }
@@ -769,7 +775,8 @@ fn build_config(
     }
     let (target, port, auto_reconnect) = match &record.transport {
         SavedTransport::Ssh(ssh) => {
-            let mut ssh_target = SshTarget::new(parse_ssh_target(&ssh.target).ok_or(NEEDS_HOST)?);
+            let mut ssh_target =
+                SshTarget::new(parse_ssh_target(&ssh.target).ok_or(UNSUPPORTED_OP)?);
             ssh_target.ssh_port = ssh.ssh_port;
             if let Some(raw_key) = ssh.identity_file.as_deref() {
                 let checked = validate_identity_file(raw_key, is_windows)?;
@@ -805,9 +812,9 @@ fn build_config(
                 wsl.startup.auto_reconnect(),
             )
         }
-        SavedTransport::UnsupportedProvider => return Err(NEEDS_HOST),
+        SavedTransport::UnsupportedProvider => return Err(UNSUPPORTED_OP),
     };
-    let loopback = LoopbackTarget::ipv4(port).map_err(|_| NEEDS_HOST)?;
+    let loopback = LoopbackTarget::ipv4(port).map_err(|_| INVALID_REQUEST)?;
     let device_name = record.device_name.clone().unwrap_or_else(|| {
         let env_key = if cfg!(windows) {
             "COMPUTERNAME"
@@ -895,7 +902,8 @@ fn check_regular_file_exists(path: &Path) -> Result<bool, &'static str> {
             Ok(true)
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(_) => Err(NEEDS_HOST),
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => Err(OPERATION_RESTRICTED),
+        Err(_) => Err(REQUEST_FAILED),
     }
 }
 
@@ -1389,7 +1397,7 @@ mod tests {
         for unsupported in [&direct_id, &dual_id, &ext_id, &legacy_id] {
             assert_eq!(
                 saved_config(dir.path(), unsupported, test_identity(4)).unwrap_err(),
-                NEEDS_HOST
+                UNSUPPORTED_OP
             );
         }
         assert_eq!(
@@ -1462,16 +1470,16 @@ mod tests {
         fs::create_dir_all(&remote_dir).expect("create remote dir");
         let hosts_path = remote_dir.join("hosts.json");
         fs::write(&hosts_path, future_bytes).expect("write v2");
-        assert_eq!(list(dir.path()), Err(NEEDS_HOST));
+        assert_eq!(list(dir.path()), Err(UNSUPPORTED_VERSION));
         assert_eq!(
             saved_config(dir.path(), &host_id, test_identity(5)).unwrap_err(),
-            NEEDS_HOST
+            UNSUPPORTED_VERSION
         );
         assert_eq!(fs::read(&hosts_path).expect("read v2"), future_bytes);
 
         let corrupt_bytes = b"{not-json";
         fs::write(&hosts_path, corrupt_bytes).expect("write corrupt");
-        assert_eq!(list(dir.path()), Err(NEEDS_HOST));
+        assert_eq!(list(dir.path()), Err(REQUEST_FAILED));
         assert_eq!(fs::read(&hosts_path).expect("read corrupt"), corrupt_bytes);
 
         // Duplicate IDs, all-zero keys, >100 hosts, and option-injecting targets fail closed.
@@ -1503,7 +1511,7 @@ mod tests {
             }),
         ] {
             write_hosts_json(dir.path(), &bad_doc);
-            assert_eq!(list(dir.path()), Err(NEEDS_HOST));
+            assert_eq!(list(dir.path()), Err(REQUEST_FAILED));
         }
 
         // Unsafe identityFile paths are rejected preflight without reading any file.
@@ -1675,7 +1683,12 @@ mod tests {
         assert!(!debug.contains(&wsl_b64));
 
         // Non-Windows refuses the whole set when a WSL host is present (never skips).
-        assert_eq!(directory_with_env(dir.path(), false), Err(NEEDS_HOST));
+        assert_eq!(
+            directory_with_env(dir.path(), false),
+            Err(UNSUPPORTED_PLATFORM)
+        );
+        // Existing pairings require an existing identity key (never synthesize a replacement).
+        assert_eq!(connections(dir.path(), None).err(), Some(HOST_START_FAILED));
 
         // Disk bytes and directory contents remain untouched (no device-key creation).
         assert_eq!(
@@ -1703,9 +1716,10 @@ mod tests {
             "ssh": { "target": "alice@ok-box", "port": 47001 }
         });
 
-        let cases: &[(&str, Value)] = &[
+        let cases: &[(&str, &str, Value)] = &[
             (
                 "direct_lan_host",
+                UNSUPPORTED_OP,
                 json!({
                     "version": 1,
                     "hosts": [
@@ -1721,6 +1735,7 @@ mod tests {
             ),
             (
                 "ssh_with_nonempty_addresses",
+                UNSUPPORTED_OP,
                 json!({
                     "version": 1,
                     "hosts": [
@@ -1737,6 +1752,7 @@ mod tests {
             ),
             (
                 "relay_bound_host",
+                UNSUPPORTED_OP,
                 json!({
                     "version": 1,
                     "hosts": [
@@ -1753,6 +1769,7 @@ mod tests {
             ),
             (
                 "relay_route_override",
+                UNSUPPORTED_OP,
                 json!({
                     "version": 1,
                     "hosts": [
@@ -1769,6 +1786,7 @@ mod tests {
             ),
             (
                 "unsupported_provider_field",
+                UNSUPPORTED_OP,
                 json!({
                     "version": 1,
                     "hosts": [
@@ -1785,6 +1803,7 @@ mod tests {
             ),
             (
                 "dual_ssh_and_wsl",
+                UNSUPPORTED_OP,
                 json!({
                     "version": 1,
                     "hosts": [
@@ -1801,6 +1820,7 @@ mod tests {
             ),
             (
                 "unsupported_ssh_login_extension",
+                UNSUPPORTED_OP,
                 json!({
                     "version": 1,
                     "hosts": [
@@ -1816,6 +1836,7 @@ mod tests {
             ),
             (
                 "legacy_unparseable_ssh_target",
+                UNSUPPORTED_OP,
                 json!({
                     "version": 1,
                     "hosts": [
@@ -1831,6 +1852,7 @@ mod tests {
             ),
             (
                 "unsafe_identity_file",
+                OPERATION_RESTRICTED,
                 json!({
                     "version": 1,
                     "hosts": [
@@ -1850,6 +1872,7 @@ mod tests {
             ),
             (
                 "removed_record_requiring_projection",
+                OPERATION_RESTRICTED,
                 json!({
                     "version": 1,
                     "hosts": [
@@ -1865,6 +1888,7 @@ mod tests {
             ),
             (
                 "stale_account_binding",
+                UNSUPPORTED_OP,
                 json!({
                     "version": 1,
                     "hosts": [
@@ -1881,6 +1905,7 @@ mod tests {
             ),
             (
                 "stale_other_account_binding",
+                UNSUPPORTED_OP,
                 json!({
                     "version": 1,
                     "hosts": [
@@ -1897,6 +1922,7 @@ mod tests {
             ),
             (
                 "stale_client_id_binding",
+                UNSUPPORTED_OP,
                 json!({
                     "version": 1,
                     "hosts": [
@@ -1913,6 +1939,7 @@ mod tests {
             ),
             (
                 "unknown_host_feature_field",
+                UNSUPPORTED_VERSION,
                 json!({
                     "version": 1,
                     "hosts": [
@@ -1929,6 +1956,7 @@ mod tests {
             ),
             (
                 "unknown_host_login_field",
+                UNSUPPORTED_VERSION,
                 json!({
                     "version": 1,
                     "hosts": [
@@ -1945,6 +1973,7 @@ mod tests {
             ),
             (
                 "unknown_root_feature_field",
+                UNSUPPORTED_VERSION,
                 json!({
                     "version": 1,
                     "features": ["v2-sync"],
@@ -1953,6 +1982,7 @@ mod tests {
             ),
             (
                 "mismatched_id_and_public_key",
+                OPERATION_RESTRICTED,
                 json!({
                     "version": 1,
                     "hosts": [
@@ -1968,6 +1998,7 @@ mod tests {
             ),
             (
                 "sensitive_marker_in_ssh_target",
+                OPERATION_RESTRICTED,
                 json!({
                     "version": 1,
                     "hosts": [
@@ -1982,12 +2013,12 @@ mod tests {
             ),
         ];
 
-        for (label, doc) in cases {
+        for (label, expected_err, doc) in cases {
             write_hosts_json(dir.path(), doc);
             assert_eq!(
                 directory_with_env(dir.path(), true),
-                Err(NEEDS_HOST),
-                "expected needs_host for {label}"
+                Err(*expected_err),
+                "expected {expected_err} for {label}"
             );
         }
 

@@ -14,8 +14,12 @@
 mod fs_safe;
 mod helper;
 mod install;
+mod lane;
 mod manifest;
 mod parse;
+mod viewer;
+
+pub(crate) use lane::{ControlLock, InboundLane, LaneHub};
 
 #[cfg(test)]
 mod tests;
@@ -36,7 +40,7 @@ use install::{
 };
 use manifest::{REMOTE_DESKTOP_IPC_PROTOCOL_VERSION, default_release_keys};
 use parse::{
-    CONFLICT, ComponentFailureReason, INVALID_SESSION_ID, MAX_CONTROLLER_CHARS, NEEDS_HOST,
+    CONFLICT, ComponentFailureReason, INVALID_SESSION_ID, MAX_CONTROLLER_CHARS,
     OPERATION_RESTRICTED, ParsedRequest, SESSION_BUSY, SnapshotBody, WireSharingSnapshot,
     current_arch, current_platform, is_remote_desktop_platform_supported, parse_request,
     sanitize_label,
@@ -45,11 +49,72 @@ pub use parse::{DownloadRoute, DownloadSource, SharingMode, SharingPhase, Sharin
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// The dispatcher owns the session state. Only the signed install and its disk
-/// verification run on the download thread.
+/// The broker authorizes each operation. Disk verification and helper startup
+/// complete on the worker and must match the same listener generation.
 pub enum Dispatch {
     Reply(Value),
     Install(InstallTask),
+    Start(StartTask),
+}
+
+pub struct StartTask {
+    lane_available: bool,
+    profile: PathBuf,
+    platform: String,
+    arch: String,
+    app_version: String,
+    host_protocol_version: Option<u32>,
+    keys: Vec<String>,
+    generation: u64,
+    cancel: Arc<AtomicBool>,
+    helper: Box<dyn HelperBridge>,
+}
+
+pub struct Started {
+    helper: Box<dyn HelperBridge>,
+    inspection: DiskInspection,
+    live_state: Result<helper::HelperState, HelperError>,
+}
+
+impl StartTask {
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn run(mut self) -> Started {
+        let inspection = inspect_installed_remote_desktop(
+            &self.profile,
+            &self.platform,
+            &self.arch,
+            &self.app_version,
+            self.host_protocol_version,
+            &self.keys,
+        );
+        let live_state = match &inspection {
+            DiskInspection::Ok(verified)
+                if self.lane_available && !self.cancel.load(Ordering::Acquire) =>
+            {
+                self.helper
+                    .ensure_started(&verified.binary_path)
+                    .and_then(|_| {
+                        if self.cancel.load(Ordering::Acquire) {
+                            Err(HelperError::Unavailable)
+                        } else {
+                            self.helper.probe()
+                        }
+                    })
+            }
+            _ => Err(HelperError::Unavailable),
+        };
+        if self.cancel.load(Ordering::Acquire) {
+            self.helper.stop();
+        }
+        Started {
+            helper: self.helper,
+            inspection,
+            live_state,
+        }
+    }
 }
 
 pub struct InstallTask {
@@ -111,6 +176,7 @@ pub struct Sharing {
     fetcher: Arc<dyn Fetcher>,
     helper: Box<dyn HelperBridge>,
     data_lane: Option<Box<dyn DataLaneAttachment>>,
+    native_lane: Option<LaneHub>,
     lane_registered: bool,
     listening: bool,
     closed: bool,
@@ -143,6 +209,7 @@ impl Default for Sharing {
             fetcher: Arc::new(ReqwestFetcher),
             helper,
             data_lane: None,
+            native_lane: None,
             lane_registered: false,
             listening: false,
             closed: false,
@@ -173,12 +240,31 @@ impl Sharing {
         self.revision
     }
 
-    /// Only the private listener handoff uses this fingerprint. The receiving
-    /// router must independently verify the signed program before startup.
-    pub fn verified_sha256(&self) -> Option<&str> {
-        self.verified
+    pub fn active(&self) -> bool {
+        self.sharing_enabled || self.phase == SharingPhase::Starting
+    }
+
+    /// Replacing the listener invalidates the previous session's authorization.
+    pub fn attach_listener(
+        &mut self,
+        listener: Option<&super::hosting::direct::Server>,
+        emit: &mut dyn FnMut(Value),
+    ) {
+        let next = listener.and_then(|s| s.lane());
+        if self
+            .native_lane
             .as_ref()
-            .map(|component| component.sha256.as_str())
+            .zip(next.as_ref())
+            .is_some_and(|(a, b)| a.same_host(b))
+        {
+            return;
+        }
+        if self.native_lane.is_some() {
+            self.sync_listening(false, emit);
+            self.data_lane = None;
+        }
+        self.native_lane = next;
+        self.sync_listening(self.native_lane.is_some(), emit);
     }
 
     /// Synchronizes whether an active local hosting route is listening.
@@ -208,6 +294,8 @@ impl Sharing {
             self.revoke_data_lane_sync();
             if was_active {
                 self.op_gen = self.op_gen.saturating_add(1);
+                self.cancel.store(true, Ordering::Release);
+                self.busy = false;
                 self.sharing_enabled = false;
                 if matches!(
                     self.phase,
@@ -269,6 +357,7 @@ impl Sharing {
     ) -> Result<Value, &'static str> {
         match self.dispatch(profile, raw_settings, id, listening, data, emit)? {
             Dispatch::Reply(reply) => Ok(reply),
+            Dispatch::Start(task) => self.finish_start(task.generation(), Some(task.run())),
             Dispatch::Install(task) => {
                 let generation = task.generation();
                 let result =
@@ -306,7 +395,7 @@ impl Sharing {
                 let route = DownloadRoute::from_raw_settings(raw_settings);
                 return self.handle_install(profile, route, revision, emit);
             }
-            ParsedRequest::Start { revision } => self.handle_start(profile, revision, emit),
+            ParsedRequest::Start { revision } => return self.handle_start(profile, revision, emit),
             ParsedRequest::Stop => self.handle_stop(),
             ParsedRequest::DisconnectAll => self.handle_disconnect_all(emit),
         }
@@ -498,7 +587,7 @@ impl Sharing {
         profile: &Path,
         revision: u64,
         emit: &mut dyn FnMut(Value),
-    ) -> Result<Value, &'static str> {
+    ) -> Result<Dispatch, &'static str> {
         if self.closed {
             return Err(OPERATION_RESTRICTED);
         }
@@ -517,7 +606,8 @@ impl Sharing {
             return self
                 .commit_snapshot(true)
                 .expect("forced commit")
-                .to_value();
+                .to_value()
+                .map(Dispatch::Reply);
         }
 
         if !self.supported {
@@ -526,7 +616,8 @@ impl Sharing {
             return self
                 .commit_snapshot(true)
                 .expect("forced commit")
-                .to_value();
+                .to_value()
+                .map(Dispatch::Reply);
         }
 
         if !self.listening {
@@ -535,13 +626,66 @@ impl Sharing {
             return self
                 .commit_snapshot(true)
                 .expect("forced commit")
-                .to_value();
+                .to_value()
+                .map(Dispatch::Reply);
         }
 
-        self.refresh_installed_state_from_disk(profile);
-        if self.closed {
-            return Err(OPERATION_RESTRICTED);
+        self.op_gen = self.op_gen.saturating_add(1);
+        self.busy = true;
+        self.cancel = Arc::new(AtomicBool::new(false));
+        self.phase = SharingPhase::Starting;
+        self.failure_reason = None;
+        self.emit_if_changed(emit);
+
+        let replacement = Box::new(LocalHelperBridge::new(self.platform.clone()));
+        Ok(Dispatch::Start(StartTask {
+            lane_available: self.data_lane.is_some() || self.native_lane.is_some(),
+            profile: profile.to_path_buf(),
+            platform: self.platform.clone(),
+            arch: self.arch.clone(),
+            app_version: self.app_version.clone(),
+            host_protocol_version: self.host_protocol_version,
+            keys: self.keys.clone(),
+            generation: self.op_gen,
+            cancel: self.cancel.clone(),
+            helper: std::mem::replace(&mut self.helper, replacement),
+        }))
+    }
+
+    pub fn finish_start(
+        &mut self,
+        generation: u64,
+        mut result: Option<Started>,
+    ) -> Result<Value, &'static str> {
+        if self.closed
+            || self.op_gen != generation
+            || self.phase != SharingPhase::Starting
+            || !self.listening
+            || self.cancel.load(Ordering::Acquire)
+        {
+            if let Some(result) = result.as_mut() {
+                result.helper.stop();
+            }
+            if self.closed {
+                return Err(OPERATION_RESTRICTED);
+            }
+            return WireSharingSnapshot {
+                revision: self.revision,
+                body: self.build_body(),
+            }
+            .to_value();
         }
+        self.busy = false;
+        let Some(result) = result else {
+            self.phase = SharingPhase::Failed;
+            self.failure_reason = Some(SharingReason::InstallFailed);
+            return self
+                .commit_snapshot(true)
+                .expect("forced commit")
+                .to_value();
+        };
+        self.helper = result.helper;
+        self.apply_inspection(result.inspection);
         let Some(installed) = self.verified.clone() else {
             self.phase = SharingPhase::Failed;
             self.failure_reason = Some(
@@ -555,25 +699,15 @@ impl Sharing {
                 .to_value();
         };
 
-        // Never report enabled/ready without a real Data Lane able to serve remote peers.
-        // Delegate before mutating runtime state so the host or standalone fallback handles it cleanly.
-        if self.data_lane.is_none() {
-            return Err(NEEDS_HOST);
+        if self.data_lane.is_none() && self.native_lane.is_none() {
+            self.phase = SharingPhase::Failed;
+            self.failure_reason = Some(SharingReason::NotListening);
+            return self
+                .commit_snapshot(true)
+                .expect("forced commit")
+                .to_value();
         }
-
-        self.op_gen = self.op_gen.saturating_add(1);
-        self.busy = true;
-        self.phase = SharingPhase::Starting;
-        self.failure_reason = None;
-        self.emit_if_changed(emit);
-
-        let started = self
-            .helper
-            .ensure_started(&installed.binary_path)
-            .and_then(|_| self.helper.probe());
-
-        self.busy = false;
-        let live_state = match started {
+        let live_state = match result.live_state {
             Ok(state) => state,
             Err(err) => {
                 let run_state = self.helper.run_state();
@@ -623,6 +757,9 @@ impl Sharing {
                 .to_value();
         }
 
+        if let Some(hub) = &self.native_lane {
+            self.data_lane = self.helper.bus().map(|bus| hub.attachment(bus));
+        }
         let reg_ok = self
             .data_lane
             .as_mut()
@@ -654,7 +791,7 @@ impl Sharing {
             return Err(OPERATION_RESTRICTED);
         }
         if let Some(lane) = self.data_lane.as_mut() {
-            let _ = lane.disconnect_all_viewers();
+            lane.disconnect_all_viewers()?;
         }
         self.helper.disconnect_all();
         if self.closed {
@@ -703,6 +840,9 @@ impl Sharing {
         }
         self.helper.disconnect_all();
         self.helper.stop();
+        if self.native_lane.is_some() {
+            self.data_lane = None;
+        }
     }
 
     fn refresh_installed_state_from_disk(&mut self, profile: &Path) {
@@ -848,6 +988,9 @@ impl Sharing {
 
     fn commit_snapshot(&mut self, always_increment: bool) -> Option<WireSharingSnapshot> {
         let body = self.build_body();
+        if let Some(hub) = &self.native_lane {
+            hub.publish_status(self.helper.state(), body.installed, body.permissions_ready);
+        }
         if !always_increment && self.last_body.as_ref() == Some(&body) {
             return None;
         }

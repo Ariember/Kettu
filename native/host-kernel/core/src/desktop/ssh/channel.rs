@@ -11,7 +11,7 @@
 //! - Guards `-W` / `bridge <port>` strictly to daemon loopback (`127.0.0.1` / `::1`, `1..=65535`)
 //!   using `crate::transport::ssh` validation helpers.
 //! - Rejects unbound raw credentials before any subprocess or filesystem side effect.
-//! - Never falls back to `needs_host` and never runs a second transport after side effects.
+//! - Never runs a second transport or falls back to local paths after side effects.
 //! - Long-lived bounded duplex I/O via `Mutex`/`Condvar` (no busy loops), generation isolation via
 //!   [`ChannelManager`], sanitized early errors/stderr tails, and process-tree reaping on `Drop`.
 
@@ -134,7 +134,7 @@ pub enum SshAuthMode {
     Agent { socket_path: Option<String> },
     /// Only a saved, explicitly selected vault route can authenticate using managed credentials.
     Managed(super::binding::ManagedRoute),
-    /// Explicitly unsupported credential mode; fails closed with `needs_host` before side effects.
+    /// Explicitly unsupported unbound credential mode; fails closed before side effects.
     Unsupported(UnsupportedAuthKind),
 }
 
@@ -411,8 +411,7 @@ pub enum RecvEvent {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ChannelError {
-    /// Credential requires Node host / interactive sign-in; safe to fall back to `needs_host`
-    /// because zero subprocess or filesystem side effects have occurred.
+    /// Unbound credential mode is rejected in preflight before any subprocess or filesystem side effect.
     UnsupportedCredential(UnsupportedAuthKind),
     UnsupportedPlatform,
     InvalidRequest(&'static str),
@@ -454,14 +453,9 @@ pub enum ChannelError {
 }
 
 impl ChannelError {
-    /// True ONLY when zero side effects occurred and delegating to the Node host is safe.
-    pub const fn can_fallback_to_host(&self) -> bool {
-        matches!(self, Self::UnsupportedCredential(_))
-    }
-
     pub const fn code(&self) -> &'static str {
         match self {
-            Self::UnsupportedCredential(_) => "needs_host",
+            Self::UnsupportedCredential(_) => "operation_restricted",
             Self::UnsupportedPlatform => "unsupported_platform",
             Self::InvalidRequest(_) => "invalid_request",
             Self::Cancelled => "cancelled",
@@ -630,7 +624,7 @@ fn start_validated(
             )?;
 
             // Side effects (subprocess spawn / optional device registration) have occurred;
-            // never fall back to `needs_host` or run a second transport from this point on.
+            // never run a second transport from this point on.
             let combined_diag = if run.stderr.is_empty() {
                 run.stdout.as_str()
             } else {

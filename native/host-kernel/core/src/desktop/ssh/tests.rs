@@ -43,7 +43,7 @@ fn cold_refresh_preserves_the_last_live_revision() {
         assert_eq!(current["revision"], 5);
         assert_eq!(
             super::service(dir.path(), "ssh", &request, 0),
-            Err("needs_host")
+            Err("invalid_request")
         );
     }
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
@@ -367,10 +367,10 @@ fn projects_vault_credentials_audit_and_trust_without_decrypting_secrets() {
         })
     );
 
-    // Encrypted secrets when OS encryption is unavailable must fail closed to needs_host.
+    // Encrypted secrets when OS encryption is unavailable must fail closed to operation_restricted.
     assert_eq!(
         read_snapshot_with_env(dir.path(), false, now_ms, false, 1),
-        Err("needs_host")
+        Err("operation_restricted")
     );
 }
 
@@ -402,16 +402,16 @@ fn plaintext_secrets_file_sets_flag_and_never_leaks_secret_values() {
 fn fails_closed_on_corrupt_newer_or_non_regular_store_files() {
     let dir = tempdir().expect("tempdir");
 
-    // Corrupt vault JSON returns needs_host without overwriting or quarantining the file.
+    // Corrupt vault JSON returns request_failed without overwriting or quarantining the file.
     let vault_path = dir.path().join("ssh-servers.json");
     fs::write(&vault_path, "{broken json").unwrap();
     assert_eq!(
         service(dir.path(), "ssh", &json!({ "action": "get" })),
-        Err("needs_host")
+        Err("request_failed")
     );
     assert_eq!(fs::read_to_string(&vault_path).unwrap(), "{broken json");
 
-    // Newer vault schema version returns needs_host.
+    // Newer vault schema version returns unsupported_version.
     fs::write(
         &vault_path,
         r#"{"version":2,"enabled":false,"servers":[],"credentials":[]}"#,
@@ -419,7 +419,7 @@ fn fails_closed_on_corrupt_newer_or_non_regular_store_files() {
     .unwrap();
     assert_eq!(
         service(dir.path(), "ssh", &json!({ "action": "get" })),
-        Err("needs_host")
+        Err("unsupported_version")
     );
 
     // Non-regular entry in place of store file returns operation_restricted.
@@ -442,10 +442,10 @@ fn fails_closed_on_corrupt_newer_or_non_regular_store_files() {
 }
 
 #[test]
-fn ssh_host_only_actions_validate_then_return_needs_host_without_side_effects() {
+fn ssh_runtime_actions_validate_and_return_precise_domain_errors_without_side_effects() {
     let dir = tempdir().expect("tempdir");
 
-    // Unexpected fields and invalid types fail locally without waking Node.
+    // Unexpected fields and invalid types fail locally without side effects.
     assert_eq!(
         service(
             dir.path(),
@@ -491,30 +491,71 @@ fn ssh_host_only_actions_validate_then_return_needs_host_without_side_effects() 
         Err("invalid_request")
     );
 
-    // Every genuinely live-runtime / host-only action validates then delegates to Node before any side effect.
-    let host_required = [
-        json!({
-            "action": "probeDraft",
-            "requestId": "draft-1",
-            "host": "198.51.100.10",
-            "port": 22,
-            "username": "ops",
-            "login": { "kind": "saved", "credentialId": "cred-1" }
+    // listAgentKeys executes natively and reports unavailable cleanly for a missing custom socket.
+    let missing_socket = if cfg!(windows) {
+        r"\\.\pipe\kettu-nonexistent-test-agent"
+    } else {
+        "/tmp/kettu-nonexistent-test-agent.sock"
+    };
+    let agent_reply = service(
+        dir.path(),
+        "ssh",
+        &json!({
+            "action": "listAgentKeys",
+            "agentProvider": "custom",
+            "agentSocketPath": missing_socket
         }),
-        json!({ "action": "probeServers", "serverIds": ["srv-1"], "signIn": true }),
-        json!({ "action": "cancelDraftProbe", "requestId": "req-1" }),
-        json!({ "action": "claimSignIn", "askId": "ask-1" }),
-        json!({ "action": "answerSignIn", "askId": "ask-1", "round": 1, "answers": null }),
-        json!({ "action": "answerSignIn", "askId": "ask-1", "round": 1, "answers": ["123456"] }),
-        json!({ "action": "listAgentKeys", "agentProvider": "system" }),
-        json!({ "action": "revokeLease", "all": true }),
-        json!({ "action": "stopForward", "all": true }),
+    )
+    .expect("listAgentKeys handles missing agent natively");
+    assert_eq!(agent_reply["state"], "unavailable");
+
+    // Stateless runtime actions validate envelopes and return exact domain errors.
+    let expected_errors = [
+        (
+            json!({
+                "action": "probeDraft",
+                "requestId": "draft-1",
+                "host": "198.51.100.10",
+                "port": 22,
+                "username": "ops",
+                "login": { "kind": "saved", "credentialId": "cred-1" }
+            }),
+            "operation_restricted",
+        ),
+        (
+            json!({ "action": "probeServers", "serverIds": ["srv-1"], "signIn": true }),
+            "operation_restricted",
+        ),
+        (
+            json!({ "action": "cancelDraftProbe", "requestId": "req-1" }),
+            "not_found",
+        ),
+        (
+            json!({ "action": "claimSignIn", "askId": "ask-1" }),
+            "not_found",
+        ),
+        (
+            json!({ "action": "answerSignIn", "askId": "ask-1", "round": 1, "answers": null }),
+            "not_found",
+        ),
+        (
+            json!({ "action": "answerSignIn", "askId": "ask-1", "round": 1, "answers": ["123456"] }),
+            "not_found",
+        ),
+        (
+            json!({ "action": "revokeLease", "all": true }),
+            "unsupported_op",
+        ),
+        (
+            json!({ "action": "stopForward", "all": true }),
+            "unsupported_op",
+        ),
     ];
-    for req in host_required {
+    for (req, expected) in expected_errors {
         assert_eq!(
             service(dir.path(), "ssh", &req),
-            Err("needs_host"),
-            "expected needs_host for {req}"
+            Err(expected),
+            "expected {expected} for {req}"
         );
     }
 
@@ -523,7 +564,7 @@ fn ssh_host_only_actions_validate_then_return_needs_host_without_side_effects() 
 }
 
 #[test]
-fn remote_tunnels_and_hosts_enforce_generation_permissions_and_needs_host() {
+fn remote_tunnels_and_hosts_enforce_generation_permissions_and_domain_errors() {
     let dir = tempdir().expect("tempdir");
 
     // Cold `remote` close and loadUnwatch answer cleanly without starting Node.
@@ -574,7 +615,7 @@ fn remote_tunnels_and_hosts_enforce_generation_permissions_and_needs_host() {
         );
     }
 
-    // Allowed remote service inside `send` validates and delegates to Node.
+    // Allowed remote service inside cold `send` validates and returns session_closed.
     assert_eq!(
         service(
             dir.path(),
@@ -586,7 +627,7 @@ fn remote_tunnels_and_hosts_enforce_generation_permissions_and_needs_host() {
                 "request": { "v": 1, "op": "service", "service": "files", "id": 0, "token": 1, "data": { "action": "list" } }
             })
         ),
-        Err("needs_host")
+        Err("session_closed")
     );
 
     // Remote workspace `tunnels` forbids forged hostId.
@@ -605,14 +646,14 @@ fn remote_tunnels_and_hosts_enforce_generation_permissions_and_needs_host() {
         Err("unexpected_field")
     );
 
-    // `tunnels` validates generation, confirmation, and port bounds before needs_host.
+    // `tunnels` validates generation, confirmation, and port bounds before agent_unavailable.
     assert_eq!(
         service(
             dir.path(),
             "tunnels",
             &json!({ "action": "tunnels", "hostId": "host-1", "generation": 1, "op": "status" })
         ),
-        Err("needs_host")
+        Err("agent_unavailable")
     );
     assert_eq!(
         service(
@@ -631,12 +672,12 @@ fn remote_tunnels_and_hosts_enforce_generation_permissions_and_needs_host() {
         Err("invalid_request")
     );
 
-    // `hosts` validates real `live-host-files.ts` and `live-ssh-hosts.ts` contracts before needs_host.
+    // `hosts` validates real `live-host-files.ts` and `live-ssh-hosts.ts` contracts.
     assert_eq!(
         service(dir.path(), "hosts", &json!({ "action": "list" })),
-        Err("needs_host")
+        Err("unsupported_op")
     );
-    // Real hostFiles ops delegate cleanly to Node instead of false rejections.
+    // Stateless hostFiles ops validate then return operation_restricted (no shown host).
     for valid_host_file_req in [
         json!({ "action": "hostFiles", "hostId": "host-1", "generation": 1, "page": 1, "op": "open" }),
         json!({ "action": "hostFiles", "hostId": "host-1", "generation": 1, "page": 1, "op": "dismiss" }),
@@ -649,8 +690,8 @@ fn remote_tunnels_and_hosts_enforce_generation_permissions_and_needs_host() {
     ] {
         assert_eq!(
             service(dir.path(), "hosts", &valid_host_file_req),
-            Err("needs_host"),
-            "expected needs_host for {valid_host_file_req}"
+            Err("operation_restricted"),
+            "expected operation_restricted for {valid_host_file_req}"
         );
     }
     assert_eq!(
@@ -714,7 +755,7 @@ fn remote_tunnels_and_hosts_enforce_generation_permissions_and_needs_host() {
                 "policy": { "kind": "idle_timeout", "minutes": 15 }
             })
         ),
-        Err("needs_host")
+        Err("unsupported_op")
     );
     assert_eq!(
         service(
@@ -750,7 +791,7 @@ fn remote_tunnels_and_hosts_enforce_generation_permissions_and_needs_host() {
     );
     assert_eq!(
         service(dir.path(), "unknown_service", &json!({ "action": "get" })),
-        Err("needs_host")
+        Err("unsupported_op")
     );
 }
 
@@ -1490,7 +1531,8 @@ fn native_mutations_revisions_config_import_csv_and_credentials_end_to_end() {
     assert_eq!(annotated["servers"][0]["groups"], json!(["Prod"]));
 
     // 3. Credentials: inspectKeyFile, listKeyFiles, managed_password, unencrypted managed_key,
-    // encrypted managed_key -> needs_host before any write, key_file + passphrase retain/clear.
+    // corrupt encrypted managed_key -> invalid_request before any write, valid encrypted key
+    // succeeds natively, and key_file + passphrase retain/clear.
     let (listed_files, _) = ssh
         .service_with_runtime(
             &profile,
@@ -1521,7 +1563,7 @@ fn native_mutations_revisions_config_import_csv_and_credentials_end_to_end() {
         json!({ "format": "openssh", "encrypted": false, "algorithm": "ssh-ed25519" })
     );
 
-    // Encrypted OpenSSH managed_key delegates to needs_host BEFORE any mutation.
+    // Undecryptable/corrupt OpenSSH managed_key fails with invalid_request BEFORE any mutation.
     assert_eq!(
         ssh.service_with_runtime(
             &profile,
@@ -1537,8 +1579,76 @@ fn native_mutations_revisions_config_import_csv_and_credentials_end_to_end() {
             rev,
             &runtime,
         ),
-        Err("needs_host")
+        Err("invalid_request")
     );
+
+    // Valid encrypted PKCS#8 managed_key rejects wrong passphrase and succeeds natively with the right one.
+    let real_enc_key = russh::keys::PrivateKey::from(
+        russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&[29u8; 32]),
+    );
+    let mut enc_pkcs8_bytes = Vec::new();
+    russh::keys::encode_pkcs8_pem_encrypted(
+        &real_enc_key,
+        CANARY.as_bytes(),
+        2048,
+        &mut enc_pkcs8_bytes,
+    )
+    .expect("encode encrypted key");
+    let real_enc_pem = String::from_utf8(enc_pkcs8_bytes).unwrap();
+    assert_eq!(
+        ssh.service_with_runtime(
+            &profile,
+            "ssh",
+            &json!({
+                "action": "upsertCredential",
+                "name": "Encrypted Key",
+                "authType": "managed_key",
+                "privateKey": real_enc_pem,
+                "passphrase": "wrong-passphrase",
+                "expectedRevision": rev
+            }),
+            rev,
+            &runtime,
+        ),
+        Err("invalid_request")
+    );
+    let (with_enc_key, next_rev) = ssh
+        .service_with_runtime(
+            &profile,
+            "ssh",
+            &json!({
+                "action": "upsertCredential",
+                "name": "Encrypted Key",
+                "authType": "managed_key",
+                "privateKey": real_enc_pem,
+                "passphrase": CANARY,
+                "expectedRevision": rev
+            }),
+            rev,
+            &runtime,
+        )
+        .unwrap();
+    rev = next_rev;
+    let enc_cred_id = with_enc_key["credentialId"].as_str().unwrap().to_owned();
+    assert!(
+        !serde_json::to_string(&with_enc_key)
+            .unwrap()
+            .contains(CANARY)
+    );
+    let (_, next_rev) = ssh
+        .service_with_runtime(
+            &profile,
+            "ssh",
+            &json!({
+                "action": "deleteCredential",
+                "credentialId": enc_cred_id,
+                "expectedRevision": rev
+            }),
+            rev,
+            &runtime,
+        )
+        .unwrap();
+    rev = next_rev;
 
     let (with_pass, next_rev) = ssh
         .service_with_runtime(
@@ -2028,7 +2138,7 @@ fn credential_probe_requires_vault_pin_before_using_the_selected_agent() {
         fs::write(&vault, bad.to_string()).unwrap();
         assert_eq!(
             ssh.service_with_runtime(profile, "ssh", &request, rev, &runtime),
-            Err("needs_host")
+            Err("operation_restricted")
         );
     }
     assert_eq!(runner.calls.lock().unwrap().len(), 4);
@@ -2044,14 +2154,17 @@ fn credential_probe_requires_vault_pin_before_using_the_selected_agent() {
     assert_eq!(checked["results"][0]["status"], "verified");
     assert!(!checked.to_string().contains("PRIVATE KEY"));
     assert_eq!(runner.calls.lock().unwrap().len(), 6);
-    for rejected in [
-        make_openssh_ed25519_private_key(true, 35).0,
-        make_openssh_ed25519_private_key(false, 36).0,
+    for (rejected, expected_err) in [
+        (
+            make_openssh_ed25519_private_key(true, 35).0,
+            "operation_restricted",
+        ),
+        (make_openssh_ed25519_private_key(false, 36).0, "conflict"),
     ] {
         fs::write(&key_path, rejected).unwrap();
         assert_eq!(
             ssh.service_with_runtime(profile, "ssh", &request, rev, &runtime),
-            Err("needs_host")
+            Err(expected_err)
         );
     }
     assert_eq!(runner.calls.lock().unwrap().len(), 6);
@@ -2192,7 +2305,7 @@ fn probe_servers_runs_real_ssh_config_flow_and_delegates_credential_servers() {
 
     let mut ssh = Ssh::new();
 
-    // Credential-mode server delegates to needs_host BEFORE running any command.
+    // Credential-mode server without a credentialId fails preflight BEFORE running any command.
     assert_eq!(
         ssh.service_with_runtime(
             &profile,
@@ -2201,7 +2314,7 @@ fn probe_servers_runs_real_ssh_config_flow_and_delegates_credential_servers() {
             1,
             &runtime,
         ),
-        Err("needs_host")
+        Err("operation_restricted")
     );
     assert_eq!(runner.calls.lock().unwrap().len(), 0);
 

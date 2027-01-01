@@ -12,7 +12,6 @@ pub(super) const OPERATION_RESTRICTED: &str = "operation_restricted";
 pub(super) const CONFLICT: &str = "conflict";
 pub(super) const SESSION_BUSY: &str = "session_busy";
 pub(super) const REQUEST_FAILED: &str = "request_failed";
-pub(super) const NEEDS_HOST: &str = "needs_host";
 
 pub(super) const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 pub(super) const MAX_CONTROLLER_CHARS: usize = 128;

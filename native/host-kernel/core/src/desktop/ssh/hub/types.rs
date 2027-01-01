@@ -329,8 +329,8 @@ impl SanitizedError {
 /// Error returned by [`super::SshHostHub`] and [`super::HubRequestChannel`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum HubError {
-    /// Credential mode requires Node host / interactive sign-in; safe to fall back to `needs_host`
-    /// because zero subprocess, thread, or filesystem side effects have occurred.
+    /// Unbound credential mode is rejected in preflight before any subprocess, thread,
+    /// or filesystem side effect.
     UnsupportedCredential(UnsupportedAuthKind),
     InvalidConfig(&'static str),
     Channel(SubprocessChannelError),
@@ -355,18 +355,9 @@ pub enum HubError {
 }
 
 impl HubError {
-    /// True ONLY when zero side effects occurred and delegating to `needs_host` is safe.
-    pub const fn can_fallback_to_host(&self) -> bool {
-        match self {
-            Self::UnsupportedCredential(_) => true,
-            Self::Channel(err) => err.can_fallback_to_host(),
-            _ => false,
-        }
-    }
-
     pub const fn code(&self) -> &'static str {
         match self {
-            Self::UnsupportedCredential(_) => "needs_host",
+            Self::UnsupportedCredential(_) => "operation_restricted",
             Self::InvalidConfig(_) => "invalid_request",
             Self::Channel(err) => err.code(),
             Self::Noise(err) => err.safe_code(),

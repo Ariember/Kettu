@@ -39,7 +39,6 @@ const INVALID_REQUEST: &str = "invalid_request";
 const UNEXPECTED_FIELD: &str = "unexpected_field";
 const OPERATION_RESTRICTED: &str = "operation_restricted";
 const NOT_FOUND: &str = "not_found";
-const NEEDS_HOST: &str = "needs_host";
 
 const KNOWN_OPENSSH_PUBKEY_ALGOS: &[&str] = &[
     "ssh-ed25519",
@@ -741,8 +740,20 @@ fn decode_openssh_private_key_body(pem: &str) -> Option<Vec<u8>> {
 
 pub(crate) enum PrivateKeyValidation {
     Derived(DerivedKeyInfo),
-    NeedsHostCrypto,
     Invalid,
+}
+
+fn decode_with_russh(trimmed: &str, passphrase: Option<&str>) -> PrivateKeyValidation {
+    if let Ok(key) = russh::keys::decode_secret_key(trimmed, passphrase)
+        && !key.is_encrypted()
+    {
+        let public = key.public_key();
+        return PrivateKeyValidation::Derived(DerivedKeyInfo {
+            algorithm: public.algorithm().as_str().to_owned(),
+            fingerprint: public.fingerprint(russh::keys::HashAlg::Sha256).to_string(),
+        });
+    }
+    PrivateKeyValidation::Invalid
 }
 
 /// Only accept encrypted credentials when decryption and public key derivation succeed.
@@ -761,16 +772,7 @@ pub(crate) fn validate_private_key_for_managed_key(
         return PrivateKeyValidation::Invalid;
     }
     if header.format != Some("openssh") || header.encrypted {
-        if let Ok(key) = russh::keys::decode_secret_key(trimmed, passphrase)
-            && !key.is_encrypted()
-        {
-            let public = key.public_key();
-            return PrivateKeyValidation::Derived(DerivedKeyInfo {
-                algorithm: public.algorithm().as_str().to_owned(),
-                fingerprint: public.fingerprint(russh::keys::HashAlg::Sha256).to_string(),
-            });
-        }
-        return PrivateKeyValidation::NeedsHostCrypto;
+        return decode_with_russh(trimmed, passphrase);
     }
 
     let Some(mut raw) = decode_openssh_private_key_body(trimmed) else {
@@ -794,7 +796,7 @@ pub(crate) fn validate_private_key_for_managed_key(
         };
         offset = next;
         if cipher != b"none" || kdf != b"none" || !kdf_opts.is_empty() {
-            return PrivateKeyValidation::NeedsHostCrypto;
+            return decode_with_russh(trimmed, passphrase);
         }
         if offset + 4 > raw.len() {
             return PrivateKeyValidation::Invalid;
@@ -1343,7 +1345,6 @@ pub(crate) fn validate_credential_input(
                                 agent_public_key: None,
                             });
                         }
-                        PrivateKeyValidation::NeedsHostCrypto => return Err(NEEDS_HOST),
                         PrivateKeyValidation::Invalid => return Err(INVALID_REQUEST),
                     }
                 }
@@ -1366,7 +1367,6 @@ pub(crate) fn validate_credential_input(
                                 agent_public_key: None,
                             });
                         }
-                        PrivateKeyValidation::NeedsHostCrypto => return Err(NEEDS_HOST),
                         PrivateKeyValidation::Invalid => return Err(INVALID_REQUEST),
                     }
                 }
@@ -1412,7 +1412,6 @@ pub(crate) fn validate_credential_input(
                     agent_socket_path: None,
                     agent_public_key: None,
                 }),
-                PrivateKeyValidation::NeedsHostCrypto => Err(NEEDS_HOST),
                 PrivateKeyValidation::Invalid => Err(INVALID_REQUEST),
             }
         }
@@ -1635,7 +1634,7 @@ mod tests {
     }
 
     #[test]
-    fn key_header_and_managed_key_validation_catch_corruption_and_delegate_crypto() {
+    fn key_header_and_managed_key_validation_decode_encrypted_and_reject_corrupt() {
         let (valid_pem, expected_fp) = make_openssh_ed25519(false, 7, false, false);
         let (enc_pem, _) = make_openssh_ed25519(true, 7, false, false);
         let (bad_pad_pem, _) = make_openssh_ed25519(false, 7, true, false);
@@ -1671,7 +1670,7 @@ mod tests {
         }
         assert!(matches!(
             validate_private_key_for_managed_key(&enc_pem, Some("pass")),
-            PrivateKeyValidation::NeedsHostCrypto
+            PrivateKeyValidation::Invalid
         ));
         assert!(matches!(
             validate_private_key_for_managed_key(&bad_pad_pem, None),
@@ -1689,8 +1688,37 @@ mod tests {
         assert!(pem_hdr.encrypted);
         assert!(matches!(
             validate_private_key_for_managed_key(legacy_pem, Some("pass")),
-            PrivateKeyValidation::NeedsHostCrypto
+            PrivateKeyValidation::Invalid
         ));
+
+        let real_key = russh::keys::PrivateKey::from(
+            russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&[17u8; 32]),
+        );
+        let mut enc_pkcs8 = Vec::new();
+        russh::keys::encode_pkcs8_pem_encrypted(&real_key, b"correct-pass", 2048, &mut enc_pkcs8)
+            .expect("encode encrypted pkcs8");
+        let real_enc_pem = String::from_utf8(enc_pkcs8).expect("utf8 pem");
+        assert!(matches!(
+            validate_private_key_for_managed_key(&real_enc_pem, None),
+            PrivateKeyValidation::Invalid
+        ));
+        assert!(matches!(
+            validate_private_key_for_managed_key(&real_enc_pem, Some("wrong-pass")),
+            PrivateKeyValidation::Invalid
+        ));
+        match validate_private_key_for_managed_key(&real_enc_pem, Some("correct-pass")) {
+            PrivateKeyValidation::Derived(info) => {
+                assert_eq!(info.algorithm, "ssh-ed25519");
+                assert_eq!(
+                    info.fingerprint,
+                    real_key
+                        .public_key()
+                        .fingerprint(russh::keys::HashAlg::Sha256)
+                        .to_string()
+                );
+            }
+            PrivateKeyValidation::Invalid => panic!("expected Derived for valid encrypted key"),
+        }
     }
 
     #[test]

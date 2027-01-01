@@ -61,6 +61,53 @@ fn write_account(profile: &Path, account_id: &str) {
 }
 
 #[test]
+fn activation_requires_confirmation_and_rechecks_profile_before_commit() {
+    let dir = tempdir().unwrap();
+    let profile = dir.path();
+    let mut hosting = test_hosting();
+    let raw = json!({"version":1, "remote":{"enabled":false}});
+    let path = profile.join("settings.json");
+    assert_eq!(
+        hosting
+            .prepare_start(
+                profile,
+                &raw,
+                &json!({"action":"start", "confirmed":false}),
+                &[]
+            )
+            .err(),
+        Some("invalid_request")
+    );
+    let request = json!({"action":"start", "confirmed":true, "port":53123});
+    let activation = hosting.prepare_start(profile, &raw, &request, &[]).unwrap();
+    assert_eq!(activation.plan.port, 53123);
+    assert!(!path.exists());
+    fs::write(&path, json!({"version":1, "theme":"dark"}).to_string()).unwrap();
+    assert_eq!(activation.commit(profile, &raw), Err("conflict"));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap(),
+        json!({"version":1, "theme":"dark"})
+    );
+    let activation = hosting.prepare_start(profile, &raw, &request, &[]).unwrap();
+    activation.commit(profile, &raw).unwrap();
+    let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["theme"], "dark");
+    assert_eq!(saved["hosting"]["direct"]["port"], 53123);
+    assert_eq!(saved["hosting"]["enabled"], true);
+    let legacy = json!({"version":1, "remote":{"enabled":true}});
+    fs::write(&path, legacy.to_string()).unwrap();
+    let stopped = hosting
+        .service(profile, &legacy, &json!({"action":"stop"}), None)
+        .unwrap();
+    assert_eq!(stopped["enabled"], false);
+    assert!(
+        super::direct::plan(profile, &legacy, &[])
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
 fn lazy_status_returns_defaults_without_creating_files_and_validates_wire() {
     let dir = tempdir().unwrap();
     let profile = dir.path().join("profile");
@@ -151,7 +198,7 @@ fn lazy_status_returns_defaults_without_creating_files_and_validates_wire() {
             &json!({ "action": "start", "confirmed": true, "port": 51234 }),
             None
         ),
-        Err("needs_host")
+        Err("host_start_failed")
     );
     assert_eq!(
         hosting.service(&profile, &raw, &json!({ "action": "invite" }), None),
@@ -195,7 +242,7 @@ fn lazy_status_returns_defaults_without_creating_files_and_validates_wire() {
     );
     assert_eq!(
         hosting.service(&profile, &raw, &json!({ "action": "listenChoices" }), None),
-        Err("needs_host")
+        Err("unsupported_op")
     );
     assert_eq!(
         hosting.service(
@@ -692,7 +739,7 @@ fn offline_configure_persists_settings_and_preserves_untouched_keys() {
 }
 
 #[test]
-fn own_relay_add_and_keyed_update_delegate_before_effects_and_validate_problems() {
+fn own_relay_add_and_keyed_update_fail_before_effects_without_verified_relay() {
     let dir = tempdir().unwrap();
     let profile = dir.path();
     let mut hosting = test_hosting();
@@ -750,7 +797,7 @@ fn own_relay_add_and_keyed_update_delegate_before_effects_and_validate_problems(
         ),
         Err("relay_duplicate")
     );
-    // Valid addRelay delegates to host without creating files.
+    // Unverified relays cannot be saved.
     assert_eq!(
         hosting.service(
             profile,
@@ -763,7 +810,7 @@ fn own_relay_add_and_keyed_update_delegate_before_effects_and_validate_problems(
             }),
             None
         ),
-        Err("needs_host")
+        Err("relay_unavailable")
     );
     assert!(!profile.join("settings.json").exists());
 
@@ -805,7 +852,7 @@ fn own_relay_add_and_keyed_update_delegate_before_effects_and_validate_problems(
     assert_eq!(own_pool["name"], "Office Relay");
     assert_eq!(own_pool["alias"], "Office Relay");
 
-    // If relay-access-key.json exists, removeRelay delegates before mutating settings.json.
+    // A keyed relay cannot be removed without also removing its stored credential.
     fs::create_dir_all(profile.join("remote")).unwrap();
     fs::write(profile.join("remote").join("relay-access-key.json"), "{}").unwrap();
     assert_eq!(
@@ -815,7 +862,7 @@ fn own_relay_add_and_keyed_update_delegate_before_effects_and_validate_problems(
             &json!({ "action": "configure", "confirmed": true, "field": "removeRelay", "value": "home" }),
             None
         ),
-        Err("needs_host")
+        Err("operation_restricted")
     );
     let still_present: Value =
         serde_json::from_str(&fs::read_to_string(profile.join("settings.json")).unwrap()).unwrap();
@@ -928,7 +975,7 @@ fn direct_web_availability_legacy_migration_and_error_handling() {
 }
 
 #[test]
-fn active_direct_status_serves_pure_direct_and_delegates_unobserved_relay_or_device_state() {
+fn active_direct_projects_devices_and_does_not_advertise_unobserved_relay_sessions() {
     let dir = tempdir().unwrap();
     let profile = dir.path();
     let mut hosting = test_hosting();
@@ -972,7 +1019,7 @@ fn active_direct_status_serves_pure_direct_and_delegates_unobserved_relay_or_dev
     assert_eq!(snap["devices"], json!([]));
     assert_eq!(snap["pairing"], Value::Null);
 
-    // Active direct with direct == None when settings say enabled: true must delegate (no fake off).
+    // A saved enabled preference does not prove the listener started.
     assert_eq!(
         hosting.service(
             profile,
@@ -980,26 +1027,31 @@ fn active_direct_status_serves_pure_direct_and_delegates_unobserved_relay_or_dev
             &json!({ "action": "status" }),
             None
         ),
-        Err("needs_host")
+        Err("host_start_failed")
     );
 
-    // Active direct with cloud relay enabled must delegate (unobserved relay state).
-    let with_cloud_relay = json!({
-        "version": 1,
-        "cloud": { "enabled": true },
-        "hosting": { "enabled": true, "communityRelay": true }
-    });
-    assert_eq!(
-        hosting.service(
+    let relay = hosting
+        .service(
             profile,
-            &with_cloud_relay,
+            &json!({
+                "version": 1,
+                "cloud": { "enabled": true },
+                "hosting": { "enabled": true, "communityRelay": true }
+            }),
             &json!({ "action": "status" }),
             Some(&direct_listening),
-        ),
-        Err("needs_host")
+        )
+        .unwrap();
+    assert_eq!(relay["state"], "listening");
+    assert_eq!(relay["cloud"], true);
+    assert!(
+        relay["relay"]["pools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|pool| pool["state"] == "off" && pool["connected"] == 0)
     );
 
-    // Active direct with persisted paired devices must delegate (unobserved online/session state).
     let (_, _, dev) = make_device_entry(9, "Phone", None);
     fs::create_dir_all(profile.join("remote")).unwrap();
     fs::write(
@@ -1007,26 +1059,29 @@ fn active_direct_status_serves_pure_direct_and_delegates_unobserved_relay_or_dev
         serde_json::to_string(&json!({ "version": 1, "devices": [dev], "removed": [] })).unwrap(),
     )
     .unwrap();
-    assert_eq!(
-        hosting.service(
+    let active = hosting
+        .service(
             profile,
             &pure_direct_raw,
             &json!({ "action": "status" }),
             Some(&direct_listening),
-        ),
-        Err("needs_host")
-    );
+        )
+        .unwrap();
+    assert_eq!(active["devices"].as_array().unwrap().len(), 1);
+    assert_eq!(active["devices"][0]["name"], "Phone");
+    assert_eq!(active["devices"][0]["online"], false);
+    assert!(active["devices"][0].get("publicKey").is_none());
 
-    // Active mutations delegate before effects.
-    assert_eq!(
-        hosting.service(
+    let renamed = hosting
+        .service(
             profile,
             &pure_direct_raw,
             &json!({ "action": "configure", "confirmed": true, "field": "name", "value": "Other" }),
             Some(&direct_listening),
-        ),
-        Err("needs_host")
-    );
+        )
+        .unwrap();
+    assert_eq!(renamed["name"], "Other");
+    assert!(profile.join("settings.json").is_file());
     assert_eq!(
         hosting.service(
             profile,
@@ -1034,9 +1089,9 @@ fn active_direct_status_serves_pure_direct_and_delegates_unobserved_relay_or_dev
             &json!({ "action": "stop" }),
             Some(&direct_listening),
         ),
-        Err("needs_host")
+        Err("conflict")
     );
-    // Invalid DirectStatus payload fails closed to needs_host.
+    // A listening socket must report a real bound port.
     assert_eq!(
         hosting.service(
             profile,
@@ -1044,7 +1099,7 @@ fn active_direct_status_serves_pure_direct_and_delegates_unobserved_relay_or_dev
             &json!({ "action": "status" }),
             Some(&json!({ "state": "listening", "port": 0, "addresses": [] })),
         ),
-        Err("needs_host")
+        Err("invalid_request")
     );
 
     // Failed and off DirectStatus states project accurately when no devices or relays are active.
@@ -1089,7 +1144,7 @@ fn rejects_unsupported_settings_version_and_sensitive_device_rename() {
             &json!({ "action": "status" }),
             None
         ),
-        Err("needs_host")
+        Err("version_conflict")
     );
     assert_eq!(
         hosting.service(

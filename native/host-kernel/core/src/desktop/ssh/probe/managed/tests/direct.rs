@@ -178,7 +178,6 @@ fn managed_direct_requires_explicit_binding_checks_pins_and_forwards_via_jump() 
     fs::write(&vault, malformed.to_string()).unwrap();
     let invalid = DaemonChannel::start(request.clone()).err().unwrap();
     assert_eq!(invalid.code(), "ssh_auth");
-    assert!(!invalid.can_fallback_to_host());
     fs::write(&vault, stored.to_string()).unwrap();
     let mut wrong = request.clone();
     wrong.mode = crate::desktop::ssh::channel::ConnectMode::Direct {
@@ -209,7 +208,6 @@ fn managed_direct_requires_explicit_binding_checks_pins_and_forwards_via_jump() 
     });
     let error = DaemonChannel::start(request.clone()).err().unwrap();
     assert_eq!(error.code(), "ssh_host_changed");
-    assert!(!error.can_fallback_to_host());
     assert_eq!(attempts.load(Ordering::SeqCst), 0);
     stored["servers"][1]["hostKey"]["fingerprint"] = json!(fingerprint(key(23).public_key()));
     fs::write(&vault, stored.to_string()).unwrap();
@@ -226,5 +224,4 @@ fn managed_direct_requires_explicit_binding_checks_pins_and_forwards_via_jump() 
     binding::bind_server(profile, &bound, None, identity).unwrap();
     let revoked = DaemonChannel::start(request).err().unwrap();
     assert_eq!(revoked.code(), "ssh_auth");
-    assert!(!revoked.can_fallback_to_host());
 }

@@ -88,8 +88,8 @@ pub fn service_with_revision(
 }
 
 /// Dispatches `hosts` desktop service requests with profile-scoped `<profile>/remote/hosts.json`
-/// lookup, serving `wslDistros` and `sshConfig` natively and delegating live hub actions to
-/// `Err("needs_host")` before any side effect.
+/// lookup, serving `wslDistros` and `sshConfig` natively and rejecting stateless live-hub actions
+/// with domain errors before any side effect.
 pub fn hosts_service(profile: &Path, data: &Value) -> Result<Value, &'static str> {
     remote::handle_hosts_for_profile(profile, data)
 }

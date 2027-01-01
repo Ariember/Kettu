@@ -463,7 +463,7 @@ fn ssh_argv_guards_loopback_auth_and_rejects_insecure_options() {
 }
 
 #[test]
-fn unsupported_credentials_fail_before_any_side_effect_and_allow_host_fallback() {
+fn unsupported_credentials_fail_closed_before_any_side_effect() {
     for kind in [
         UnsupportedAuthKind::Password,
         UnsupportedAuthKind::KeyPassphrase,
@@ -484,8 +484,7 @@ fn unsupported_credentials_fail_before_any_side_effect_and_allow_host_fallback()
         );
         let err = DaemonChannel::start(req).err().expect("must fail");
         assert_eq!(err, ChannelError::UnsupportedCredential(kind));
-        assert!(err.can_fallback_to_host());
-        assert_eq!(err.code(), "needs_host");
+        assert_eq!(err.code(), "operation_restricted");
     }
 }
 
@@ -769,7 +768,7 @@ fn ssh_bootstrap_verifies_daemon_and_opens_loopback_forward() {
 }
 
 #[test]
-fn ssh_bootstrap_failures_never_run_second_transport_or_fallback_to_host() {
+fn ssh_bootstrap_failures_never_run_second_transport() {
     let (pub_key, _) = sample_public_key(42);
     let (other_key, _) = sample_public_key(99);
 
@@ -796,8 +795,7 @@ fn ssh_bootstrap_failures_never_run_second_transport_or_fallback_to_host() {
             .err()
             .expect("bootstrap must fail");
 
-        // After subprocess side effect, NEVER fall back to needs_host.
-        assert!(!err.can_fallback_to_host(), "mode {mode} must not fallback");
+        // After subprocess side effect, surface the exact transport failure.
         match check {
             "mismatch" => assert_eq!(err, ChannelError::HostKeyMismatch),
             "not_running" => {
@@ -900,7 +898,6 @@ fn wsl_bootstrap_bridge_duplex_and_utf16le_error_classification() {
     ))
     .err()
     .expect("must fail");
-    assert!(!err.can_fallback_to_host());
     match err {
         ChannelError::BootstrapFailed {
             transport: TransportKind::Wsl,
@@ -1252,7 +1249,6 @@ fn missing_executable_returns_sanitized_enoent_without_leaking_path() {
     .err()
     .expect("must fail ENOENT");
 
-    assert!(!err.can_fallback_to_host());
     assert_eq!(err.code(), "ssh_missing");
     match err {
         ChannelError::ExecutableMissing {

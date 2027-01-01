@@ -8,8 +8,9 @@ use std::path::Path;
 use serde_json::{Map, Value, json};
 
 use super::fs_safe::{
-    AUTH_REQUIRED, CONFLICT, JsonRead, MAX_SETTINGS_BYTES, NEEDS_HOST, NOT_FOUND, REQUEST_FAILED,
-    check_profile_path, read_json_file, verify_inbox_dir, write_file_atomic,
+    AUTH_REQUIRED, CONFLICT, INVALID_REQUEST, JsonRead, MAX_SETTINGS_BYTES, NOT_FOUND,
+    OPERATION_RESTRICTED, REQUEST_FAILED, check_profile_path, read_json_file, verify_inbox_dir,
+    write_file_atomic,
 };
 use super::parse::{
     DirectAddress, DirectListenTarget, HostingEdit, INBOX_MIN_FREE_BYTES_MAX, MAX_OWN_ADDRESSES,
@@ -350,23 +351,23 @@ pub(super) fn load_effective_settings(
     check_profile_path(&settings_path, false)?;
     let raw_val = match read_json_file(&settings_path, MAX_SETTINGS_BYTES) {
         JsonRead::Missing => caller_raw.clone(),
-        JsonRead::Invalid => return Err(NEEDS_HOST),
+        JsonRead::Invalid => return Err(REQUEST_FAILED),
         JsonRead::Ok(disk) => disk,
     };
 
     let map = match raw_val {
         Value::Null => Map::new(),
         Value::Object(map) => map,
-        _ => return Err(NEEDS_HOST),
+        _ => return Err(INVALID_REQUEST),
     };
 
     if matches!(map.get("unread"), Some(Value::Bool(true))) {
-        return Err(NEEDS_HOST);
+        return Err(OPERATION_RESTRICTED);
     }
     if let Some(ver) = map.get("version")
         && json_safe_i64(ver) != Some(1)
     {
-        return Err(NEEDS_HOST);
+        return Err("version_conflict");
     }
 
     let cloud = match map.get("cloud") {
@@ -374,9 +375,9 @@ pub(super) fn load_effective_settings(
         Some(Value::Object(obj)) => match obj.get("enabled") {
             None | Some(Value::Null) => true,
             Some(Value::Bool(b)) => *b,
-            Some(_) => return Err(NEEDS_HOST),
+            Some(_) => return Err(INVALID_REQUEST),
         },
-        Some(_) => return Err(NEEDS_HOST),
+        Some(_) => return Err(INVALID_REQUEST),
     };
 
     let remote_source = map.get("hosting").or_else(|| map.get("remote"));
@@ -405,7 +406,7 @@ fn is_region_id(value: &str) -> bool {
 }
 
 fn parse_relay_preference(value: &Value) -> Result<String, &'static str> {
-    let raw = value.as_str().ok_or(NEEDS_HOST)?;
+    let raw = value.as_str().ok_or(INVALID_REQUEST)?;
     let trimmed = raw.trim();
     if trimmed == "auto" {
         return Ok("auto".to_owned());
@@ -414,36 +415,39 @@ fn parse_relay_preference(value: &Value) -> Result<String, &'static str> {
         if is_region_id(id) {
             return Ok(format!("official:{id}"));
         }
-        return Err(NEEDS_HOST);
+        return Err(INVALID_REQUEST);
     }
     if let Some(url) = trimmed.strip_prefix("own:") {
-        let origin = relay_origin(url).ok_or(NEEDS_HOST)?;
+        let origin = relay_origin(url).ok_or(INVALID_REQUEST)?;
         if own_relay_problem(&origin).is_none() {
             return Ok(format!("own:{origin}"));
         }
-        return Err(NEEDS_HOST);
+        return Err(INVALID_REQUEST);
     }
-    Err(NEEDS_HOST)
+    Err(INVALID_REQUEST)
 }
 
 fn parse_own_relay_settings(value: &Value) -> Result<Option<OwnRelaySettings>, &'static str> {
     if value.is_null() {
         return Ok(None);
     }
-    let obj = value.as_object().ok_or(NEEDS_HOST)?;
+    let obj = value.as_object().ok_or(INVALID_REQUEST)?;
     for key in obj.keys() {
         if key != "url" && key != "pin" {
-            return Err(NEEDS_HOST);
+            return Err(INVALID_REQUEST);
         }
     }
-    let url = obj.get("url").and_then(Value::as_str).ok_or(NEEDS_HOST)?;
+    let url = obj
+        .get("url")
+        .and_then(Value::as_str)
+        .ok_or(INVALID_REQUEST)?;
     if own_relay_problem(url).is_some() {
-        return Err(NEEDS_HOST);
+        return Err(INVALID_REQUEST);
     }
     let pin = match obj.get("pin") {
         None | Some(Value::Null) => None,
         Some(Value::String(p)) if is_relay_pin(p) && url.starts_with("https:") => Some(p.clone()),
-        Some(_) => return Err(NEEDS_HOST),
+        Some(_) => return Err(INVALID_REQUEST),
     };
     Ok(Some(OwnRelaySettings {
         url: url.to_owned(),
@@ -460,21 +464,21 @@ fn is_valid_stored_inbox_dir(s: &str) -> bool {
 }
 
 fn parse_remote_settings(raw: &Value) -> Result<RemoteSettings, &'static str> {
-    let obj = raw.as_object().ok_or(NEEDS_HOST)?;
+    let obj = raw.as_object().ok_or(INVALID_REQUEST)?;
     let mut remote = RemoteSettings::default();
 
     if let Some(v) = obj.get("enabled") {
-        remote.enabled = v.as_bool().ok_or(NEEDS_HOST)?;
+        remote.enabled = v.as_bool().ok_or(INVALID_REQUEST)?;
     }
     if let Some(v) = obj.get("name") {
         remote.name = match v {
             Value::Null => None,
             Value::String(s) if is_device_name(s) => Some(s.clone()),
-            _ => return Err(NEEDS_HOST),
+            _ => return Err(INVALID_REQUEST),
         };
     }
     if let Some(v) = obj.get("terminal") {
-        let _ = v.as_bool().ok_or(NEEDS_HOST)?;
+        let _ = v.as_bool().ok_or(INVALID_REQUEST)?;
     }
 
     let mut legacy_relay = true;
@@ -488,7 +492,7 @@ fn parse_remote_settings(raw: &Value) -> Result<RemoteSettings, &'static str> {
             legacy_choice = Some(s);
             legacy_relay = s == "kettu";
         } else {
-            return Err(NEEDS_HOST);
+            return Err(INVALID_REQUEST);
         }
     }
 
@@ -496,10 +500,10 @@ fn parse_remote_settings(raw: &Value) -> Result<RemoteSettings, &'static str> {
         obj.contains_key("officialRelay") || obj.contains_key("communityRelay");
     if has_explicit_pools {
         if let Some(v) = obj.get("officialRelay") {
-            remote.official_relay = v.as_bool().ok_or(NEEDS_HOST)?;
+            remote.official_relay = v.as_bool().ok_or(INVALID_REQUEST)?;
         }
         if let Some(v) = obj.get("communityRelay") {
-            remote.community_relay = v.as_bool().ok_or(NEEDS_HOST)?;
+            remote.community_relay = v.as_bool().ok_or(INVALID_REQUEST)?;
         }
     } else {
         remote.official_relay = false;
@@ -510,22 +514,22 @@ fn parse_remote_settings(raw: &Value) -> Result<RemoteSettings, &'static str> {
         if v.is_null() {
             remote.relay_regions = None;
         } else {
-            let arr = v.as_array().ok_or(NEEDS_HOST)?;
+            let arr = v.as_array().ok_or(INVALID_REQUEST)?;
             if arr.len() > MAX_REGIONS * 2 {
-                return Err(NEEDS_HOST);
+                return Err(INVALID_REQUEST);
             }
             let mut unique = Vec::new();
             for item in arr {
-                let id = item.as_str().ok_or(NEEDS_HOST)?;
+                let id = item.as_str().ok_or(INVALID_REQUEST)?;
                 if !is_region_id(id) {
-                    return Err(NEEDS_HOST);
+                    return Err(INVALID_REQUEST);
                 }
                 if id != "main" && !unique.iter().any(|existing| existing == id) {
                     unique.push(id.to_owned());
                 }
             }
             if unique.len() > MAX_SELECTED_RELAY_REGIONS {
-                return Err(NEEDS_HOST);
+                return Err(INVALID_REQUEST);
             }
             remote.relay_regions = (!unique.is_empty()).then_some(unique);
         }
@@ -535,13 +539,13 @@ fn parse_remote_settings(raw: &Value) -> Result<RemoteSettings, &'static str> {
         remote.relay_preference = parse_relay_preference(v)?;
     }
     if let Some(v) = obj.get("autoUpdateSshDaemons") {
-        remote.auto_update_ssh_daemons = v.as_bool().ok_or(NEEDS_HOST)?;
+        remote.auto_update_ssh_daemons = v.as_bool().ok_or(INVALID_REQUEST)?;
     }
     if let Some(v) = obj.get("ownRelay") {
         remote.own_relay = parse_own_relay_settings(v)?;
     }
     if let Some(v) = obj.get("ownRelayEnabled") {
-        remote.own_relay_enabled = v.as_bool().ok_or(NEEDS_HOST)?;
+        remote.own_relay_enabled = v.as_bool().ok_or(INVALID_REQUEST)?;
     } else if legacy_choice == Some("own") {
         remote.own_relay_enabled = true;
     }
@@ -550,42 +554,48 @@ fn parse_remote_settings(raw: &Value) -> Result<RemoteSettings, &'static str> {
     }
 
     if let Some(v) = obj.get("ownRelays") {
-        let arr = v.as_array().ok_or(NEEDS_HOST)?;
+        let arr = v.as_array().ok_or(INVALID_REQUEST)?;
         let mut parsed = Vec::new();
         let mut seen_ids = HashSet::new();
         let mut seen_urls = HashSet::new();
         let mut enabled_count = 0usize;
         for item in arr {
-            let rec = item.as_object().ok_or(NEEDS_HOST)?;
-            let id = rec.get("id").and_then(Value::as_str).ok_or(NEEDS_HOST)?;
+            let rec = item.as_object().ok_or(INVALID_REQUEST)?;
+            let id = rec
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or(INVALID_REQUEST)?;
             if !is_own_relay_id(id) {
-                return Err(NEEDS_HOST);
+                return Err(INVALID_REQUEST);
             }
-            let url = rec.get("url").and_then(Value::as_str).ok_or(NEEDS_HOST)?;
+            let url = rec
+                .get("url")
+                .and_then(Value::as_str)
+                .ok_or(INVALID_REQUEST)?;
             if own_relay_problem(url).is_some() {
-                return Err(NEEDS_HOST);
+                return Err(INVALID_REQUEST);
             }
-            let name = normalize_own_relay_name(rec.get("name")).map_err(|()| NEEDS_HOST)?;
+            let name = normalize_own_relay_name(rec.get("name")).map_err(|()| INVALID_REQUEST)?;
             let pin = match rec.get("pin") {
                 None | Some(Value::Null) => None,
                 Some(Value::String(p)) if is_relay_pin(p) && url.starts_with("https:") => {
                     Some(p.clone())
                 }
-                Some(_) => return Err(NEEDS_HOST),
+                Some(_) => return Err(INVALID_REQUEST),
             };
             let enabled = rec
                 .get("enabled")
                 .and_then(Value::as_bool)
-                .ok_or(NEEDS_HOST)?;
+                .ok_or(INVALID_REQUEST)?;
             if !seen_ids.insert(id.to_owned()) || !seen_urls.insert(url.to_owned()) {
-                return Err(NEEDS_HOST);
+                return Err(INVALID_REQUEST);
             }
             if parsed.len() >= MAX_SAVED_OWN_RELAYS {
-                return Err(NEEDS_HOST);
+                return Err(INVALID_REQUEST);
             }
             if enabled {
                 if enabled_count >= MAX_ENABLED_OWN_RELAYS {
-                    return Err(NEEDS_HOST);
+                    return Err(INVALID_REQUEST);
                 }
                 enabled_count += 1;
             }
@@ -609,9 +619,9 @@ fn parse_remote_settings(raw: &Value) -> Result<RemoteSettings, &'static str> {
     }
 
     if let Some(v) = obj.get("relayMode") {
-        let mode = v.as_str().ok_or(NEEDS_HOST)?;
+        let mode = v.as_str().ok_or(INVALID_REQUEST)?;
         if mode != "priority" && mode != "auto" {
-            return Err(NEEDS_HOST);
+            return Err(INVALID_REQUEST);
         }
         remote.relay_mode = mode.to_owned();
     } else {
@@ -625,7 +635,7 @@ fn parse_remote_settings(raw: &Value) -> Result<RemoteSettings, &'static str> {
     }
 
     if let Some(v) = obj.get("relayOrder") {
-        let arr = v.as_array().ok_or(NEEDS_HOST)?;
+        let arr = v.as_array().ok_or(INVALID_REQUEST)?;
         let order: Vec<String> = arr
             .iter()
             .filter_map(|slot| slot.as_str().map(str::to_owned))
@@ -637,79 +647,79 @@ fn parse_remote_settings(raw: &Value) -> Result<RemoteSettings, &'static str> {
         remote.webhook_relay_id = match v {
             Value::Null => None,
             Value::String(id) if is_own_relay_id(id) => Some(id.clone()),
-            _ => return Err(NEEDS_HOST),
+            _ => return Err(INVALID_REQUEST),
         };
     }
 
     remote.sync_legacy_relay_fields();
 
     if let Some(v) = obj.get("discoverable") {
-        remote.discoverable = v.as_bool().ok_or(NEEDS_HOST)?;
+        remote.discoverable = v.as_bool().ok_or(INVALID_REQUEST)?;
     }
     if let Some(v) = obj.get("webRemoteAdmin") {
-        remote.web_remote_admin = v.as_bool().ok_or(NEEDS_HOST)?;
+        remote.web_remote_admin = v.as_bool().ok_or(INVALID_REQUEST)?;
     }
     if let Some(v) = obj.get("preventSleep") {
-        let mode = v.as_str().ok_or(NEEDS_HOST)?;
+        let mode = v.as_str().ok_or(INVALID_REQUEST)?;
         if !matches!(mode, "off" | "ac" | "always") {
-            return Err(NEEDS_HOST);
+            return Err(INVALID_REQUEST);
         }
         remote.prevent_sleep = mode.to_owned();
     }
     if let Some(v) = obj.get("allowUserForwards") {
-        remote.allow_user_forwards = v.as_bool().ok_or(NEEDS_HOST)?;
+        remote.allow_user_forwards = v.as_bool().ok_or(INVALID_REQUEST)?;
     }
     if let Some(v) = obj.get("allowLanForwards") {
-        remote.allow_lan_forwards = v.as_bool().ok_or(NEEDS_HOST)?;
+        remote.allow_lan_forwards = v.as_bool().ok_or(INVALID_REQUEST)?;
     }
 
     if let Some(v) = obj.get("inbox") {
-        let inbox = v.as_object().ok_or(NEEDS_HOST)?;
+        let inbox = v.as_object().ok_or(INVALID_REQUEST)?;
         if let Some(dir) = inbox.get("dir") {
             remote.inbox.dir = match dir {
                 Value::Null => None,
                 Value::String(s) if is_valid_stored_inbox_dir(s) => Some(s.clone()),
-                _ => return Err(NEEDS_HOST),
+                _ => return Err(INVALID_REQUEST),
             };
         }
         if let Some(rc) = inbox.get("requireConfirm") {
-            remote.inbox.require_confirm = rc.as_bool().ok_or(NEEDS_HOST)?;
+            remote.inbox.require_confirm = rc.as_bool().ok_or(INVALID_REQUEST)?;
         }
         if let Some(min_free) = inbox.get("minFreeBytes") {
-            let n = json_safe_u64(min_free).ok_or(NEEDS_HOST)?;
+            let n = json_safe_u64(min_free).ok_or(INVALID_REQUEST)?;
             if n > INBOX_MIN_FREE_BYTES_MAX {
-                return Err(NEEDS_HOST);
+                return Err(INVALID_REQUEST);
             }
             remote.inbox.min_free_bytes = n;
         }
     }
 
     if let Some(v) = obj.get("direct") {
-        let direct = v.as_object().ok_or(NEEDS_HOST)?;
+        let direct = v.as_object().ok_or(INVALID_REQUEST)?;
         if let Some(enabled) = direct.get("enabled") {
-            remote.direct.enabled = enabled.as_bool().ok_or(NEEDS_HOST)?;
+            remote.direct.enabled = enabled.as_bool().ok_or(INVALID_REQUEST)?;
         }
         if let Some(web) = direct.get("web") {
-            remote.direct.web = web.as_bool().ok_or(NEEDS_HOST)?;
+            remote.direct.web = web.as_bool().ok_or(INVALID_REQUEST)?;
         }
         if let Some(port) = direct.get("port") {
             remote.direct.port = if port.is_null() {
                 None
             } else {
-                Some(parse_port_val(port).ok_or(NEEDS_HOST)?)
+                Some(parse_port_val(port).ok_or(INVALID_REQUEST)?)
             };
         }
         if let Some(listen) = direct.get("listen") {
-            remote.direct.listen = check_listen(listen).map_err(|()| NEEDS_HOST)?;
+            remote.direct.listen = check_listen(listen).map_err(|()| INVALID_REQUEST)?;
         }
         if let Some(addrs) = direct.get("addresses") {
-            let arr = addrs.as_array().ok_or(NEEDS_HOST)?;
+            let arr = addrs.as_array().ok_or(INVALID_REQUEST)?;
             let mut out = Vec::new();
             let mut seen = HashSet::new();
             for item in arr {
-                let addr = parse_direct_address_val(item).ok_or(NEEDS_HOST)?;
+                let addr = parse_direct_address_val(item).ok_or(INVALID_REQUEST)?;
                 if !seen.insert(address_key(&addr)) || out.len() >= MAX_OWN_ADDRESSES {
-                    return Err(NEEDS_HOST);
+                    return Err(INVALID_REQUEST);
                 }
                 out.push(addr);
             }
@@ -720,8 +730,7 @@ fn parse_remote_settings(raw: &Value) -> Result<RemoteSettings, &'static str> {
     Ok(remote)
 }
 
-/// Applies a validated offline `HostingEdit` to `remote`, returning `Err("needs_host")`
-/// strictly before any mutation when network probing or encrypted relay key storage is needed.
+/// Relay credentials may only be changed with a verified relay and encrypted key store.
 pub(super) fn apply_hosting_edit(
     profile: &Path,
     remote: &mut RemoteSettings,
@@ -737,7 +746,7 @@ pub(super) fn apply_hosting_edit(
             }
             // Adding a relay requires a live network probe (`checkRelayHere`) and
             // encrypted key storage (`saveAccessKeys`).
-            Err(NEEDS_HOST)
+            Err("relay_unavailable")
         }
         HostingEdit::UpdateRelay(draft) => {
             let id = draft.id.as_deref().ok_or(NOT_FOUND)?;
@@ -762,7 +771,7 @@ pub(super) fn apply_hosting_edit(
             }
             if draft.key.is_some() {
                 // Any key update requires a live probe and encrypted access-key persistence.
-                return Err(NEEDS_HOST);
+                return Err("relay_unavailable");
             }
             // Metadata-only edit (alias/name change with identical origin and pin).
             remote.own_relays[pos].name = draft.name.clone();
@@ -776,11 +785,10 @@ pub(super) fn apply_hosting_edit(
                 return Err(NOT_FOUND);
             };
             super::fs_safe::check_relay_files(profile)?;
-            // If encrypted relay access keys exist on disk, delegate BEFORE mutating
-            // settings.json so the relay entry and its access key stay in sync.
+            // Never orphan a credential without a coordinated key store update.
             let access_key_file = profile.join("remote").join("relay-access-key.json");
             if access_key_file.exists() {
-                return Err(NEEDS_HOST);
+                return Err(OPERATION_RESTRICTED);
             }
             remote.own_relays.remove(pos);
             let slot = format!("own:{id}");
@@ -930,7 +938,7 @@ pub(super) fn apply_hosting_edit(
 }
 
 /// Atomically persists updated `hosting` preferences into `<profile>/settings.json`
-/// while preserving all untouched top-level keys. Never returns `Err("needs_host")`.
+/// while preserving all untouched top-level keys.
 pub(super) fn persist_remote_settings(
     profile: &Path,
     base_raw: &Map<String, Value>,
@@ -940,7 +948,8 @@ pub(super) fn persist_remote_settings(
     next_raw.insert("version".to_owned(), Value::from(1));
     let hosting_json = remote.to_hosting_preferences_json();
     let default_json = RemoteSettings::default().to_hosting_preferences_json();
-    if hosting_json == default_json {
+    // A stale legacy remote.enabled must not restart hosting after an explicit stop.
+    if hosting_json == default_json && !base_raw.contains_key("remote") {
         next_raw.remove("hosting");
     } else {
         next_raw.insert("hosting".to_owned(), hosting_json);

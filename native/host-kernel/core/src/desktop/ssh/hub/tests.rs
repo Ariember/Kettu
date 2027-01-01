@@ -592,15 +592,14 @@ fn unsupported_credentials_fail_closed_before_side_effects() {
         );
         let err = SshHostHub::with_drivers(config, control.clone(), data.clone()).unwrap_err();
         assert_eq!(err, HubError::UnsupportedCredential(kind));
-        assert!(err.can_fallback_to_host());
-        assert_eq!(err.code(), "needs_host");
+        assert_eq!(err.code(), "operation_restricted");
         assert_eq!(control.start_count(), 0);
         assert_eq!(data.start_count(), 0);
     }
 }
 
 #[test]
-fn rejects_unauthenticated_direct_and_mismatched_keys_without_host_fallback() {
+fn rejects_unauthenticated_direct_and_mismatched_keys_cleanly() {
     let client_id = test_identity(0x13);
     let expected_host = test_host_keypair(0x24);
     let wrong_host = test_host_keypair(0x25);
@@ -621,10 +620,10 @@ fn rejects_unauthenticated_direct_and_mismatched_keys_without_host_fallback() {
         err0,
         HubError::InvalidConfig("direct_connect_requires_host_public_key")
     );
-    assert!(!err0.can_fallback_to_host());
+    assert_eq!(err0.code(), "invalid_request");
     assert_eq!(control0.start_count(), 0);
 
-    // 2. Wrong responder static key fails Noise IK handshake and NEVER falls back to needs_host.
+    // 2. Wrong responder static key fails Noise IK handshake cleanly.
     let wrong_kp = Arc::clone(&wrong_host);
     let client_pub = *client_id.public_key();
     let control1 = MockByteDriver::new(move |_, _, pipe| {
@@ -642,7 +641,7 @@ fn rejects_unauthenticated_direct_and_mismatched_keys_without_host_fallback() {
     cfg1.reconnect = fast_reconnect_policy();
     let hub1 = SshHostHub::with_drivers(cfg1, control1.clone(), data1).unwrap();
     let err1 = hub1.connect().unwrap_err();
-    assert!(!err1.can_fallback_to_host());
+    assert_ne!(err1.code(), "operation_restricted");
     assert_eq!(control1.start_count(), 1);
     hub1.close();
 
@@ -661,7 +660,6 @@ fn rejects_unauthenticated_direct_and_mismatched_keys_without_host_fallback() {
     let err2 = hub2.connect().unwrap_err();
     assert_eq!(err2, HubError::HostKeyMismatch);
     assert_eq!(err2.code(), "other_host");
-    assert!(!err2.can_fallback_to_host());
     hub2.close();
 }
 
@@ -1615,7 +1613,7 @@ fn new_after_rejects_overflow_floor_and_fences_runtime_generation_overflow() {
     for bad_floor in [MAX_SAFE_GENERATION, MAX_SAFE_GENERATION + 1, u64::MAX] {
         let err = SshHostHub::new_after(cfg.clone(), bad_floor).unwrap_err();
         assert_eq!(err, HubError::InvalidConfig("generation_floor_overflow"));
-        assert!(!err.can_fallback_to_host());
+        assert_eq!(err.code(), "invalid_request");
     }
 
     // Floor = MAX_SAFE_GENERATION - 1 allows first generation = MAX_SAFE_GENERATION,

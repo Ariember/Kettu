@@ -261,7 +261,7 @@ struct StoredDeviceRecord {
     added_at: i64,
     last_connected_at: Option<i64>,
     account: Option<String>,
-    push: Option<Value>,
+    fields: Map<String, Value>,
 }
 
 #[derive(Clone, Debug)]
@@ -331,7 +331,6 @@ fn parse_device_record(value: &Value) -> Option<StoredDeviceRecord> {
         Some(Value::String(s)) if is_account_id(s) => Some(s.clone()),
         _ => return None,
     };
-    let push = obj.get("push").cloned();
     Some(StoredDeviceRecord {
         id: id.to_owned(),
         public_key: public_key.to_owned(),
@@ -342,7 +341,7 @@ fn parse_device_record(value: &Value) -> Option<StoredDeviceRecord> {
         added_at,
         last_connected_at,
         account,
-        push,
+        fields: obj.clone(),
     })
 }
 
@@ -475,7 +474,8 @@ fn serialize_device_store(store: &LoadedDeviceStore) -> Result<Vec<u8>, &'static
         .devices
         .iter()
         .map(|d| {
-            let mut obj = Map::new();
+            // Never erase device restrictions or unknown fields on unrelated updates.
+            let mut obj = d.fields.clone();
             obj.insert("id".to_owned(), Value::String(d.id.clone()));
             obj.insert("publicKey".to_owned(), Value::String(d.public_key.clone()));
             obj.insert("name".to_owned(), Value::String(d.name.clone()));
@@ -491,9 +491,6 @@ fn serialize_device_store(store: &LoadedDeviceStore) -> Result<Vec<u8>, &'static
                 "account".to_owned(),
                 d.account.clone().map_or(Value::Null, Value::String),
             );
-            if let Some(ref push) = d.push {
-                obj.insert("push".to_owned(), push.clone());
-            }
             Value::Object(obj)
         })
         .collect();

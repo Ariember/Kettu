@@ -1,23 +1,12 @@
 //! Local desktop `hosting` service handler.
 //!
-//! Handles precise read-only `hosting.status` (both disabled and active direct-only
-//! native listener states controlled by main), window `presence`, and safe offline
-//! admin, directory, device, and revision operations when no listeners are active.
-//!
-//! Mirrors `native/desktop/preview/live-hosting.ts`, `live-hosting-status.ts`,
-//! `live-hosting-web.ts`, and `live-hosting-settings.ts`.
-//!
-//! Invariants:
-//! - Read-only `status` and `deviceActivity` never create `remote/` or mutate files
-//!   (except the explicit one-time legacy `gpui-web.json` opt-in migration when a
-//!   `web_root` is configured and `gpui-web.json` already opts in).
-//! - Active cases needing unobserved device or relay state delegate `Err("needs_host")`
-//!   strictly before any side effect.
-//! - Never returns `Err("needs_host")` after any disk mutation.
-//! - Never leaks keys, tokens, push endpoints, or account IDs in wire responses.
+//! Direct hosting is opt-in. The broker binds sockets and authenticates
+//! peers before any protected route is made available. Only a local owner
+//! request for a specific pending invitation may obtain its link.
 
 pub mod direct;
 mod fs_safe;
+mod pair;
 mod parse;
 mod settings;
 mod status;
@@ -33,8 +22,8 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 
 use fs_safe::{
-    CONFLICT, NEEDS_HOST, NOT_FOUND, OPERATION_RESTRICTED, SESSION_NOT_STARTED,
-    check_hosting_paths, detect_hostname, now_unix_ms, prepare_hosting_folder,
+    CONFLICT, HOST_START_FAILED, INVALID_REQUEST, NOT_FOUND, OPERATION_RESTRICTED,
+    SESSION_NOT_STARTED, check_hosting_paths, detect_hostname, now_unix_ms, prepare_hosting_folder,
     validate_profile_root,
 };
 use parse::{
@@ -46,9 +35,9 @@ use settings::{
 };
 use status::{SnapshotInputs, build_snapshot};
 use store::{
-    StoredOffDevice, assert_supported_devices_version, has_persisted_devices_for_active_check,
-    peek_account_id, peek_plain_text_key, peek_stored_devices, read_device_activity_offline,
-    rename_device_offline, revoke_device_offline,
+    StoredOffDevice, assert_supported_devices_version, peek_account_id, peek_plain_text_key,
+    peek_stored_devices, read_device_activity_offline, rename_device_offline,
+    revoke_device_offline,
 };
 use web::HostingWeb;
 
@@ -69,6 +58,21 @@ pub struct Hosting {
     hostname_override: Option<String>,
 }
 
+pub struct Activation {
+    pub plan: direct::Plan,
+    settings: EffectiveSettings,
+}
+
+impl Activation {
+    pub fn commit(self, profile: &Path, raw: &Value) -> Result<(), &'static str> {
+        let current = load_effective_settings(profile, raw)?;
+        if current.raw_map != self.settings.raw_map {
+            return Err(CONFLICT);
+        }
+        persist_remote_settings(profile, &current.raw_map, &self.settings.remote)
+    }
+}
+
 impl Hosting {
     /// Configures the packaged web client bundle directory used by `HostingWeb`.
     pub fn set_web_root(&mut self, web_root: Option<PathBuf>) {
@@ -85,14 +89,55 @@ impl Hosting {
         self.present
     }
 
-    /// Dispatches one `hosting` service request for `profile` using raw `settings.json`
-    /// and optional active direct-only listener status controlled by main.
-    ///
-    /// - `direct == None`: hosting is disabled (unless persisted settings require an active
-    ///   host, in which case `Err("needs_host")` is returned before any side effect).
-    /// - `direct == Some(val)`: TS `DirectStatus` object for an actual active direct native
-    ///   listener (no relay). Active `status` is served locally only when no relays are turned
-    ///   on and no paired devices exist on disk; otherwise delegates `Err("needs_host")`.
+    pub fn web_root(&self) -> Option<PathBuf> {
+        self.web_root.clone()
+    }
+
+    /// Validate confirmation before binding. Activation is only committed once
+    /// the caller has a serving listener, including a working local identity.
+    pub fn prepare_start(
+        &self,
+        profile: &Path,
+        raw: &Value,
+        data: &Value,
+        interfaces: &[direct::Interface],
+    ) -> Result<Activation, &'static str> {
+        if parse_request(data)? != ParsedRequest::Start {
+            return Err(INVALID_REQUEST);
+        }
+        check_hosting_paths(profile)?;
+        assert_supported_devices_version(profile)?;
+        let mut settings = load_effective_settings(profile, raw)?;
+        if !settings.remote.direct.enabled {
+            return Err(if settings.remote.has_any_relay_enabled(settings.cloud) {
+                "relay_unavailable"
+            } else {
+                OPERATION_RESTRICTED
+            });
+        }
+        settings.remote.enabled = true;
+        if let Some(port) = data.get("port").and_then(parse::parse_port_val) {
+            settings.remote.direct.port = Some(port);
+        }
+        let plan = direct::build_plan(
+            profile,
+            settings.clone(),
+            interfaces,
+            direct::random_direct_port,
+        )?
+        .ok_or(HOST_START_FAILED)?;
+        settings.remote.direct.port = Some(plan.port);
+        Ok(Activation { plan, settings })
+    }
+
+    pub fn validate_stop(data: &Value) -> Result<(), &'static str> {
+        if parse_request(data)? == ParsedRequest::Stop {
+            Ok(())
+        } else {
+            Err(INVALID_REQUEST)
+        }
+    }
+
     pub fn service(
         &mut self,
         profile: &Path,
@@ -100,80 +145,125 @@ impl Hosting {
         data: &Value,
         direct: Option<&Value>,
     ) -> Result<Value, &'static str> {
-        let request = parse_request(data)?;
+        self.service_live(profile, raw, data, direct, None)
+    }
 
+    pub fn service_live(
+        &mut self,
+        profile: &Path,
+        raw: &Value,
+        data: &Value,
+        direct: Option<&Value>,
+        server: Option<&direct::Server>,
+    ) -> Result<Value, &'static str> {
+        let request = parse_request(data)?;
         if let ParsedRequest::Presence { present } = request {
             self.present = Some(present);
             return Ok(json!({ "ok": true, "present": present }));
         }
-
-        let parsed_direct = match direct {
-            None => None,
-            Some(val) => Some(parse_direct_status(val).ok_or(NEEDS_HOST)?),
-        };
-
-        if matches!(request, ParsedRequest::ListenChoices) {
-            return Err(NEEDS_HOST);
+        if request == ParsedRequest::ListenChoices {
+            // The broker enumerates the interfaces and calls direct::listen_choices.
+            return Err("unsupported_op");
         }
-
+        let parsed = direct
+            .map(|v| parse_direct_status(v).ok_or(INVALID_REQUEST))
+            .transpose()?;
         validate_profile_root(profile)?;
         let mut effective = load_effective_settings(profile, raw)?;
-
-        if let Some(ref active_direct) = parsed_direct {
-            return self.handle_active_direct(profile, &effective, request, active_direct);
-        }
-
-        // Persisted settings indicate hosting should be running, but no native direct
-        // status was supplied: never fabricate a disabled snapshot or mutate offline.
-        if effective.remote.enabled {
-            return Err(NEEDS_HOST);
-        }
-
-        self.handle_disabled(profile, &mut effective, request)
-    }
-
-    fn handle_active_direct(
-        &mut self,
-        profile: &Path,
-        effective: &EffectiveSettings,
-        request: ParsedRequest,
-        direct: &DirectStatus,
-    ) -> Result<Value, &'static str> {
-        match request {
-            ParsedRequest::Status => {
-                check_hosting_paths(profile)?;
-                if effective.remote.has_any_relay_enabled(effective.cloud) {
-                    return Err(NEEDS_HOST);
-                }
-                match has_persisted_devices_for_active_check(profile) {
-                    Ok(false) => {}
-                    Ok(true) | Err(()) => return Err(NEEDS_HOST),
-                }
-                let mut next_web = HostingWeb::default();
-                let needs_migrate = next_web.load(
-                    profile,
-                    self.web_root.as_deref(),
-                    Some(effective.remote.direct.web),
-                );
-                if needs_migrate {
-                    return Err(NEEDS_HOST);
-                }
-                self.plain_text_key = peek_plain_text_key(profile);
-                self.web = next_web;
-                self.off_devices.clear();
-                Ok(self.commit_snapshot(profile, effective, Some(direct)))
+        let server = server.filter(|s| s.listening());
+        let direct_state = parsed.as_ref();
+        if matches!(request, ParsedRequest::Stop) {
+            if server.is_some() || direct_state.is_some() {
+                return Err(CONFLICT);
             }
-            // All mutations and live session/pairing/admin actions while active delegate
-            // before side effects so live listeners, devices, and relays stay consistent.
-            _ => Err(NEEDS_HOST),
+            if effective.remote.enabled {
+                effective.remote.enabled = false;
+                persist_remote_settings(profile, &effective.raw_map, &effective.remote)?;
+            }
+            self.off_devices = peek_stored_devices(profile);
+            return Ok(self.commit_snapshot(profile, &effective, None));
         }
+        if effective.remote.enabled && direct_state.is_none() && request == ParsedRequest::Status {
+            return Err(HOST_START_FAILED);
+        }
+        let mut request = request;
+        if let Some(server) = server {
+            match request {
+                ParsedRequest::Invite | ParsedRequest::Cancel | ParsedRequest::Answer => {
+                    let host = effective
+                        .remote
+                        .name
+                        .clone()
+                        .or_else(|| normalize_device_name(&self.hostname()))
+                        .unwrap_or_else(|| "Oinas".to_owned());
+                    server
+                        .pair()
+                        .request(data, direct.ok_or(HOST_START_FAILED)?, &host)?;
+                    request = ParsedRequest::Status;
+                }
+                ParsedRequest::CopyOrDisplay => {
+                    return server
+                        .pair()
+                        .copy_link(data, direct.ok_or(HOST_START_FAILED)?);
+                }
+                ParsedRequest::DisconnectDevice => {
+                    if data["revision"] != self.revision {
+                        return Err(CONFLICT);
+                    }
+                    let device = data["deviceId"].as_str().ok_or(INVALID_REQUEST)?;
+                    if !self.shown_device_ids.contains(device) {
+                        return Err(NOT_FOUND);
+                    }
+                    server.disconnect(device)?;
+                    request = ParsedRequest::Status;
+                }
+                ParsedRequest::RetryRelay | ParsedRequest::Measure | ParsedRequest::ShortCode => {
+                    return Err("relay_unavailable");
+                }
+                ParsedRequest::RefreshPorts
+                | ParsedRequest::DisconnectForwards
+                | ParsedRequest::Reset
+                | ParsedRequest::AnswerInbox
+                | ParsedRequest::Discovery => {
+                    return Err("unsupported_op");
+                }
+                _ => {}
+            }
+        }
+        let bound = matches!(
+            request,
+            ParsedRequest::Revoke { .. } | ParsedRequest::RenameDevice { .. }
+        );
+        let mut snapshot = if let Some(server) = server.filter(|_| bound) {
+            server
+                .pair()
+                .with_store(|| self.handle(profile, &mut effective, request, direct_state))?
+        } else {
+            self.handle(profile, &mut effective, request, direct_state)?
+        };
+        if let Some(server) = server {
+            if data["action"] == "revoke" {
+                server.disconnect(data["deviceId"].as_str().ok_or(INVALID_REQUEST)?)?;
+            }
+            if let Some(devices) = snapshot["devices"].as_array_mut() {
+                let online = server.online();
+                for device in devices {
+                    device["online"] =
+                        json!(device["id"].as_str().is_some_and(|id| online.contains(id)));
+                }
+                snapshot["pairing"] = server.pair().snapshot();
+                snapshot["plainTextKey"] = json!(server.pair().plain_text_key());
+            }
+        }
+        Ok(snapshot)
     }
 
-    fn handle_disabled(
+    fn handle(
         &mut self,
         profile: &Path,
         effective: &mut EffectiveSettings,
         request: ParsedRequest,
+        direct: Option<&DirectStatus>,
     ) -> Result<Value, &'static str> {
         match request {
             ParsedRequest::Status => {
@@ -181,13 +271,13 @@ impl Hosting {
                 self.plain_text_key = peek_plain_text_key(profile);
                 self.load_web_preference(profile, effective);
                 self.off_devices = peek_stored_devices(profile);
-                Ok(self.commit_snapshot(profile, effective, None))
+                Ok(self.commit_snapshot(profile, effective, direct))
             }
-            ParsedRequest::Stop => Ok(self.commit_snapshot(profile, effective, None)),
+            ParsedRequest::Stop => Ok(self.commit_snapshot(profile, effective, direct)),
             ParsedRequest::Start => {
                 check_hosting_paths(profile)?;
                 assert_supported_devices_version(profile)?;
-                Err(NEEDS_HOST)
+                Err(HOST_START_FAILED)
             }
             ParsedRequest::Configure { edit, revision } => {
                 if let Some(expected) = revision
@@ -198,14 +288,14 @@ impl Hosting {
                 if let HostingEdit::DirectWeb(enabled) = edit {
                     check_hosting_paths(profile)?;
                     self.apply_direct_web(profile, effective, enabled)?;
-                    return Ok(self.commit_snapshot(profile, effective, None));
+                    return Ok(self.commit_snapshot(profile, effective, direct));
                 }
                 apply_hosting_edit(profile, &mut effective.remote, &edit)?;
                 persist_remote_settings(profile, &effective.raw_map, &effective.remote)?;
                 if let HostingEdit::Port(port) = edit {
                     self.last_port = Some(port);
                 }
-                Ok(self.commit_snapshot(profile, effective, None))
+                Ok(self.commit_snapshot(profile, effective, direct))
             }
             ParsedRequest::DirectWeb { enabled, revision } => {
                 if enabled && (self.web_root.is_none() || !effective.remote.direct.enabled) {
@@ -216,7 +306,7 @@ impl Hosting {
                     return Err(CONFLICT);
                 }
                 self.apply_direct_web(profile, effective, enabled)?;
-                Ok(self.commit_snapshot(profile, effective, None))
+                Ok(self.commit_snapshot(profile, effective, direct))
             }
             ParsedRequest::Revoke {
                 device_id,
@@ -232,7 +322,7 @@ impl Hosting {
                 assert_supported_devices_version(profile)?;
                 let now = self.now_ms();
                 self.off_devices = revoke_device_offline(profile, &device_id, now)?;
-                Ok(self.commit_snapshot(profile, effective, None))
+                Ok(self.commit_snapshot(profile, effective, direct))
             }
             ParsedRequest::RenameDevice {
                 device_id,
@@ -249,7 +339,7 @@ impl Hosting {
                 assert_supported_devices_version(profile)?;
                 let now = self.now_ms();
                 self.off_devices = rename_device_offline(profile, &device_id, &name, now)?;
-                Ok(self.commit_snapshot(profile, effective, None))
+                Ok(self.commit_snapshot(profile, effective, direct))
             }
             ParsedRequest::DeviceActivity { device_id } => {
                 if !self.shown_device_ids.contains(&device_id) {
@@ -336,7 +426,7 @@ impl Hosting {
             let raw_host = self.hostname();
             normalize_device_name(&raw_host).unwrap_or_else(|| "Oinas".to_owned())
         });
-        let current_account = if effective.cloud && direct.is_none() {
+        let current_account = if effective.cloud {
             peek_account_id(profile)
         } else {
             None

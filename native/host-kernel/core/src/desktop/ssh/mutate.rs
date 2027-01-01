@@ -6,7 +6,7 @@
 //! and `src/host-services/ssh-vault.ts`.
 //!
 //! Invariants:
-//! - Never returns `Err("needs_host")` after any disk or in-memory side effect.
+//! - Preflight validation rejects invalid or restricted requests before any disk or in-memory side effect.
 //! - Fails closed on corrupt, newer-version, undecryptable, symlinked, or hardlinked store files.
 //! - Never writes plaintext secrets or leaks secret values, raw key paths, or config paths in
 //!   responses or diagnostics.
@@ -31,12 +31,12 @@ use super::probe::{
     CommandRunner, StdSshRunner, apply_probe_results_to_servers, probe_ssh_config_server,
     project_test_result,
 };
-use super::remote::guard_ssh_host_action;
+use super::remote::validate_ssh_runtime_action;
 use super::secrets::{SecretCipher, SshCredentialSecret, SshSecretsStore, SystemCipher};
 use super::vault::{
     INVALID_REQUEST, MAX_ID_CHARS, MAX_MANAGED_SSH_SERVERS, MAX_NOTE_CHARS, MAX_SAFE_REVISION,
-    MAX_SSH_CREDENTIALS, NEEDS_HOST, OPERATION_RESTRICTED, REQUEST_FAILED, SECRETS_FILE,
-    VaultDocument, check_all_store_paths, check_secrets_metadata, credential_may_store_secret,
+    MAX_SSH_CREDENTIALS, OPERATION_RESTRICTED, REQUEST_FAILED, SECRETS_FILE, VaultDocument,
+    check_all_store_paths, check_secrets_metadata, credential_may_store_secret,
     find_duplicate_ssh_server, find_ssh_server_name_conflict, format_known_hosts_host_pattern,
     generate_ssh_server_alias, generate_uuid_v4, is_config_ssh_server, is_deleted, is_safe_string,
     is_valid_host_key_digest, is_valid_ssh_alias, is_valid_ssh_host, is_valid_ssh_port,
@@ -49,6 +49,7 @@ use super::vault::{
 const CONFLICT: &str = "conflict";
 const NOT_FOUND: &str = "not_found";
 const UNEXPECTED_FIELD: &str = "unexpected_field";
+const UNSUPPORTED_OP: &str = "unsupported_op";
 
 const MAX_IMPORT_CACHE_MS: i64 = 10 * 60_000;
 const MAX_CSV_BYTES: usize = 65_536;
@@ -132,8 +133,7 @@ impl Ssh {
         Self::default()
     }
 
-    /// Clears any cached `previewCsv` or `discoverConfig` import batch (e.g. when handing off
-    /// the profile to the Node sidecar).
+    /// Clears any cached `previewCsv` or `discoverConfig` import batch when vault state advances.
     pub fn clear_import_batch(&mut self) {
         self.import_batch = None;
     }
@@ -211,7 +211,7 @@ impl Ssh {
             "hosts" => {
                 super::remote::handle_hosts_for_profile(profile, data).map(|v| (v, revision))
             }
-            _ => Err(NEEDS_HOST),
+            _ => Err(UNSUPPORTED_OP),
         }
     }
 
@@ -277,16 +277,31 @@ impl Ssh {
             "probeServers" => {
                 self.handle_probe_servers(profile, &body, login_details, revision, runtime)
             }
-            "probeDraft" | "listAgentKeys" if self.dialogue.is_some() => {
-                super::probe::managed::auxiliary(
-                    profile,
-                    &body,
-                    self.dialogue.as_deref().ok_or(NEEDS_HOST)?,
-                    runtime.cipher,
-                )
-                .map(|v| (v, revision))
+            "listAgentKeys" => super::probe::managed::list_agent_keys(&body).map(|v| (v, revision)),
+            "probeDraft" => {
+                if let Some(dialogue) = self.dialogue.as_deref() {
+                    super::probe::managed::auxiliary(profile, &body, dialogue, runtime.cipher)
+                        .map(|v| (v, revision))
+                } else {
+                    validate_ssh_runtime_action(action, &body)?;
+                    Err(OPERATION_RESTRICTED)
+                }
             }
-            _ => guard_ssh_host_action(action, &body).map(|v| (v, revision)),
+            "cancelDraftProbe" | "claimSignIn" | "answerSignIn" => {
+                if let Some(dialogue) = self.dialogue.as_deref() {
+                    dialogue
+                        .control(&Value::Object(body))
+                        .map(|v| (v, revision))
+                } else {
+                    validate_ssh_runtime_action(action, &body)?;
+                    Err(NOT_FOUND)
+                }
+            }
+            "revokeLease" | "stopForward" => {
+                validate_ssh_runtime_action(action, &body)?;
+                Err(UNSUPPORTED_OP)
+            }
+            _ => Err(INVALID_REQUEST),
         }
     }
 
@@ -2078,9 +2093,9 @@ impl Ssh {
             Some(Value::Bool(flag)) => *flag,
             Some(_) => return Err(INVALID_REQUEST),
         };
-        // Interactive keyboard-interactive/password sign-in requires live host prompt events.
+        // Interactive keyboard-interactive/password sign-in requires a live probe worker dialogue.
         if sign_in && self.dialogue.is_none() {
-            return Err(NEEDS_HOST);
+            return Err(OPERATION_RESTRICTED);
         }
 
         check_revision_bounds(revision)?;
@@ -2130,7 +2145,7 @@ impl Ssh {
                     (_, Some(chain)) => chain.probe(
                         profile,
                         &doc,
-                        self.dialogue.as_deref().ok_or(NEEDS_HOST)?,
+                        self.dialogue.as_deref().ok_or(OPERATION_RESTRICTED)?,
                         sign_in,
                     )?,
                     (Some(login), _) => login.probe(profile, server, runtime.runner)?,
@@ -2700,16 +2715,19 @@ fn check_keys(body: &Map<String, Value>, allowed: &[&str]) -> Result<(), &'stati
 }
 
 fn check_revision_bounds(revision: u64) -> Result<(), &'static str> {
-    if !(1..=MAX_SAFE_REVISION).contains(&revision) {
-        return Err(NEEDS_HOST);
+    if revision == 0 {
+        return Err(INVALID_REQUEST);
+    }
+    if revision > MAX_SAFE_REVISION {
+        return Err(CONFLICT);
     }
     Ok(())
 }
 
 fn bump_revision(revision: u64) -> Result<u64, &'static str> {
-    let next = revision.checked_add(1).ok_or(NEEDS_HOST)?;
+    let next = revision.checked_add(1).ok_or(CONFLICT)?;
     if next > MAX_SAFE_REVISION {
-        return Err(NEEDS_HOST);
+        return Err(CONFLICT);
     }
     Ok(next)
 }

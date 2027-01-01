@@ -118,7 +118,6 @@ fn linux_caps(host_id: &str) -> WorkspaceCapabilities {
         supports_host_fs: true,
         supports_data_lane: true,
         features: vec![LOAD_FEATURE.to_owned(), HOST_FS_FEATURE.to_owned()],
-        requires_host_fallback: false,
     }
 }
 

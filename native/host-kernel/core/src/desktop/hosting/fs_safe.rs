@@ -10,7 +10,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
-pub(super) const NEEDS_HOST: &str = "needs_host";
 pub(super) const INVALID_REQUEST: &str = "invalid_request";
 pub(super) const UNEXPECTED_FIELD: &str = "unexpected_field";
 pub(super) const OPERATION_RESTRICTED: &str = "operation_restricted";
@@ -320,7 +319,7 @@ pub(super) fn read_json_file(path: &Path, max_bytes: u64) -> JsonRead {
 }
 
 /// Atomically writes `bytes` using a unique sibling temp file (`0600` on Unix),
-/// `sync_all`, and Windows-safe retry rename. Never returns `Err("needs_host")`.
+/// `sync_all`, and Windows-safe retry rename.
 pub(super) fn write_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), &'static str> {
     let Some(parent) = target.parent() else {
         return Err(REQUEST_FAILED);

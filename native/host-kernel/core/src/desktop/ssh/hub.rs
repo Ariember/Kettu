@@ -70,7 +70,7 @@ impl SshHostHub {
     /// Constructs a new hub with zero I/O, thread, or subprocess side effects.
     ///
     /// Performs pure preflight validation and fails closed with [`HubError::UnsupportedCredential`]
-    /// (`can_fallback_to_host() == true`) when an unsupported SSH credential mode is requested.
+    /// (`operation_restricted`) when an unbound SSH credential mode is requested.
     pub fn new(config: SshHostHubConfig) -> Result<Self, HubError> {
         Self::new_after(config, 0)
     }

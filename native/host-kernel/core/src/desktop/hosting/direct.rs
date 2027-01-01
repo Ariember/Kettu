@@ -5,7 +5,10 @@
 //!
 //! The broker persists a generated port only after binding succeeds.
 
+mod server;
 pub mod web;
+mod wire;
+pub use server::{Server, WebResponder};
 
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -15,14 +18,14 @@ use std::path::Path;
 use serde_json::{Value, json};
 
 use super::fs_safe::{
-    JsonRead, MAX_SMALL_JSON_BYTES, NEEDS_HOST, check_hosting_paths, check_profile_path,
-    read_json_file, validate_profile_root,
+    HOST_START_FAILED, JsonRead, MAX_SMALL_JSON_BYTES, OPERATION_RESTRICTED, check_hosting_paths,
+    check_profile_path, read_json_file, validate_profile_root,
 };
 use super::parse::{
     DirectAddress, DirectListenTarget, MAX_INTERFACE_NAME, MAX_LISTED_ADDRESSES, MAX_OWN_ADDRESSES,
     MIN_OWN_PORT, address_key, canonical_ip, json_safe_i64, parse_direct_status, sanitize_str,
 };
-use super::settings::{load_effective_settings, persist_remote_settings};
+use super::settings::{EffectiveSettings, load_effective_settings, persist_remote_settings};
 use super::store::has_persisted_devices_for_active_check;
 
 const MAX_FOUND_ADDRESSES: usize = 16;
@@ -77,6 +80,7 @@ pub struct BindFailure {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Plan {
     pub direct_enabled: bool,
+    pub computer_name: String,
     pub bind: Vec<SocketAddr>,
     pub port: u16,
     pub random_port: bool,
@@ -95,7 +99,6 @@ impl Plan {
         if !settings.remote.enabled
             || !settings.remote.direct.enabled
             || settings.remote.direct.port.is_some()
-            || settings.remote.has_any_relay_enabled(settings.cloud)
         {
             return Err("version_conflict");
         }
@@ -117,8 +120,8 @@ impl Plan {
 }
 
 /// Plans a pure direct-only cold remote listener from effective settings and current interfaces.
-/// Returns `Ok(None)` when remote access is disabled, `Err("needs_host")` when relays,
-/// persisted devices, legacy web migration, or unsupported settings require the full host.
+/// Relay preferences are independent of local sockets. A device is never
+/// authorized by this plan. Authentication is mandatory on every connection.
 pub fn plan(
     profile: &Path,
     raw: &Value,
@@ -135,21 +138,29 @@ fn plan_with_rng(
 ) -> Result<Option<Plan>, &'static str> {
     validate_profile_root(profile)?;
     let effective = load_effective_settings(profile, raw)?;
+    build_plan(profile, effective, interfaces, pick_random_port)
+}
+
+pub(super) fn build_plan(
+    profile: &Path,
+    effective: EffectiveSettings,
+    interfaces: &[Interface],
+    pick_random_port: impl FnOnce() -> Result<u16, &'static str>,
+) -> Result<Option<Plan>, &'static str> {
     if !effective.remote.enabled {
         return Ok(None);
     }
     check_hosting_paths(profile)?;
-    if effective.remote.has_any_relay_enabled(effective.cloud)
-        || has_persisted_devices_for_active_check(profile) != Ok(false)
-        || has_legacy_web_migration(profile, effective.remote.direct.web)?
-    {
-        return Err(NEEDS_HOST);
-    }
-
+    has_persisted_devices_for_active_check(profile).map_err(|_| OPERATION_RESTRICTED)?;
+    let computer_name = effective.remote.name.unwrap_or_else(|| {
+        super::parse::normalize_device_name(&super::fs_safe::detect_hostname())
+            .unwrap_or_else(|| "Oinas".to_owned())
+    });
     let direct = effective.remote.direct;
+    let web = direct.web || has_legacy_web_migration(profile, direct.web)?;
     let (port, random_port) = match direct.port {
         Some(p) if p >= MIN_OWN_PORT => (p, false),
-        Some(_) => return Err(NEEDS_HOST),
+        Some(_) => return Err(OPERATION_RESTRICTED),
         None => (pick_random_port()?, true),
     };
     let scoped = direct.listen.is_some();
@@ -170,10 +181,11 @@ fn plan_with_rng(
 
     Ok(Some(Plan {
         direct_enabled: direct.enabled,
+        computer_name,
         bind,
         port,
         random_port,
-        web: direct.enabled && direct.web,
+        web: direct.enabled && web,
         scoped,
         missing,
         own_addresses: direct.addresses,
@@ -192,7 +204,7 @@ pub fn build_status(
         return bound
             .is_empty()
             .then(|| json!({ "state": "off" }))
-            .ok_or(NEEDS_HOST);
+            .ok_or(HOST_START_FAILED);
     }
     if bound.is_empty() {
         return build_failed_status(plan, failures);
@@ -200,7 +212,7 @@ pub fn build_status(
 
     let actual_port = bound[0].port();
     if actual_port == 0 || bound.iter().any(|addr| addr.port() != actual_port) {
-        return Err(NEEDS_HOST);
+        return Err(HOST_START_FAILED);
     }
 
     let status = if !plan.scoped {
@@ -224,7 +236,7 @@ pub fn build_status(
         for addr in bound {
             let ip_str = canonical_ip_str(addr.ip());
             if !is_listen_ip(addr.ip()) || !planned_set.contains(&ip_str) {
-                return Err(NEEDS_HOST);
+                return Err(OPERATION_RESTRICTED);
             }
             if on_set.insert(ip_str.clone()) && on.len() < MAX_LISTED_ADDRESSES {
                 on.push(ip_str);
@@ -249,7 +261,7 @@ pub fn build_status(
         val
     };
 
-    parse_direct_status(&status).ok_or(NEEDS_HOST)?;
+    parse_direct_status(&status).ok_or(HOST_START_FAILED)?;
     Ok(status)
 }
 
@@ -329,7 +341,7 @@ fn build_failed_status(plan: &Plan, failures: &[BindFailure]) -> Result<Value, &
     if plan.scoped && !unavailable.is_empty() {
         status["unavailable"] = unavailable_to_json(&unavailable);
     }
-    parse_direct_status(&status).ok_or(NEEDS_HOST)?;
+    parse_direct_status(&status).ok_or(HOST_START_FAILED)?;
     Ok(status)
 }
 
@@ -377,9 +389,9 @@ fn has_legacy_web_migration(profile: &Path, setting_web: bool) -> Result<bool, &
         && obj.get("enabled").and_then(Value::as_bool) == Some(true))
 }
 
-fn random_direct_port() -> Result<u16, &'static str> {
+pub(super) fn random_direct_port() -> Result<u16, &'static str> {
     let mut buf = [0u8; 2];
-    getrandom::fill(&mut buf).map_err(|_| NEEDS_HOST)?;
+    getrandom::fill(&mut buf).map_err(|_| HOST_START_FAILED)?;
     // 49152..=65535 has 16384 (2^14) values, so a 14-bit mask is uniform without bias.
     Ok(RANDOM_PORT_BASE + (u16::from_le_bytes(buf) & RANDOM_PORT_MASK))
 }
@@ -607,13 +619,18 @@ mod tests {
     }
 
     #[test]
-    fn active_relays_devices_legacy_web_and_low_ports_delegate_to_host() {
+    fn relay_settings_and_existing_devices_do_not_bypass_scope_or_bind_checks() {
         let dir = tempdir().unwrap();
         let profile = dir.path();
 
         // Cloud community relay active (default cloud: true, communityRelay: true).
         let with_cloud = json!({ "version": 1, "hosting": { "enabled": true } });
-        assert_eq!(plan(profile, &with_cloud, &[]), Err(NEEDS_HOST));
+        assert!(
+            plan(profile, &with_cloud, &[])
+                .unwrap()
+                .unwrap()
+                .direct_enabled
+        );
 
         // Cloud off, own relay enabled.
         let with_own = json!({
@@ -630,7 +647,12 @@ mod tests {
                 }]
             }
         });
-        assert_eq!(plan(profile, &with_own, &[]), Err(NEEDS_HOST));
+        assert!(
+            plan(profile, &with_own, &[])
+                .unwrap()
+                .unwrap()
+                .direct_enabled
+        );
 
         // Privileged configured port (< 1024).
         let low_port = pure_direct_settings(json!({
@@ -640,7 +662,7 @@ mod tests {
             "addresses": [],
             "listen": null
         }));
-        assert_eq!(plan(profile, &low_port, &[]), Err(NEEDS_HOST));
+        assert_eq!(plan(profile, &low_port, &[]), Err(OPERATION_RESTRICTED));
 
         // Persisted paired device on disk.
         let valid_direct = pure_direct_settings(json!({
@@ -656,7 +678,12 @@ mod tests {
             r#"{"version":1,"devices":[{"id":"0123456789abcdef0123456789abcdef"}],"removed":[]}"#,
         )
         .unwrap();
-        assert_eq!(plan(profile, &valid_direct, &[]), Err(NEEDS_HOST));
+        assert_eq!(
+            plan(profile, &valid_direct, &[]).unwrap().unwrap().port,
+            55123
+        );
+        fs::write(profile.join("remote").join("devices.json"), b"invalid").unwrap();
+        assert_eq!(plan(profile, &valid_direct, &[]), Err(OPERATION_RESTRICTED));
         fs::remove_file(profile.join("remote").join("devices.json")).unwrap();
 
         // Legacy gpui-web.json opt-in needing settings migration.
@@ -665,7 +692,7 @@ mod tests {
             r#"{"version":1,"enabled":true}"#,
         )
         .unwrap();
-        assert_eq!(plan(profile, &valid_direct, &[]), Err(NEEDS_HOST));
+        assert!(plan(profile, &valid_direct, &[]).unwrap().unwrap().web);
         fs::remove_file(profile.join("remote").join("gpui-web.json")).unwrap();
 
         // Once cleared, pure direct succeeds without creating any files.
@@ -762,7 +789,7 @@ mod tests {
         assert_eq!(p.status(&[], &[], &[]).unwrap(), json!({ "state": "off" }));
         assert_eq!(
             p.status(&[sa("127.0.0.1:55123")], &[], &[]),
-            Err(NEEDS_HOST)
+            Err(HOST_START_FAILED)
         );
     }
 
@@ -886,11 +913,11 @@ mod tests {
         // Refuses wildcard or unplanned host in scoped status (never widen).
         assert_eq!(
             p.status(&[sa("0.0.0.0:55123")], &[], &ifaces),
-            Err(NEEDS_HOST)
+            Err(OPERATION_RESTRICTED)
         );
         assert_eq!(
             p.status(&[sa("192.168.1.8:55123")], &[], &ifaces),
-            Err(NEEDS_HOST)
+            Err(OPERATION_RESTRICTED)
         );
 
         // Family-filtered interface target.
@@ -1018,9 +1045,12 @@ mod tests {
         // Mismatched or zero actual ports fail closed.
         assert_eq!(
             p.status(&[sa("0.0.0.0:54000"), sa("[::]:54001")], &[], &ifaces),
-            Err(NEEDS_HOST)
+            Err(HOST_START_FAILED)
         );
-        assert_eq!(p.status(&[sa("0.0.0.0:0")], &[], &ifaces), Err(NEEDS_HOST));
+        assert_eq!(
+            p.status(&[sa("0.0.0.0:0")], &[], &ifaces),
+            Err(HOST_START_FAILED)
+        );
     }
 
     #[test]

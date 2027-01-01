@@ -20,8 +20,8 @@ use base64::engine::general_purpose::STANDARD;
 use serde_json::{Map, Value, json};
 
 use super::vault::{
-    MAX_SECRETS_FILE_BYTES, check_all_store_paths, json_i64_opt, read_checked_file,
-    write_file_atomic,
+    MAX_SECRETS_FILE_BYTES, UNSUPPORTED_VERSION, check_all_store_paths, json_i64_opt,
+    read_checked_file, write_file_atomic,
 };
 
 const VERSION: i64 = 1;
@@ -30,7 +30,6 @@ const MAX_PASS_BYTES: usize = 4096;
 const MAX_SEALED_CHARS: usize = 32 * 1024 * 1024;
 const MAX_ID_CHARS: usize = 128;
 
-const NEEDS_HOST: &str = "needs_host";
 const OPERATION_RESTRICTED: &str = "operation_restricted";
 const REQUEST_FAILED: &str = "request_failed";
 const INVALID_REQUEST: &str = "invalid_request";
@@ -166,40 +165,44 @@ impl SshSecretsStore {
             Err(err) => {
                 let mut raw_bytes = err.into_bytes();
                 zero_bytes(&mut raw_bytes);
-                return Err(NEEDS_HOST);
+                return Err(REQUEST_FAILED);
             }
         };
         let parse_result = {
             let trimmed = text.strip_prefix('\u{feff}').unwrap_or(&text);
-            serde_json::from_str::<Value>(trimmed).map_err(|_| NEEDS_HOST)
+            serde_json::from_str::<Value>(trimmed).map_err(|_| REQUEST_FAILED)
         };
         zero_string(&mut text);
         let mut raw = parse_result?;
         let outcome = (|| {
-            let obj = raw.as_object().ok_or(NEEDS_HOST)?;
-            if json_i64_opt(obj.get("version")) != Some(VERSION) {
-                return Err(NEEDS_HOST);
+            let obj = raw.as_object().ok_or(REQUEST_FAILED)?;
+            match json_i64_opt(obj.get("version")) {
+                Some(VERSION) => {}
+                Some(v) if v > VERSION => return Err(UNSUPPORTED_VERSION),
+                _ => return Err(REQUEST_FAILED),
             }
             let encrypted = obj
                 .get("encrypted")
                 .and_then(Value::as_bool)
-                .ok_or(NEEDS_HOST)?;
+                .ok_or(REQUEST_FAILED)?;
             let plain_text_flag = obj
                 .get("plainText")
                 .and_then(Value::as_bool)
-                .ok_or(NEEDS_HOST)?;
-            let payload = obj.get("payload").ok_or(NEEDS_HOST)?;
+                .ok_or(REQUEST_FAILED)?;
+            let payload = obj.get("payload").ok_or(REQUEST_FAILED)?;
 
             if encrypted {
                 if !can_encrypt {
-                    return Err(NEEDS_HOST);
+                    return Err(OPERATION_RESTRICTED);
                 }
-                let sealed = payload.as_str().ok_or(NEEDS_HOST)?;
+                let sealed = payload.as_str().ok_or(REQUEST_FAILED)?;
                 if sealed.len() > MAX_SEALED_CHARS {
-                    return Err(NEEDS_HOST);
+                    return Err(REQUEST_FAILED);
                 }
-                let ciphertext = STANDARD.decode(sealed.as_bytes()).map_err(|_| NEEDS_HOST)?;
-                let mut decrypted = cipher.decrypt(&ciphertext).map_err(|_| NEEDS_HOST)?;
+                let ciphertext = STANDARD
+                    .decode(sealed.as_bytes())
+                    .map_err(|_| REQUEST_FAILED)?;
+                let mut decrypted = cipher.decrypt(&ciphertext)?;
                 let decoded_res = parse_secrets_json_bytes(&decrypted);
                 zero_bytes(&mut decrypted);
                 let secrets = decoded_res?;
@@ -209,7 +212,7 @@ impl SshSecretsStore {
                     can_encrypt,
                 })
             } else {
-                let secrets = sanitize_secrets_map(payload).ok_or(NEEDS_HOST)?;
+                let secrets = sanitize_secrets_map(payload).ok_or(REQUEST_FAILED)?;
                 Ok(Self {
                     secrets,
                     plain_text: true,
@@ -410,9 +413,9 @@ fn zero_json_strings(value: &mut Value) {
 fn parse_secrets_json_bytes(
     bytes: &[u8],
 ) -> Result<BTreeMap<String, SshCredentialSecret>, &'static str> {
-    let text = std::str::from_utf8(bytes).map_err(|_| NEEDS_HOST)?;
-    let mut raw: Value = serde_json::from_str(text).map_err(|_| NEEDS_HOST)?;
-    let res = sanitize_secrets_map(&raw).ok_or(NEEDS_HOST);
+    let text = std::str::from_utf8(bytes).map_err(|_| REQUEST_FAILED)?;
+    let mut raw: Value = serde_json::from_str(text).map_err(|_| REQUEST_FAILED)?;
+    let res = sanitize_secrets_map(&raw).ok_or(REQUEST_FAILED);
     zero_json_strings(&mut raw);
     res
 }
@@ -503,5 +506,94 @@ mod tests {
         assert!(!cipher.can_encrypt());
         assert_eq!(cipher.encrypt(b"synthetic"), Err("operation_restricted"));
         assert_eq!(cipher.decrypt(b"synthetic"), Err("operation_restricted"));
+    }
+
+    #[test]
+    fn load_fails_closed_on_corrupt_newer_and_undecryptable_files_without_mutation() {
+        use super::{SshSecretsStore, UNSUPPORTED_VERSION};
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD;
+        use serde_json::json;
+        use std::fs;
+        use tempfile::tempdir;
+
+        struct StubCipher {
+            available: bool,
+            fail_decrypt: bool,
+        }
+        impl SecretCipher for StubCipher {
+            fn can_encrypt(&self) -> bool {
+                self.available
+            }
+            fn encrypt(&self, plaintext: &[u8]) -> Result<Vec<u8>, &'static str> {
+                if !self.available {
+                    return Err("operation_restricted");
+                }
+                Ok(plaintext.to_vec())
+            }
+            fn decrypt(&self, ciphertext: &[u8]) -> Result<Vec<u8>, &'static str> {
+                if !self.available {
+                    return Err("operation_restricted");
+                }
+                if self.fail_decrypt {
+                    return Err("request_failed");
+                }
+                Ok(ciphertext.to_vec())
+            }
+        }
+
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("ssh-secrets.json");
+        let ok_cipher = StubCipher {
+            available: true,
+            fail_decrypt: false,
+        };
+        let failing_cipher = StubCipher {
+            available: true,
+            fail_decrypt: true,
+        };
+        let no_cipher = StubCipher {
+            available: false,
+            fail_decrypt: false,
+        };
+
+        fs::write(&path, "{bad").unwrap();
+        assert_eq!(
+            SshSecretsStore::load(dir.path(), &ok_cipher).err(),
+            Some("request_failed")
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{bad");
+
+        let newer = json!({
+            "version": 2,
+            "encrypted": true,
+            "plainText": false,
+            "payload": STANDARD.encode(b"{}")
+        })
+        .to_string();
+        fs::write(&path, &newer).unwrap();
+        assert_eq!(
+            SshSecretsStore::load(dir.path(), &ok_cipher).err(),
+            Some(UNSUPPORTED_VERSION)
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), newer);
+
+        let sealed = json!({
+            "version": 1,
+            "encrypted": true,
+            "plainText": false,
+            "payload": STANDARD.encode(b"{}")
+        })
+        .to_string();
+        fs::write(&path, &sealed).unwrap();
+        assert_eq!(
+            SshSecretsStore::load(dir.path(), &no_cipher).err(),
+            Some("operation_restricted")
+        );
+        assert_eq!(
+            SshSecretsStore::load(dir.path(), &failing_cipher).err(),
+            Some("request_failed")
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), sealed);
     }
 }

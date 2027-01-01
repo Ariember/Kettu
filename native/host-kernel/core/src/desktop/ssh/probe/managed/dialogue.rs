@@ -1,6 +1,6 @@
 use super::*;
 use std::sync::Mutex;
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 
 const ANSWER_TIMEOUT_MS: u64 = 120_000;
 
@@ -15,6 +15,7 @@ struct Prompt {
 pub struct Dialogue {
     draft: Option<String>,
     cancelled: AtomicBool,
+    cancel_notify: Notify,
     prompt: Mutex<Option<Prompt>>,
     notify: Box<dyn Fn(Value) + Send + Sync>,
 }
@@ -24,6 +25,7 @@ impl Dialogue {
         Self {
             draft: data["requestId"].as_str().map(|s| s.trim().to_owned()),
             cancelled: AtomicBool::new(false),
+            cancel_notify: Notify::new(),
             prompt: Mutex::new(None),
             notify: Box::new(notify),
         }
@@ -31,6 +33,7 @@ impl Dialogue {
 
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
+        self.cancel_notify.notify_waiters();
         if let Some(p) = self.prompt.lock().unwrap_or_else(|e| e.into_inner()).take() {
             self.ended(&p.id, "closed");
         }
@@ -128,8 +131,14 @@ impl Dialogue {
     }
 
     pub(super) async fn cancelled(&self) {
-        while !self.stopped() {
-            tokio::time::sleep(Duration::from_millis(100)).await;
+        loop {
+            let notified = self.cancel_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.stopped() {
+                return;
+            }
+            notified.await;
         }
     }
 }
@@ -166,6 +175,31 @@ mod tests {
             let end = rx.recv().unwrap();
             assert_eq!(end["event"], "signInEnded");
             assert!(!end.to_string().contains("test-answer"));
+        });
+    }
+
+    #[test]
+    fn cancel_draft_probe_wakes_cancelled_waiter_promptly() {
+        let dialog = Dialogue::new(&json!({"requestId":"draft-cancel"}), |_| {});
+        std::thread::scope(|s| {
+            let waiter = s.spawn(|| {
+                runtime().unwrap().block_on(async {
+                    tokio::time::timeout(Duration::from_secs(2), dialog.cancelled())
+                        .await
+                        .expect("cancel must wake promptly");
+                });
+            });
+            assert_eq!(
+                dialog.control(&json!({"action":"cancelDraftProbe","requestId":"other"})),
+                Ok(json!({"cancelled":false}))
+            );
+            assert!(!dialog.stopped());
+            assert_eq!(
+                dialog.control(&json!({"action":"cancelDraftProbe","requestId":"draft-cancel"})),
+                Ok(json!({"cancelled":true}))
+            );
+            assert!(dialog.stopped());
+            waiter.join().unwrap();
         });
     }
 }

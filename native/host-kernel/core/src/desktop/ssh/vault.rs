@@ -9,7 +9,7 @@
 //!   and never create/modify/quarantine files.
 //! - Refuses symlinks, Windows reparse points, hardlinks (`nlink != 1`), and non-regular store
 //!   files (and their `.tmp` siblings).
-//! - Fails closed with `Err("needs_host")` on corrupt, newer-version, or unreadable files before
+//! - Fails closed with precise domain errors on corrupt, newer-version, or unreadable files before
 //!   any mutation so existing data is never overwritten or lost.
 
 use std::collections::{HashMap, HashSet};
@@ -32,10 +32,11 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::transport::transfer::format_host_key_fingerprint;
 
-pub(crate) const NEEDS_HOST: &str = "needs_host";
 pub(crate) const OPERATION_RESTRICTED: &str = "operation_restricted";
 pub(crate) const REQUEST_FAILED: &str = "request_failed";
 pub(crate) const INVALID_REQUEST: &str = "invalid_request";
+pub(crate) const UNSUPPORTED_VERSION: &str = "unsupported_version";
+pub(crate) const CONFLICT: &str = "conflict";
 
 pub(crate) const VAULT_FILE: &str = "ssh-servers.json";
 pub(crate) const SECRETS_FILE: &str = "ssh-secrets.json";
@@ -140,7 +141,7 @@ pub(crate) fn generate_uuid_v4() -> Result<String, &'static str> {
 }
 
 /// Reads a cold `WireSshSnapshot` from `<profile>` without decrypting `ssh-secrets.json`,
-/// touching `~/.ssh`, writing to disk, or starting the Node host.
+/// touching `~/.ssh`, or writing to disk.
 pub fn read_snapshot(
     profile: &Path,
     login_details: bool,
@@ -157,8 +158,11 @@ pub(crate) fn read_snapshot_with_env(
     can_encrypt: bool,
     revision: u64,
 ) -> Result<Value, &'static str> {
-    if !(1..=MAX_SAFE_REVISION).contains(&revision) {
-        return Err(NEEDS_HOST);
+    if revision == 0 {
+        return Err(INVALID_REQUEST);
+    }
+    if revision > MAX_SAFE_REVISION {
+        return Err(CONFLICT);
     }
     check_all_store_paths(profile)?;
 
@@ -291,7 +295,8 @@ fn check_regular_file_or_missing(path: &Path) -> Result<(), &'static str> {
             Ok(())
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(_) => Err(NEEDS_HOST),
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => Err(OPERATION_RESTRICTED),
+        Err(_) => Err(REQUEST_FAILED),
     }
 }
 
@@ -389,22 +394,28 @@ pub(crate) fn read_checked_file(
     let lmeta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(NEEDS_HOST),
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            return Err(OPERATION_RESTRICTED);
+        }
+        Err(_) => return Err(REQUEST_FAILED),
     };
     if !is_regular_single_link_file(&lmeta) {
         return Err(OPERATION_RESTRICTED);
     }
     if lmeta.len() > max_bytes {
-        return Err(NEEDS_HOST);
+        return Err(REQUEST_FAILED);
     }
     let file = match open_regular_readonly(path) {
         Ok(file) => file,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         #[cfg(unix)]
         Err(err) if err.raw_os_error() == Some(libc::ELOOP) => return Err(OPERATION_RESTRICTED),
-        Err(_) => return Err(NEEDS_HOST),
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            return Err(OPERATION_RESTRICTED);
+        }
+        Err(_) => return Err(REQUEST_FAILED),
     };
-    let fmeta = file.metadata().map_err(|_| NEEDS_HOST)?;
+    let fmeta = file.metadata().map_err(|_| REQUEST_FAILED)?;
     if !is_regular_single_link_file(&fmeta) {
         return Err(OPERATION_RESTRICTED);
     }
@@ -416,20 +427,20 @@ pub(crate) fn read_checked_file(
         }
     }
     if fmeta.len() > max_bytes {
-        return Err(NEEDS_HOST);
+        return Err(REQUEST_FAILED);
     }
     let mut bytes = Vec::with_capacity(fmeta.len().min(max_bytes) as usize);
     file.take(max_bytes + 1)
         .read_to_end(&mut bytes)
-        .map_err(|_| NEEDS_HOST)?;
+        .map_err(|_| REQUEST_FAILED)?;
     if bytes.len() as u64 > max_bytes {
-        return Err(NEEDS_HOST);
+        return Err(REQUEST_FAILED);
     }
     Ok(Some(bytes))
 }
 
 /// Atomically writes `bytes` to `target` using a unique sibling temporary file (`0600` on Unix),
-/// `sync_all`, and Windows-safe retry rename. Never returns `Err("needs_host")`.
+/// `sync_all`, and Windows-safe retry rename.
 pub(crate) fn write_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), &'static str> {
     let Some(parent) = target.parent() else {
         return Err(REQUEST_FAILED);
@@ -550,17 +561,19 @@ pub(crate) fn read_vault_document(profile: &Path) -> Result<VaultDocument, &'sta
             credentials: Vec::new(),
         });
     };
-    let text = String::from_utf8(bytes).map_err(|_| NEEDS_HOST)?;
+    let text = String::from_utf8(bytes).map_err(|_| REQUEST_FAILED)?;
     let trimmed = text.strip_prefix('\u{feff}').unwrap_or(&text);
-    let raw: Value = serde_json::from_str(trimmed).map_err(|_| NEEDS_HOST)?;
-    let obj = raw.as_object().ok_or(NEEDS_HOST)?;
-    if json_i64_opt(obj.get("version")) != Some(1) {
-        return Err(NEEDS_HOST);
+    let raw: Value = serde_json::from_str(trimmed).map_err(|_| REQUEST_FAILED)?;
+    let obj = raw.as_object().ok_or(REQUEST_FAILED)?;
+    match json_i64_opt(obj.get("version")) {
+        Some(1) => {}
+        Some(v) if v > 1 => return Err(UNSUPPORTED_VERSION),
+        _ => return Err(REQUEST_FAILED),
     }
     let enabled = obj
         .get("enabled")
         .and_then(Value::as_bool)
-        .ok_or(NEEDS_HOST)?;
+        .ok_or(REQUEST_FAILED)?;
     let config_sign_in_migrated = obj
         .get("configSignInMigrated")
         .and_then(Value::as_bool)
@@ -569,12 +582,12 @@ pub(crate) fn read_vault_document(profile: &Path) -> Result<VaultDocument, &'sta
         .get("servers")
         .and_then(Value::as_array)
         .cloned()
-        .ok_or(NEEDS_HOST)?;
+        .ok_or(REQUEST_FAILED)?;
     let credentials = obj
         .get("credentials")
         .and_then(Value::as_array)
         .cloned()
-        .ok_or(NEEDS_HOST)?;
+        .ok_or(REQUEST_FAILED)?;
     Ok(VaultDocument {
         enabled,
         config_sign_in_migrated,
@@ -612,34 +625,36 @@ pub(crate) fn check_secrets_metadata(
     let Some(bytes) = read_checked_file(path, MAX_SECRETS_FILE_BYTES)? else {
         return Ok((can_encrypt, !can_encrypt));
     };
-    let text = String::from_utf8(bytes).map_err(|_| NEEDS_HOST)?;
+    let text = String::from_utf8(bytes).map_err(|_| REQUEST_FAILED)?;
     let trimmed = text.strip_prefix('\u{feff}').unwrap_or(&text);
-    let raw: Value = serde_json::from_str(trimmed).map_err(|_| NEEDS_HOST)?;
-    let obj = raw.as_object().ok_or(NEEDS_HOST)?;
-    if json_i64_opt(obj.get("version")) != Some(1) {
-        return Err(NEEDS_HOST);
+    let raw: Value = serde_json::from_str(trimmed).map_err(|_| REQUEST_FAILED)?;
+    let obj = raw.as_object().ok_or(REQUEST_FAILED)?;
+    match json_i64_opt(obj.get("version")) {
+        Some(1) => {}
+        Some(v) if v > 1 => return Err(UNSUPPORTED_VERSION),
+        _ => return Err(REQUEST_FAILED),
     }
     let encrypted = obj
         .get("encrypted")
         .and_then(Value::as_bool)
-        .ok_or(NEEDS_HOST)?;
+        .ok_or(REQUEST_FAILED)?;
     let plain_text = obj
         .get("plainText")
         .and_then(Value::as_bool)
-        .ok_or(NEEDS_HOST)?;
-    let payload = obj.get("payload").ok_or(NEEDS_HOST)?;
+        .ok_or(REQUEST_FAILED)?;
+    let payload = obj.get("payload").ok_or(REQUEST_FAILED)?;
     if encrypted {
         if !can_encrypt {
-            return Err(NEEDS_HOST);
+            return Err(OPERATION_RESTRICTED);
         }
-        let sealed = payload.as_str().ok_or(NEEDS_HOST)?;
+        let sealed = payload.as_str().ok_or(REQUEST_FAILED)?;
         if sealed.len() > MAX_SEALED_CHARS {
-            return Err(NEEDS_HOST);
+            return Err(REQUEST_FAILED);
         }
         Ok((can_encrypt, plain_text))
     } else {
         if !payload.is_object() {
-            return Err(NEEDS_HOST);
+            return Err(REQUEST_FAILED);
         }
         Ok((can_encrypt, true))
     }

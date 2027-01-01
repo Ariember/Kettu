@@ -15,8 +15,8 @@ use super::super::channel::{LoopbackHost, TransportKind};
 use super::super::hub::{HubSnapshot, HubState, SanitizedError};
 use super::super::vault::{sanitize_ssh_raw_error, utf16_len};
 use super::{
-    INVALID_REQUEST, MAX_SAFE_INTEGER, NEEDS_HOST, SavedHostRecord, SavedSshRoute, SavedTransport,
-    SavedWslRoute, StartupMode,
+    INVALID_REQUEST, MAX_SAFE_INTEGER, OPERATION_RESTRICTED, SavedHostRecord, SavedSshRoute,
+    SavedTransport, SavedWslRoute, StartupMode, UNSUPPORTED_OP,
 };
 
 const MAX_LABEL_CHARS: usize = 128;
@@ -77,7 +77,8 @@ impl SavedRow {
                 idle_timeout_minutes,
                 ..
             }) => {
-                let sanitized_target = sanitize_text(&target, MAX_LABEL_CHARS).ok_or(NEEDS_HOST)?;
+                let sanitized_target =
+                    sanitize_text(&target, MAX_LABEL_CHARS).ok_or(OPERATION_RESTRICTED)?;
                 (
                     true,
                     SavedRowRoute::Ssh {
@@ -98,7 +99,7 @@ impl SavedRow {
                 ..
             }) => {
                 let sanitized_distro =
-                    sanitize_text(&distro, MAX_WSL_DISTRO_CHARS).ok_or(NEEDS_HOST)?;
+                    sanitize_text(&distro, MAX_WSL_DISTRO_CHARS).ok_or(OPERATION_RESTRICTED)?;
                 (
                     false,
                     SavedRowRoute::Wsl {
@@ -108,7 +109,7 @@ impl SavedRow {
                     },
                 )
             }
-            SavedTransport::UnsupportedProvider => return Err(NEEDS_HOST),
+            SavedTransport::UnsupportedProvider => return Err(UNSUPPORTED_OP),
         };
         Ok(Self {
             id: record.id,

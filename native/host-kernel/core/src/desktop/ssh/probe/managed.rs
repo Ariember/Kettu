@@ -34,11 +34,13 @@ fn runtime() -> Result<tokio::runtime::Runtime, &'static str> {
 }
 
 fn guard(action: &str, body: &Map<String, Value>) -> Result<(), &'static str> {
-    match remote::guard_ssh_host_action(action, body) {
-        Err("needs_host") => Ok(()),
-        Err(error) => Err(error),
-        Ok(_) => Err(INVALID),
-    }
+    remote::validate_ssh_runtime_action(action, body)
+}
+
+pub(in crate::desktop::ssh) fn list_agent_keys(
+    body: &Map<String, Value>,
+) -> Result<Value, &'static str> {
+    auth::list(body)
 }
 
 fn unique<'a>(items: &'a [Value], id: &str) -> Result<&'a Value, &'static str> {

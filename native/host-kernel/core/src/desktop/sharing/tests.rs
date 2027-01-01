@@ -27,7 +27,7 @@ use super::manifest::{
     resolve_channel_manifest_urls, verify_entry_binary_signature,
 };
 use super::parse::{
-    CONFLICT, DownloadRoute, DownloadSource, INVALID_REQUEST, INVALID_SESSION_ID, NEEDS_HOST,
+    CONFLICT, DownloadRoute, DownloadSource, INVALID_REQUEST, INVALID_SESSION_ID,
     OPERATION_RESTRICTED, ParsedRequest, SharingMode, UNEXPECTED_FIELD, parse_request,
 };
 
@@ -996,7 +996,7 @@ fn start_disconnect_all_stop_and_runtime_cutoffs_enforced() {
     .unwrap();
 
     // Without Data Lane attached: start when listening=false returns not_listening;
-    // start when listening=true returns needs_host without mutating state.
+    // A socket without a usable Data Lane cannot authorize a helper launch.
     let (f0, _) = noop_fetcher();
     let mut no_lane = build_test_sharing(
         "darwin",
@@ -1042,17 +1042,19 @@ fn start_disconnect_all_stop_and_runtime_cutoffs_enforced() {
         .unwrap();
     assert_eq!(st1["listening"], true);
     assert_eq!(st1["installed"], true);
-    assert_eq!(
-        no_lane.service(
+    let missing = no_lane
+        .service(
             profile,
             &json!({}),
             0,
             true,
             &json!({"action": "start", "confirmed": true, "revision": st1["revision"]}),
             &mut |_| {},
-        ),
-        Err(NEEDS_HOST)
-    );
+        )
+        .unwrap();
+    assert_eq!(missing["state"], "failed");
+    assert_eq!(missing["enabled"], false);
+    assert_eq!(missing["reason"], "not_listening");
 
     // Full lifecycle with mock helper + mock Data Lane.
     let (f1, _) = noop_fetcher();
@@ -1186,6 +1188,32 @@ fn start_disconnect_all_stop_and_runtime_cutoffs_enforced() {
     sharing.handle_runtime_update(&mut |v| crash_pushed.push(v));
     assert!(!lane_ctrl.registered.load(Ordering::SeqCst));
     assert_eq!(crash_pushed.last().unwrap()["state"], "failed");
+
+    // Listener loss between probe and completion must not re-enable the lane.
+    *helper_ctrl.run_state.lock().unwrap() = HelperRunState::Off;
+    let revision = sharing.revision();
+    let super::Dispatch::Start(task) = sharing
+        .dispatch(
+            profile,
+            &json!({}),
+            0,
+            true,
+            &json!({"action": "start", "confirmed": true, "revision": revision}),
+            &mut |_| {},
+        )
+        .unwrap()
+    else {
+        panic!("expected an asynchronous start");
+    };
+    let generation = task.generation();
+    let pending = task.run();
+    assert!(pending.live_state.is_ok());
+    sharing.sync_listening(false, &mut |_| {});
+    let stopped = sharing.finish_start(generation, Some(pending)).unwrap();
+    assert_eq!(stopped["state"], "off");
+    assert_eq!(stopped["enabled"], false);
+    assert!(!lane_ctrl.registered.load(Ordering::SeqCst));
+    assert!(!sharing.active());
 
     // Close blocks all subsequent requests with operation_restricted.
     sharing.close();

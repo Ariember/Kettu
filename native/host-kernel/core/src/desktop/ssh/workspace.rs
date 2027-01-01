@@ -48,7 +48,6 @@ use message::{
 use requests::RequestPagesState;
 use thread::{PatchApplyResult, RemoteThreadReplica, parse_choose_note};
 
-const NEEDS_HOST: &str = "needs_host";
 const INVALID_REQUEST: &str = "invalid_request";
 const UNEXPECTED_FIELD: &str = "unexpected_field";
 const UNSUPPORTED_OP: &str = "unsupported_op";
@@ -507,9 +506,6 @@ pub struct WorkspaceCapabilities {
     pub supports_host_fs: bool,
     pub supports_data_lane: bool,
     pub features: Vec<String>,
-    /// When true, `Workspaces::open` signals `Err("needs_host")` before accepting the workspace
-    /// or mutating any generation/connection state.
-    pub requires_host_fallback: bool,
 }
 
 impl WorkspaceCapabilities {
@@ -537,7 +533,6 @@ impl WorkspaceCapabilities {
             supports_host_fs: welcome.has_feature(HOST_FS_FEATURE),
             supports_data_lane: snapshot.supports_data_lane,
             features: welcome.features.clone(),
-            requires_host_fallback: false,
         })
     }
 }
@@ -1912,7 +1907,7 @@ impl Workspace {
     ///
     /// Returns the `{ "action": "send", "ok": true }` acknowledgement and any projected GPUI
     /// `frame` notifications. Once the workspace is open, unsupported actions emit safe wire
-    /// error/failure frames rather than returning `Err("needs_host")`.
+    /// error/failure frames.
     pub fn send_request(&mut self, request: &Value) -> Result<SendWorkspaceResult, &'static str> {
         if !self.is_open() {
             return Err(SESSION_CLOSED);
@@ -4855,11 +4850,27 @@ impl Workspaces {
         self.workspaces.get(ws_id)
     }
 
-    /// Cold-path validation for `service: "remote"` requests when no native workspace is open.
+    /// Validates an `action: "open"` envelope (`hostId`, `generation`, and allowed keys) without
+    /// mutating workspace state.
+    pub fn validate_open_request(&self, data: &Value) -> Result<(String, u64), &'static str> {
+        if self.closed {
+            return Err(OPERATION_RESTRICTED);
+        }
+        let body = data.as_object().ok_or(INVALID_REQUEST)?;
+        if body.get("action").and_then(Value::as_str) != Some("open") {
+            return Err(INVALID_REQUEST);
+        }
+        check_allowed_keys(body, OPEN_KEYS)?;
+        let host_id = parse_workspace_identifier(body.get("hostId"))?;
+        let generation = parse_generation(body.get("generation"))?;
+        Ok((host_id, generation))
+    }
+
+    /// Cold-path handling for `service: "remote"` requests when no native workspace is open.
     ///
     /// Serves closed-slot `close` and `loadUnwatch` natively, rejects malformed/restricted
-    /// payloads locally, and returns `Err("needs_host")` before any side effect for valid live
-    /// operations that require a live hub or Node host.
+    /// payloads locally, and returns `not_found` for cold `open` or `session_closed` for
+    /// cold workspace commands before any side effect.
     pub fn handle_cold(&self, data: &Value) -> Result<Value, &'static str> {
         if self.closed {
             return Err(OPERATION_RESTRICTED);
@@ -4871,10 +4882,8 @@ impl Workspaces {
             .ok_or(INVALID_REQUEST)?;
         match action {
             "open" => {
-                check_allowed_keys(body, OPEN_KEYS)?;
-                let _ = parse_workspace_identifier(body.get("hostId"))?;
-                let _ = parse_generation(body.get("generation"))?;
-                Err(NEEDS_HOST)
+                let _ = self.validate_open_request(data)?;
+                Err(NOT_FOUND)
             }
             "send" => {
                 check_allowed_keys(body, SEND_KEYS)?;
@@ -4882,7 +4891,7 @@ impl Workspaces {
                 let _ = parse_generation(body.get("generation"))?;
                 let req = body.get("request").ok_or(INVALID_REQUEST)?;
                 validate_remote_command(req)?;
-                Err(NEEDS_HOST)
+                Err(SESSION_CLOSED)
             }
             "close" => {
                 check_allowed_keys(body, CLOSE_KEYS)?;
@@ -4894,7 +4903,7 @@ impl Workspaces {
                 check_allowed_keys(body, LOAD_KEYS)?;
                 let _ = parse_workspace_identifier(body.get("workspaceId"))?;
                 let _ = parse_generation(body.get("generation"))?;
-                Err(NEEDS_HOST)
+                Err(SESSION_CLOSED)
             }
             "loadUnwatch" => {
                 check_allowed_keys(body, LOAD_KEYS)?;
@@ -4908,7 +4917,7 @@ impl Workspaces {
                 }
                 let _ = parse_workspace_identifier(body.get("workspaceId"))?;
                 let _ = parse_generation(body.get("generation"))?;
-                Err(NEEDS_HOST)
+                Err(SESSION_CLOSED)
             }
             _ => Err(UNSUPPORTED_OP),
         }
@@ -4920,7 +4929,6 @@ impl Workspaces {
     /// - Rejects unexpected fields (such as UI-supplied `platform`) with `unexpected_field`.
     /// - Rejects stale/duplicate generations with `conflict`.
     /// - Rejects offline channels with `not_found` and unrecognized platforms with `host_start_failed`.
-    /// - Signals `Err("needs_host")` before accepting if `capabilities.requires_host_fallback` is set.
     /// - Tears down any prior workspace on the same `host_id` using its original generation channel
     ///   before starting the new generation.
     pub fn open(
@@ -4939,16 +4947,7 @@ impl Workspaces {
         capabilities: WorkspaceCapabilities,
         data: &Value,
     ) -> Result<OpenWorkspaceResult, &'static str> {
-        if self.closed {
-            return Err(OPERATION_RESTRICTED);
-        }
-        let body = data.as_object().ok_or(INVALID_REQUEST)?;
-        if body.get("action").and_then(Value::as_str) != Some("open") {
-            return Err(INVALID_REQUEST);
-        }
-        check_allowed_keys(body, OPEN_KEYS)?;
-        let host_id = parse_workspace_identifier(body.get("hostId"))?;
-        let generation = parse_generation(body.get("generation"))?;
+        let (host_id, generation) = self.validate_open_request(data)?;
 
         if channel.host_id() != host_id || capabilities.host_id != host_id {
             return Err(INVALID_REQUEST);
@@ -4965,11 +4964,6 @@ impl Workspaces {
             return Err(NOT_FOUND);
         }
         let host_platform = resolve_trusted_host_platform(&capabilities.raw_platform)?;
-
-        // Side-effect-free fallback check BEFORE committing generation or touching prior slots.
-        if capabilities.requires_host_fallback {
-            return Err(NEEDS_HOST);
-        }
 
         self.last_generation_by_host
             .insert(host_id.clone(), generation);
@@ -5029,12 +5023,7 @@ impl Workspaces {
             Ok(frames) => frames,
             Err(code) => {
                 let _ = ws.teardown(false);
-                // Never signal needs_host once committed/bootstrapping.
-                return Err(if code == NEEDS_HOST {
-                    HOST_START_FAILED
-                } else {
-                    code
-                });
+                return Err(code);
             }
         };
 
@@ -5940,7 +5929,6 @@ mod tests {
             supports_host_fs: true,
             supports_data_lane: true,
             features: vec![LOAD_FEATURE.to_owned(), HOST_FS_FEATURE.to_owned()],
-            requires_host_fallback: false,
         }
     }
 
@@ -5956,7 +5944,6 @@ mod tests {
             supports_host_fs: true,
             supports_data_lane: true,
             features: vec![LOAD_FEATURE.to_owned(), HOST_FS_FEATURE.to_owned()],
-            requires_host_fallback: false,
         }
     }
 
@@ -6190,7 +6177,6 @@ mod tests {
         assert!(caps.terminal_allowed);
         assert!(caps.supports_load);
         assert!(caps.supports_host_fs);
-        assert!(!caps.requires_host_fallback);
     }
 
     #[test]
@@ -6244,10 +6230,10 @@ mod tests {
     }
 
     #[test]
-    fn preflight_needs_host_and_cold_validation_occur_before_side_effects() {
+    fn preflight_and_cold_validation_occur_before_side_effects() {
         let mut ws = Workspaces::new();
 
-        // Cold close and loadUnwatch succeed without starting host.
+        // Cold close and loadUnwatch succeed cleanly when no workspace is open.
         assert_eq!(
             ws.handle_cold(&json!({ "action": "close", "workspaceId": "ws-1", "generation": 1 })),
             Ok(json!({ "action": "close", "closed": false }))
@@ -6263,6 +6249,10 @@ mod tests {
             Err(UNEXPECTED_FIELD)
         );
         assert_eq!(
+            ws.handle_cold(&json!({ "action": "open", "hostId": "host-linux", "generation": 1 })),
+            Err(NOT_FOUND)
+        );
+        assert_eq!(
             ws.handle_cold(&json!({
                 "action": "send",
                 "workspaceId": "ws-1",
@@ -6271,18 +6261,37 @@ mod tests {
             })),
             Err(OPERATION_RESTRICTED)
         );
+        assert_eq!(
+            ws.handle_cold(&json!({
+                "action": "send",
+                "workspaceId": "ws-1",
+                "generation": 1,
+                "request": { "v": 1, "id": 0, "op": "service", "service": "files", "token": 1, "data": {} }
+            })),
+            Err(SESSION_CLOSED)
+        );
+        assert_eq!(
+            ws.handle_cold(
+                &json!({ "action": "loadWatch", "workspaceId": "ws-1", "generation": 1 })
+            ),
+            Err(SESSION_CLOSED)
+        );
+        assert_eq!(
+            ws.handle_cold(&json!({ "action": "tunnels", "workspaceId": "ws-1", "generation": 1 })),
+            Err(SESSION_CLOSED)
+        );
 
-        // Preflight requires_host_fallback returns needs_host BEFORE mutating generation or issuing RPCs.
+        // Preflight rejects an unrecognized platform BEFORE mutating generation or issuing RPCs.
         let ch = standard_linux_channel(1);
-        let mut caps = linux_caps("host-linux", false);
-        caps.requires_host_fallback = true;
+        let mut bad_caps = linux_caps("host-linux", false);
+        bad_caps.raw_platform = "unknown-os".to_owned();
         assert_eq!(
             ws.open_with_channel(
                 Arc::clone(&ch) as Arc<dyn WorkspaceRpcChannel>,
-                caps,
+                bad_caps,
                 &json!({ "action": "open", "hostId": "host-linux", "generation": 1 })
             ),
-            Err(NEEDS_HOST)
+            Err(HOST_START_FAILED)
         );
         assert_eq!(ch.calls().len(), 0);
         assert_eq!(ws.workspace_count(), 0);
@@ -6297,7 +6306,7 @@ mod tests {
             .unwrap();
         assert_eq!(opened.generation, 1);
 
-        // Once committed, unsupported service emits an error frame instead of needs_host.
+        // Once committed, unsupported service emits an error frame on the workspace stream.
         let res = ws
             .send(&json!({
                 "action": "send",

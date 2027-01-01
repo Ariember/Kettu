@@ -1,5 +1,5 @@
 //! Request validation, permission/generation fencing, native `hosts.wslDistros` and
-//! `hosts.sshConfig` discovery, and fail-closed `needs_host` boundaries for local SSH
+//! `hosts.sshConfig` discovery, and fail-closed cold boundaries for local SSH
 //! mutations and remote transport services (`ssh`, `hosts`, `tunnels`, `remote`).
 //!
 //! Aligned with:
@@ -17,8 +17,8 @@
 //! - `src/remote-host/hosts.ts`
 //!
 //! Never opens outbound SSH/network connections, never deploys daemons, never binds local TCP
-//! ports, never reads private key files, and always returns `Err("needs_host")` before any side
-//! effect whenever a live Node host or `RemoteHub` connection is required.
+//! ports, never reads private key files, and fails closed with precise domain errors before any
+//! side effect whenever a live hub connection is required.
 
 use std::collections::HashSet;
 use std::fs;
@@ -51,13 +51,16 @@ use super::wsl::{
     read_bounded_stream, sanitize_wire_detail, sanitize_wire_line,
 };
 
-const NEEDS_HOST: &str = "needs_host";
 const INVALID_REQUEST: &str = "invalid_request";
 const UNEXPECTED_FIELD: &str = "unexpected_field";
 const UNSUPPORTED_OP: &str = "unsupported_op";
 const UNSUPPORTED_VERSION: &str = "unsupported_version";
 const OPERATION_RESTRICTED: &str = "operation_restricted";
 const TEXT_TOO_LONG: &str = "text_too_long";
+const AGENT_UNAVAILABLE: &str = "agent_unavailable";
+const NOT_FOUND: &str = "not_found";
+const SESSION_CLOSED: &str = "session_closed";
+const REQUEST_FAILED: &str = "request_failed";
 
 const MAX_ID_CHARS: usize = 128;
 const MAX_TARGET_CHARS: usize = 256;
@@ -150,16 +153,12 @@ pub(crate) struct KnownHostEntry {
     pub(crate) ssh_port: Option<u16>,
 }
 
-/// Validates genuinely host-required `ssh` service actions (live draft probes, interactive
-/// sign-in prompts, SSH agent key listing, live leases, and port forwards) before returning
-/// `Err("needs_host")`.
-///
-/// Rejects malformed envelopes, unknown actions, and unexpected fields locally without starting
-/// Node, while ensuring every valid live runtime action delegates to Node before any side effect.
-pub(crate) fn guard_ssh_host_action(
+/// Validates live-runtime `ssh` service action envelopes (draft probes, interactive sign-in
+/// prompts, SSH agent key listing, live leases, and port forwards).
+pub(crate) fn validate_ssh_runtime_action(
     action: &str,
     body: &Map<String, Value>,
-) -> Result<Value, &'static str> {
+) -> Result<(), &'static str> {
     match action {
         "probeDraft" => {
             check_allowed_keys(
@@ -229,17 +228,17 @@ pub(crate) fn guard_ssh_host_action(
             if !body.get("login").is_some_and(Value::is_object) {
                 return Err(INVALID_REQUEST);
             }
-            Err(NEEDS_HOST)
+            Ok(())
         }
         "cancelDraftProbe" => {
             check_allowed_keys(body, &["action", "requestId"])?;
             require_trimmed_non_empty_safe_str(body.get("requestId"), MAX_ID_CHARS)?;
-            Err(NEEDS_HOST)
+            Ok(())
         }
         "claimSignIn" => {
             check_allowed_keys(body, &["action", "askId"])?;
             require_trimmed_non_empty_safe_str(body.get("askId"), MAX_ID_CHARS)?;
-            Err(NEEDS_HOST)
+            Ok(())
         }
         "answerSignIn" => {
             check_allowed_keys(body, &["action", "askId", "round", "answers"])?;
@@ -260,7 +259,7 @@ pub(crate) fn guard_ssh_host_action(
                 }
                 _ => return Err(INVALID_REQUEST),
             }
-            Err(NEEDS_HOST)
+            Ok(())
         }
         "listAgentKeys" => {
             check_allowed_keys(body, &["action", "agentProvider", "agentSocketPath"])?;
@@ -288,7 +287,7 @@ pub(crate) fn guard_ssh_host_action(
             if provider == "custom" && normalized_socket.is_empty() {
                 return Err(INVALID_REQUEST);
             }
-            Err(NEEDS_HOST)
+            Ok(())
         }
         "revokeLease" => {
             check_allowed_keys(body, &["action", "leaseId", "sessionId", "serverId", "all"])?;
@@ -296,7 +295,7 @@ pub(crate) fn guard_ssh_host_action(
             if !all {
                 require_trimmed_non_empty_safe_str(body.get("leaseId"), MAX_ID_CHARS)?;
             }
-            Err(NEEDS_HOST)
+            Ok(())
         }
         "stopForward" => {
             check_allowed_keys(body, &["action", "id", "sessionId", "all"])?;
@@ -312,13 +311,14 @@ pub(crate) fn guard_ssh_host_action(
             if !all && !has_id && !has_session {
                 return Err(INVALID_REQUEST);
             }
-            Err(NEEDS_HOST)
+            Ok(())
         }
         _ => Err(INVALID_REQUEST),
     }
 }
 
-/// Validates `tunnels` service requests (`live-remote-tunnels.ts`) before delegating to Node.
+/// Validates stateless `tunnels` service requests (`live-remote-tunnels.ts`) and reports
+/// `agent_unavailable` when no live hub connection is active.
 pub(crate) fn handle_tunnels(data: &Value) -> Result<Value, &'static str> {
     let body = data.as_object().ok_or(INVALID_REQUEST)?;
     if let Some(action) = body.get("action")
@@ -327,7 +327,7 @@ pub(crate) fn handle_tunnels(data: &Value) -> Result<Value, &'static str> {
         return Err(INVALID_REQUEST);
     }
     validate_tunnel_fields(body, false)?;
-    Err(NEEDS_HOST)
+    Err(AGENT_UNAVAILABLE)
 }
 
 fn validate_tunnel_fields(
@@ -433,10 +433,9 @@ fn validate_tunnel_fields(
 /// Handles cold `remote` workspace requests (`live-remote-workspace.ts`) with strict generation
 /// and remote-service allowlist enforcement.
 ///
-/// When cold (no Node host running, so no remote workspace slot can exist), `close` and
-/// `loadUnwatch` return their exact closed-slot wire responses without starting Node. All
-/// operations that open or use a live remote connection validate inputs and return
-/// `Err("needs_host")` before any side effect.
+/// When cold (no remote workspace slot exists), `close` and `loadUnwatch` return their exact
+/// closed-slot wire responses, `open` returns `not_found`, and workspace commands return
+/// `session_closed` after strict envelope validation.
 pub(crate) fn handle_remote(data: &Value) -> Result<Value, &'static str> {
     let body = data.as_object().ok_or(INVALID_REQUEST)?;
     let action = body
@@ -448,14 +447,14 @@ pub(crate) fn handle_remote(data: &Value) -> Result<Value, &'static str> {
             check_allowed_keys(body, &["action", "hostId", "generation"])?;
             parse_workspace_identifier(body.get("hostId"))?;
             require_positive_safe_int(body.get("generation"))?;
-            Err(NEEDS_HOST)
+            Err(NOT_FOUND)
         }
         "send" => {
             check_allowed_keys(body, &["action", "workspaceId", "generation", "request"])?;
             parse_workspace_identifier(body.get("workspaceId"))?;
             require_positive_safe_int(body.get("generation"))?;
             validate_remote_command(body.get("request").ok_or(INVALID_REQUEST)?)?;
-            Err(NEEDS_HOST)
+            Err(SESSION_CLOSED)
         }
         "close" => {
             check_allowed_keys(body, &["action", "workspaceId", "generation"])?;
@@ -468,7 +467,7 @@ pub(crate) fn handle_remote(data: &Value) -> Result<Value, &'static str> {
             check_allowed_keys(body, &["action", "workspaceId", "generation"])?;
             parse_workspace_identifier(body.get("workspaceId"))?;
             require_positive_safe_int(body.get("generation"))?;
-            Err(NEEDS_HOST)
+            Err(SESSION_CLOSED)
         }
         "loadUnwatch" => {
             check_allowed_keys(body, &["action", "workspaceId", "generation"])?;
@@ -479,7 +478,7 @@ pub(crate) fn handle_remote(data: &Value) -> Result<Value, &'static str> {
         }
         "tunnels" => {
             validate_tunnel_fields(body, true)?;
-            Err(NEEDS_HOST)
+            Err(SESSION_CLOSED)
         }
         _ => Err(UNSUPPORTED_OP),
     }
@@ -515,8 +514,8 @@ fn validate_remote_command(raw: &Value) -> Result<(), &'static str> {
 
 /// Handles `hosts` service requests with profile-scoped `<profile>/remote/hosts.json` lookup.
 ///
-/// Serves `wslDistros` and `sshConfig` natively without starting Node while keeping all live
-/// hub actions strictly validated and delegated to `Err("needs_host")` before any side effect.
+/// Serves `wslDistros` and `sshConfig` natively while keeping stateless live-hub actions strictly
+/// validated and returning precise domain errors before any side effect.
 pub(crate) fn handle_hosts_for_profile(
     profile: &Path,
     data: &Value,
@@ -603,7 +602,7 @@ pub(crate) fn handle_hosts(data: &Value) -> Result<Value, &'static str> {
     match action {
         "hostFiles" => {
             validate_host_files_request(body)?;
-            Err(NEEDS_HOST)
+            Err(OPERATION_RESTRICTED)
         }
         "setSshPolicy" => {
             for key in body.keys() {
@@ -613,7 +612,7 @@ pub(crate) fn handle_hosts(data: &Value) -> Result<Value, &'static str> {
             }
             parse_strict_id(body.get("hostId"), MAX_ID_CHARS)?;
             validate_ssh_policy(body.get("policy"))?;
-            Err(NEEDS_HOST)
+            Err(UNSUPPORTED_OP)
         }
         "sshRunningWork" => {
             for key in body.keys() {
@@ -622,7 +621,7 @@ pub(crate) fn handle_hosts(data: &Value) -> Result<Value, &'static str> {
                 }
             }
             parse_strict_id(body.get("hostId"), MAX_ID_CHARS)?;
-            Err(NEEDS_HOST)
+            Err(UNSUPPORTED_OP)
         }
         "wslDistros" => {
             check_allowed_keys(body, &["action"])?;
@@ -636,12 +635,12 @@ pub(crate) fn handle_hosts(data: &Value) -> Result<Value, &'static str> {
                 }));
             }
             // Without a profile path we cannot inspect `<profile>/remote/hosts.json` for `hostId`.
-            Err(NEEDS_HOST)
+            Err(OPERATION_RESTRICTED)
         }
         "sshConfig" => {
             check_allowed_keys(body, &["action"])?;
             // Without a profile path we cannot inspect `<profile>/remote/hosts.json` for `hostId`.
-            Err(NEEDS_HOST)
+            Err(OPERATION_RESTRICTED)
         }
         "addSsh" => {
             check_allowed_keys(
@@ -657,7 +656,7 @@ pub(crate) fn handle_hosts(data: &Value) -> Result<Value, &'static str> {
             if body.get("confirmedDeploy").and_then(Value::as_bool) != Some(true) {
                 return Err(INVALID_REQUEST);
             }
-            Err(NEEDS_HOST)
+            Err(UNSUPPORTED_OP)
         }
         "changeSsh" => {
             check_allowed_keys(
@@ -665,7 +664,7 @@ pub(crate) fn handle_hosts(data: &Value) -> Result<Value, &'static str> {
                 &["action", "hostId", "target", "sshPort", "identityFile"],
             )?;
             parse_strict_id(body.get("hostId"), MAX_ID_CHARS)?;
-            Err(NEEDS_HOST)
+            Err(UNSUPPORTED_OP)
         }
         "uninstallSsh" => {
             check_allowed_keys(body, &["action", "hostId", "confirmed", "data"])?;
@@ -678,17 +677,16 @@ pub(crate) fn handle_hosts(data: &Value) -> Result<Value, &'static str> {
             {
                 return Err(INVALID_REQUEST);
             }
-            Err(NEEDS_HOST)
+            Err(UNSUPPORTED_OP)
         }
         "list" | "refresh" => {
             check_allowed_keys(body, &["action"])?;
-            // Live HostsService tracks revision/shownHostIds and connects to paired hosts.
-            Err(NEEDS_HOST)
+            Err(UNSUPPORTED_OP)
         }
         "hostSettings" => {
             check_allowed_keys(body, &["action", "hostId", "section", "edit"])?;
             parse_strict_id(body.get("hostId"), MAX_ID_CHARS)?;
-            Err(NEEDS_HOST)
+            Err(UNSUPPORTED_OP)
         }
         "pair"
         | "updateRelay"
@@ -730,7 +728,7 @@ pub(crate) fn handle_hosts(data: &Value) -> Result<Value, &'static str> {
         | "remotePairShortCode"
         | "fleetTopology"
         | "fleetUpdates"
-        | "workspacePage" => Err(NEEDS_HOST),
+        | "workspacePage" => Err(UNSUPPORTED_OP),
         _ => Err(INVALID_REQUEST),
     }
 }
@@ -751,40 +749,45 @@ pub(crate) fn read_known_hosts_for_profile(
             }
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(_) => return Err(NEEDS_HOST),
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            return Err(OPERATION_RESTRICTED);
+        }
+        Err(_) => return Err(REQUEST_FAILED),
     }
 
     let hosts_path = remote_dir.join("hosts.json");
     let Some(bytes) = read_checked_file(&hosts_path, MAX_HOSTS_FILE_BYTES)? else {
         return Ok(Vec::new());
     };
-    let doc: Value = serde_json::from_slice(&bytes).map_err(|_| NEEDS_HOST)?;
-    let obj = doc.as_object().ok_or(NEEDS_HOST)?;
-    if json_i64_opt(obj.get("version")) != Some(1) {
-        return Err(NEEDS_HOST);
+    let doc: Value = serde_json::from_slice(&bytes).map_err(|_| REQUEST_FAILED)?;
+    let obj = doc.as_object().ok_or(REQUEST_FAILED)?;
+    match json_i64_opt(obj.get("version")) {
+        Some(1) => {}
+        Some(v) if v > 1 => return Err(UNSUPPORTED_VERSION),
+        _ => return Err(REQUEST_FAILED),
     }
     let items = obj
         .get("hosts")
         .and_then(Value::as_array)
-        .ok_or(NEEDS_HOST)?;
+        .ok_or(REQUEST_FAILED)?;
     if items.len() > MAX_STORED_HOSTS {
-        return Err(NEEDS_HOST);
+        return Err(REQUEST_FAILED);
     }
 
     let mut known = Vec::new();
     for item in items {
-        let host = item.as_object().ok_or(NEEDS_HOST)?;
+        let host = item.as_object().ok_or(REQUEST_FAILED)?;
         let Some(id) = host.get("id").and_then(Value::as_str) else {
-            return Err(NEEDS_HOST);
+            return Err(REQUEST_FAILED);
         };
         if !is_device_id(id) {
-            return Err(NEEDS_HOST);
+            return Err(REQUEST_FAILED);
         }
         let Some(pub_key_b64) = host.get("publicKey").and_then(Value::as_str) else {
-            return Err(NEEDS_HOST);
+            return Err(REQUEST_FAILED);
         };
         let Some(pub_key_bytes) = decode_canonical_x25519_key(pub_key_b64) else {
-            return Err(NEEDS_HOST);
+            return Err(REQUEST_FAILED);
         };
         // Match `HostStore.load`: drop entries whose `id` is not derived from their public key.
         if &sha256_hex(&pub_key_bytes)[..32] != id {
@@ -799,14 +802,14 @@ pub(crate) fn read_known_hosts_for_profile(
                 let raw = wsl
                     .get("distro")
                     .and_then(Value::as_str)
-                    .ok_or(NEEDS_HOST)?;
-                let parsed = parse_wsl_distro_name(raw).ok_or(NEEDS_HOST)?;
+                    .ok_or(REQUEST_FAILED)?;
+                let parsed = parse_wsl_distro_name(raw).ok_or(REQUEST_FAILED)?;
                 if parsed != raw {
-                    return Err(NEEDS_HOST);
+                    return Err(REQUEST_FAILED);
                 }
                 Some(parsed)
             }
-            Some(_) => return Err(NEEDS_HOST),
+            Some(_) => return Err(REQUEST_FAILED),
         };
         let (ssh_target, ssh_port) = match host.get("ssh") {
             None => (None, None),
@@ -814,24 +817,24 @@ pub(crate) fn read_known_hosts_for_profile(
                 let raw = ssh
                     .get("target")
                     .and_then(Value::as_str)
-                    .ok_or(NEEDS_HOST)?;
-                let checked = ssh_target_text(raw).ok_or(NEEDS_HOST)?;
+                    .ok_or(REQUEST_FAILED)?;
+                let checked = ssh_target_text(raw).ok_or(REQUEST_FAILED)?;
                 if checked != raw {
-                    return Err(NEEDS_HOST);
+                    return Err(REQUEST_FAILED);
                 }
                 let port = match ssh.get("sshPort") {
                     None => None,
                     Some(v) => {
-                        let p = json_i64_opt(Some(v)).ok_or(NEEDS_HOST)?;
+                        let p = json_i64_opt(Some(v)).ok_or(REQUEST_FAILED)?;
                         if !(1..=65_535).contains(&p) {
-                            return Err(NEEDS_HOST);
+                            return Err(REQUEST_FAILED);
                         }
                         Some(p as u16)
                     }
                 };
                 (Some(checked.to_owned()), port)
             }
-            Some(_) => return Err(NEEDS_HOST),
+            Some(_) => return Err(REQUEST_FAILED),
         };
         known.push(KnownHostEntry {
             id: id.to_owned(),
@@ -1767,7 +1770,9 @@ mod tests {
 
         // Missing config file yields empty ok list without invoking ssh.
         let never_runner = MockSshRunner {
-            handler: |_: &str, _: &[String]| panic!("must not spawn ssh when config has no aliases"),
+            handler: |_: &str, _: &[String]| {
+                panic!("must not spawn ssh when config has no aliases")
+            },
         };
         assert_eq!(
             list_ssh_config_hosts(&env, &[], &never_runner, None),
@@ -1870,13 +1875,19 @@ mod tests {
             }]
         );
 
-        // Corrupt JSON fails closed to needs_host.
+        // Corrupt JSON fails closed with request_failed.
         fs::write(&hosts_file, "{bad").unwrap();
-        assert_eq!(read_known_hosts_for_profile(dir.path()), Err(NEEDS_HOST));
+        assert_eq!(
+            read_known_hosts_for_profile(dir.path()),
+            Err(REQUEST_FAILED)
+        );
 
-        // Future schema version fails closed to needs_host.
+        // Future schema version fails closed with unsupported_version.
         fs::write(&hosts_file, r#"{"version":2,"hosts":[]}"#).unwrap();
-        assert_eq!(read_known_hosts_for_profile(dir.path()), Err(NEEDS_HOST));
+        assert_eq!(
+            read_known_hosts_for_profile(dir.path()),
+            Err(UNSUPPORTED_VERSION)
+        );
 
         // Non-regular entry in place of remote dir fails closed to operation_restricted.
         let bad_profile = dir.path().join("bad-profile");
@@ -1912,7 +1923,7 @@ mod tests {
             "trustedKey": { "algorithm": "ssh-ed25519", "fingerprint": "SHA256:abc", "extra": true }
         });
         assert_eq!(
-            guard_ssh_host_action("probeDraft", bad_trusted.as_object().unwrap()),
+            validate_ssh_runtime_action("probeDraft", bad_trusted.as_object().unwrap()),
             Err(INVALID_REQUEST)
         );
 
@@ -1927,7 +1938,7 @@ mod tests {
             Err(INVALID_REQUEST)
         );
 
-        // Every valid live-hosts action delegates to needs_host without false rejection.
+        // Valid stateless live-hosts actions pass envelope validation and return unsupported_op.
         let live_host_actions = [
             json!({ "action": "list" }),
             json!({ "action": "refresh" }),
@@ -1982,8 +1993,8 @@ mod tests {
         for req in live_host_actions {
             assert_eq!(
                 handle_hosts_for_profile(dir.path(), &req),
-                Err(NEEDS_HOST),
-                "valid live-hosts action must delegate to needs_host: {req}"
+                Err(UNSUPPORTED_OP),
+                "valid stateless live-hosts action must return unsupported_op: {req}"
             );
         }
 

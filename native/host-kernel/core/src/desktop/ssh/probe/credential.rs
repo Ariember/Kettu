@@ -2,9 +2,11 @@
 //! alias in remote/hosts.json must never acquire a vault credential by name.
 use super::super::{
     keys,
-    vault::{self, NEEDS_HOST, REQUEST_FAILED, VaultDocument},
+    vault::{self, INVALID_REQUEST, OPERATION_RESTRICTED, REQUEST_FAILED, VaultDocument},
 };
 use super::*;
+
+const NOT_FOUND: &str = "not_found";
 
 pub(crate) struct Login {
     credential: Value,
@@ -14,12 +16,12 @@ pub(crate) struct Login {
 
 fn unique<'a>(items: &'a [Value], id: &str) -> Result<&'a Value, &'static str> {
     if id.trim().is_empty() {
-        return Err(NEEDS_HOST);
+        return Err(INVALID_REQUEST);
     }
     let mut matches = items.iter().filter(|row| row["id"] == id);
-    let item = matches.next().ok_or(NEEDS_HOST)?;
+    let item = matches.next().ok_or(NOT_FOUND)?;
     if matches.next().is_some() || item.as_object().is_none_or(is_deleted) {
-        return Err(NEEDS_HOST);
+        return Err(CONFLICT);
     }
     Ok(item)
 }
@@ -33,8 +35,10 @@ impl Login {
         windows: bool,
     ) -> Result<Self, &'static str> {
         let base = SshTestResult::base(server, None)?;
+        if unique(&doc.servers, &base.server_id)?.as_object() != Some(server) {
+            return Err(CONFLICT);
+        }
         if !doc.enabled
-            || unique(&doc.servers, &base.server_id)?.as_object() != Some(server)
             || !is_valid_ssh_host(&base.host)
             || base.host.contains('%')
             || !is_valid_ssh_username(&base.username)
@@ -47,14 +51,14 @@ impl Login {
                 .to_str()
                 .is_none_or(|s| s.contains(['%', '$', '"', '#']) || s.chars().any(char::is_control))
         {
-            return Err(NEEDS_HOST);
+            return Err(OPERATION_RESTRICTED);
         }
 
         if let Some(key) = server.get("hostKey").filter(|v| !v.is_null()) {
-            let algorithm = key["algorithm"].as_str().ok_or(NEEDS_HOST)?;
+            let algorithm = key["algorithm"].as_str().ok_or(INVALID_REQUEST)?;
             if !vault::is_valid_host_key_digest(
                 algorithm,
-                key["fingerprint"].as_str().ok_or(NEEDS_HOST)?,
+                key["fingerprint"].as_str().ok_or(INVALID_REQUEST)?,
             ) || !matches!(
                 algorithm,
                 "ssh-ed25519"
@@ -64,7 +68,7 @@ impl Login {
                     | "ecdsa-sha2-nistp521"
             ) || (!key["trustSource"].is_null() && key["trustSource"] != "vault")
             {
-                return Err(NEEDS_HOST);
+                return Err(OPERATION_RESTRICTED);
             }
         }
         let credential = unique(
@@ -72,11 +76,14 @@ impl Login {
             server
                 .get("credentialId")
                 .and_then(Value::as_str)
-                .ok_or(NEEDS_HOST)?,
+                .ok_or(OPERATION_RESTRICTED)?,
         )?;
-        let obj = credential.as_object().ok_or(NEEDS_HOST)?;
-        if !vault::is_valid_stored_credential(obj) || vault::credential_may_store_secret(obj) {
-            return Err(NEEDS_HOST);
+        let obj = credential.as_object().ok_or(INVALID_REQUEST)?;
+        if !vault::is_valid_stored_credential(obj) {
+            return Err(INVALID_REQUEST);
+        }
+        if vault::credential_may_store_secret(obj) {
+            return Err(OPERATION_RESTRICTED);
         }
         let mut login = Self {
             credential: credential.clone(),
@@ -85,21 +92,21 @@ impl Login {
         };
         match credential["authType"].as_str() {
             Some("key_file") => {
-                let file = credential["keyFilePath"].as_str().ok_or(NEEDS_HOST)?;
+                let file = credential["keyFilePath"].as_str().ok_or(INVALID_REQUEST)?;
                 let selected = keys::selected_key_path(file, home, windows)?;
                 if selected.contains(['%', '$'])
                     || keys::inspect_selected_key_file(file, home, windows)?.encrypted
                 {
-                    return Err(NEEDS_HOST);
+                    return Err(OPERATION_RESTRICTED);
                 }
                 let identity = keys::derive_openssh_key_file_public_info(Path::new(&selected))
-                    .ok_or(NEEDS_HOST)?;
+                    .ok_or(INVALID_REQUEST)?;
                 if (!credential["keyFingerprint"].is_null()
                     && credential["keyFingerprint"] != identity.fingerprint)
                     || (!credential["keyAlgorithm"].is_null()
                         && credential["keyAlgorithm"] != identity.algorithm)
                 {
-                    return Err(NEEDS_HOST);
+                    return Err(CONFLICT);
                 }
                 login.identity_file = Some((selected, identity));
             }
@@ -109,13 +116,15 @@ impl Login {
             {
                 if let Some(filter) = credential["agentPublicKey"].as_str() {
                     let parsed = keys::parse_ssh_public_key_filter(filter)?;
-                    if parsed.algorithm.is_none()
-                        || (!credential["keyFingerprint"].is_null()
-                            && credential["keyFingerprint"] != parsed.fingerprint)
+                    if parsed.algorithm.is_none() {
+                        return Err(INVALID_REQUEST);
+                    }
+                    if (!credential["keyFingerprint"].is_null()
+                        && credential["keyFingerprint"] != parsed.fingerprint)
                         || (!credential["keyAlgorithm"].is_null()
                             && credential["keyAlgorithm"].as_str() != parsed.algorithm.as_deref())
                     {
-                        return Err(NEEDS_HOST);
+                        return Err(CONFLICT);
                     }
                     login.public_key = Some(
                         parsed
@@ -128,10 +137,10 @@ impl Login {
                 } else if !credential["keyFingerprint"].is_null()
                     || !credential["keyAlgorithm"].is_null()
                 {
-                    return Err(NEEDS_HOST);
+                    return Err(CONFLICT);
                 }
             }
-            _ => return Err(NEEDS_HOST),
+            _ => return Err(OPERATION_RESTRICTED),
         }
         Ok(login)
     }
