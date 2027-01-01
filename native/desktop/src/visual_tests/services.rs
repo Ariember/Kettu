@@ -154,10 +154,6 @@ pub(super) async fn exercise(
                     }
                     ("options","list") => app.receive_options(id,token,Ok(session::options()),window,cx),
                     ("options","draft"|"setDraft") => app.receive_options(id,token,Ok(session::draft_options(&data)),window,cx),
-                    ("settings", "themeState" | "themeAssets") => {
-                        let reply = crate::settings::themes::visual::response(&data);
-                        app.receive_settings(id, token, Ok(reply), window, cx);
-                    }
                     ("settings","sessionBrowser") => {
                         let reply = match data["command"].as_str() {
                             Some("overview") => json!({"action":"sessionBrowser","command":"overview",

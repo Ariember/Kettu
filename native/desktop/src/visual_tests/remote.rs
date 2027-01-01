@@ -13,13 +13,7 @@ use crate::{
 };
 use gpui::{AsyncWindowContext, Entity, EntityInputHandler, Result};
 use serde_json::{Value, json};
-use std::{
-    path::Path,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-};
+use std::path::Path;
 
 const FIXTURE_PROVIDER_ID: &str = "relay-gateway";
 
@@ -67,10 +61,6 @@ pub(super) async fn exercise(
                         };
                         let action = data["action"].as_str().unwrap_or("");
                         match (service, action) {
-                            ("settings", "themeState" | "themeAssets") => {
-                                let reply = crate::settings::themes::visual::response(&data);
-                                app.receive_settings(id, token, Ok(reply), window, cx);
-                            }
                             ("settings", "get" | "patch") => {
                                 let saved = crate::settings_live::capture(&app.settings);
                                 app.receive_settings(id, token, Ok(saved), window, cx);
