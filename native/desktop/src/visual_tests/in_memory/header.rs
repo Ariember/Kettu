@@ -36,7 +36,7 @@ fn click(h: &mut Harness, name: &str) {
     h.draw();
 }
 
-fn family(h: &mut Harness) -> (Receiver<CommandLine>, usize, usize) {
+fn open_family(h: &mut Harness) -> (Receiver<CommandLine>, usize, usize) {
     let (host, commands) = Host::fixture();
     let (root, child) = h.update(|app, window, cx| {
         app.demo = false;
@@ -62,6 +62,11 @@ fn family(h: &mut Harness) -> (Receiver<CommandLine>, usize, usize) {
         app.open_session(root,window,cx);
         (root,child)
     });
+    (commands, root, child)
+}
+
+fn family(h: &mut Harness) -> (Receiver<CommandLine>, usize, usize) {
+    let (commands, root, child) = open_family(h);
     let epoch = open_epoch(&commands, root);
     show_thread(
         h,
@@ -107,6 +112,89 @@ fn completed_subagents_leave_no_strip_above_the_composer() {
             h.draw();
         }
     }
+}
+
+#[test]
+fn provider_session_can_return_to_the_default_from_the_model_picker() {
+    let mut h = Harness::new(true, false, 960., 760., vec![]);
+    let (commands, root, _) = open_family(&mut h);
+    let token = std::iter::from_fn(|| commands.try_recv().ok())
+        .find_map(|line| match line.request {
+            Request::Service {
+                service: "sessions",
+                token,
+                data,
+            } if line.id == root && data["action"] == "readControlState" => Some(token),
+            _ => None,
+        })
+        .expect("opening a session reads its controls");
+    h.update(|app, window, cx| {
+        assert!(app.session_controls.is_busy(root));
+        app.fixture_update(
+            json!({
+                "op":"service","service":"sessions","id":root,"token":token,
+                "data":{"action":"readControlState","state":{"handle":"handle-root",
+                        "provider":{"providerId":"relay","model":"vendor/model"}}}
+            }),
+            window,
+            cx,
+        );
+        assert!(!app.session_controls.is_busy(root));
+        assert!(app.render_session_controls(root, 960., cx).is_none());
+    });
+    let epoch = open_epoch(&commands, root);
+    show_thread(
+        &mut h,
+        root,
+        epoch,
+        json!([{"kind":"user","text":"Test"}]),
+        false,
+    );
+    click(&mut h, "composer-model-btn");
+    click(&mut h, "sc-clear-provider");
+    let reset = std::iter::from_fn(|| commands.try_recv().ok())
+        .find_map(|line| match line.request {
+            Request::Service {
+                service: "sessions",
+                data,
+                ..
+            } if line.id == root && data["action"] == "setProvider" => Some(data),
+            _ => None,
+        })
+        .expect("reset the active session's provider");
+    assert_eq!(
+        reset,
+        json!({
+            "action":"setProvider","handle":"handle-root","provider":null,"sameProtocol":true
+        })
+    );
+}
+
+#[test]
+fn provider_session_omits_unsupported_reset_on_the_native_host() {
+    let mut h = Harness::new(false, true, 680., 640., vec![]);
+    let (fixture, _, mut dispatch) = Host::native_fixture(false, true);
+    h.update(|app, window, cx| {
+        app.demo = false;
+        app.host = Some(fixture);
+        app.live = Some(Default::default());
+        app.page = crate::Page::Chat;
+        dispatch(app, window, cx);
+        let id = app.session_index_by_key("active-example").unwrap();
+        let handle = app.sessions[id].live.live_handle().unwrap();
+        app.fixture_update(
+            json!({
+                "op":"service","service":"sessions","id":0,"token":0,
+                "data":{"event":"controlPatch","handle":handle,
+                        "provider":{"providerId":"relay","model":"vendor/model"}}
+            }),
+            window,
+            cx,
+        );
+        assert!(app.native_host());
+        assert!(app.session_controls.row(id).unwrap().provider.is_some());
+        assert!(app.provider_reset_button(id, cx).is_none());
+    });
 }
 
 #[test]

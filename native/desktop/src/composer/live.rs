@@ -113,7 +113,7 @@ impl Workbench {
         } else if row.is_draft() {
             t.tr("Choose agent", "选择智能体")
         } else {
-            row.host_info.model.as_deref().unwrap_or(name)
+            model::session_model(row, agent).0.unwrap_or(name)
         };
         (row.agent, name.to_owned(), model.to_owned())
     }

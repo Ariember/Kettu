@@ -3,7 +3,7 @@ use super::model::{
     BodyView, DotTone, FlyoutLayout, FlyoutSide, HeaderTagTone, HeaderView, ModelRating,
     OptionsView, PickerContext, PickerLayout, PickerSide, RailItem, RectF, SessionSnapshot,
     SpeedTone, StateCard, StateCardAction, build_header, build_rail, classify_body,
-    draft_display_name, draft_model_label, model_mark, model_rating, partition_models,
+    draft_model_label, model_display_name, model_mark, model_rating, partition_models,
     plan_header_meta, show_model_filter, speed_badge_tone, split_qualifier,
 };
 use crate::composer::model_line;
@@ -961,7 +961,7 @@ impl Workbench {
         };
 
         let settings = self.render_settings_section(id, snap, body, token, layout, cx);
-        let footer = self.render_picker_footer(snap, body, lit_name, layout);
+        let footer = self.render_picker_footer(snap, body, lit_name, layout, cx);
 
         let right = col()
             .flex_1()
@@ -1308,7 +1308,7 @@ impl Workbench {
                 let lit = lit_index == Some(index);
                 let origin = choice.origin.as_ref();
                 let (short_title, qualifier) = if origin.is_some() {
-                    let (title, detail) = split_qualifier(draft_display_name(choice));
+                    let (title, detail) = split_qualifier(model_display_name(choice));
                     (title, detail.map(str::to_owned))
                 } else {
                     draft_model_label(choice)
@@ -1698,7 +1698,7 @@ impl Workbench {
                     let mark_name = model_mark(&choice.id, &choice.name, agent_id);
                     let display = model_line::label(
                         &self.settings.model_line,
-                        draft_display_name(choice),
+                        model_display_name(choice),
                         choice.origin.as_ref(),
                     );
                     let tip = model_tooltip(
@@ -2614,6 +2614,7 @@ impl Workbench {
         body: &BodyView<'_>,
         lit_name: Option<String>,
         layout: PickerLayout,
+        cx: &mut Context<Self>,
     ) -> Div {
         let t = self.theme;
         let caption: String = match self.composer.model_picker.hint {
@@ -2658,6 +2659,7 @@ impl Workbench {
         };
 
         let caption = SharedString::from(caption);
+        let reset = self.provider_reset_button(self.active, cx);
         row()
             .h(px(34.))
             .flex_shrink_0()
@@ -2681,7 +2683,7 @@ impl Workbench {
                 220,
                 t,
             ))
-            .when(!layout.compact, |d| {
+            .when(reset.is_none() && !layout.compact, |d| {
                 d.child(
                     row()
                         .flex_shrink_0()
@@ -2689,6 +2691,9 @@ impl Workbench {
                         .child(kbd_cap(t, "↑↓", false))
                         .child(kbd_cap(t, "↵", true)),
                 )
+            })
+            .when_some(reset, |d, button| {
+                d.child(crate::ui::test_target(row(), "sc-clear-provider").child(button))
             })
     }
 }

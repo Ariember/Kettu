@@ -95,9 +95,15 @@ pub(crate) struct Menu {
     pub groups: Vec<Group>,
 }
 
+// A stored session may have only the routing ID as its model name.
+pub(crate) fn provider_model_path(name: &str) -> Option<&str> {
+    let (provider, model) = name.strip_prefix("kettu-provider:")?.split_once('/')?;
+    (!provider.is_empty() && !model.trim().is_empty()).then_some(model)
+}
+
 impl Menu {
     fn parse(data: Value, draft: bool) -> Result<Self, String> {
-        let menu: Self = serde_json::from_value(data).map_err(|_| "unsupported_version")?;
+        let mut menu: Self = serde_json::from_value(data).map_err(|_| "unsupported_version")?;
         if (!menu.groups.is_empty() && menu.revision.is_empty())
             || menu.revision.len() > 64
             || menu.groups.iter().enumerate().any(|(i, group)| {
@@ -117,6 +123,13 @@ impl Menu {
             })
         {
             return Err("unsupported_version".into());
+        }
+        if let Some(models) = menu.groups.iter_mut().find(|g| g.kind == Kind::Model) {
+            for choice in &mut models.choices {
+                if let Some(path) = provider_model_path(&choice.name) {
+                    choice.name = path.to_owned();
+                }
+            }
         }
         Ok(menu)
     }
@@ -714,6 +727,18 @@ mod tests {
             ModeLook::from_mode_id("agent-full-access", false),
             ModeLook::Full
         );
+    }
+
+    #[test]
+    fn provider_session_menu_keeps_the_model_path_when_only_ids_are_cached() {
+        let mut data = choices("model");
+        data["groups"][0]["choices"][0]["name"] = json!("kettu-provider:relay/vendor/model");
+        data["groups"][0]["choices"][1]["name"] = json!("local/custom");
+        let menu = Menu::parse(data, false).unwrap();
+        let models = &menu.groups[0].choices;
+        assert_eq!(models[0].name, "vendor/model");
+        assert!(models[0].selected);
+        assert_eq!(models[1].name, "local/custom");
     }
 
     #[test]

@@ -1110,6 +1110,90 @@ fn native_startup_shows_draft_effort_before_opening_the_model_picker() {
 }
 
 #[test]
+fn provider_session_shows_only_pending_switches_and_references_above_the_composer() {
+    use crate::session_controls::{PendingProvider, ReferenceItem, SessionProvider};
+    use serde_json::json;
+
+    for (zh, dark, width, height) in CASES {
+        let mut h = Harness::new(zh, dark, width, height, vec![Message::User("Test".into())]);
+        let requests = connect_session_fixture(&mut h);
+        h.update(|app, window, cx| {
+            let id = "kettu-provider:relay/codex/gpt-6.3-astra";
+            app.sessions[0].live.agent_id = "claude-code".into();
+            app.sessions[0].host_info.model = Some(id.into());
+            app.fixture_update(
+                json!({"op":"agents","agents":[{
+                    "id":"claude-code","name":"Claude Code","state":"available","modes":[],
+                    "models":[{"id":id,"name":"GPT-6.3 Astra","origin":{
+                        "source":"Relay","upstream":"codex/gpt-6.3-astra"
+                    }}]
+                }]}),
+                window,
+                cx,
+            );
+            let ctrl = app.session_controls.rows.entry(0).or_default();
+            ctrl.provider = Some(SessionProvider {
+                provider_id: "relay".into(),
+                model: "codex/gpt-6.3-astra".into(),
+                protocol: None,
+            });
+            ctrl.pending_provider = Some(PendingProvider {
+                provider: None,
+                same_protocol: true,
+            });
+            assert!(app.render_session_controls(0, width, cx).is_some());
+            let ctrl = app.session_controls.rows.get_mut(&0).unwrap();
+            ctrl.pending_provider = None;
+            ctrl.references.push(ReferenceItem {
+                label: "Example".into(),
+                url: "https://example.com".into(),
+            });
+            assert!(app.render_session_controls(0, width, cx).is_some());
+            app.session_controls
+                .rows
+                .get_mut(&0)
+                .unwrap()
+                .references
+                .clear();
+            assert!(app.render_session_controls(0, width, cx).is_none());
+            assert_eq!(app.session_agent_model(0).2, "GPT-6.3 Astra");
+            cx.notify();
+        });
+        h.draw();
+        let click = |h: &mut Harness, target| {
+            let center = bounds(target).unwrap().center();
+            h.window.simulate_mouse_move(center);
+            h.window.simulate_click(center, MouseButton::Left);
+            h.draw();
+        };
+        click(&mut h, "composer-model-btn");
+        let (token, list) = next_option_request(&requests);
+        assert_eq!(list["action"], "list");
+        h.update(|app, window, cx| {
+            app.receive_options(
+                0,
+                token,
+                Ok(json!({"revision":"live","groups":[
+                    {"kind":"model","disabled":false,"choices":[
+                        {"name":"GPT-6.3 Astra","selected":true,"pending":false},
+                        {"name":"Sonnet","selected":false,"pending":false}
+                    ]}
+                ]})),
+                window,
+                cx,
+            );
+        });
+        h.draw();
+        click(&mut h, "picker-second");
+        let (_, pick) = next_option_request(&requests);
+        assert_eq!(
+            pick,
+            json!({"action":"set","epoch":list["epoch"],"revision":"live","kind":"model","index":1})
+        );
+    }
+}
+
+#[test]
 fn running_model_picker_sends_the_clicked_effort_for_the_open_session() {
     use serde_json::json;
 

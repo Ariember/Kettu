@@ -2,7 +2,7 @@
 //! restart banner + conditional confirmation dialog, skipped project config
 //! banner, MCP apply banner, Gemini folder trust banner, pending project hooks
 //! card, scheduled continuation notice, dismissible notices, reference pills,
-//! and provider override indicator.
+//! and pending provider switches.
 use gpui::{Context, Div, FontWeight, MouseButton, Stateful, div, prelude::*, px};
 
 use super::{
@@ -780,9 +780,7 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> Option<Div> {
         let t = self.theme;
-        let has_provider = ctrl.provider.is_some() || ctrl.pending_provider.is_some();
-        let has_refs = !ctrl.references.is_empty();
-        if !has_provider && !has_refs {
+        if ctrl.pending_provider.is_none() && ctrl.references.is_empty() {
             return None;
         }
         let mut chips = row().flex_wrap().gap(px(6.)).min_w_0();
@@ -837,31 +835,6 @@ impl Workbench {
                         }),
                     ),
             );
-        } else if let Some(provider) = ctrl.provider.as_ref() {
-            let label = format!("{} · {}", provider.provider_id, provider.model);
-            chips = chips.child(
-                row()
-                    .gap(px(6.))
-                    .px(px(8.))
-                    .py(px(3.))
-                    .rounded(px(6.))
-                    .bg(t.c("bg-subtle"))
-                    .border_1()
-                    .border_color(t.c("border-subtle"))
-                    .text_size(px(11.5))
-                    .text_color(t.c("shell-muted"))
-                    .child(label)
-                    .child(
-                        close_icon_button(("sc-clear-provider", id), interactive, t).when(
-                            interactive,
-                            |b| {
-                                b.on_click(cx.listener(move |this, _, _, cx| {
-                                    this.set_session_provider(id, None, true, cx);
-                                }))
-                            },
-                        ),
-                    ),
-            );
         }
 
         for (idx, item) in ctrl.references.iter().enumerate() {
@@ -872,6 +845,42 @@ impl Workbench {
             div()
                 .w_full()
                 .child(banner_frame(("sc-meta-strip", id), false, t).child(chips)),
+        )
+    }
+
+    pub(crate) fn provider_reset_button(
+        &self,
+        id: usize,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        let ctrl = self.session_controls.row(id)?;
+        // The native broker can read the binding but does not implement setProvider.
+        if self.native_host()
+            || ctrl.provider.is_none()
+            || ctrl.pending_provider.is_some()
+            || self.sessions[id].live.live_handle() != Some(&ctrl.handle)
+        {
+            return None;
+        }
+        let enabled = self.services_ready() && !self.session_controls.is_busy(id);
+        let t = self.theme;
+        let label = t.tr("Use default provider", "使用默认服务商");
+        Some(
+            ghost_button(("sc-clear-provider", id), label, enabled, t)
+                .flex_shrink_0()
+                .role(gpui::Role::Button)
+                .aria_label(label)
+                .when(enabled, |b| {
+                    b.focusable()
+                        .tab_stop(true)
+                        .focus_visible(|s| s.border_color(t.c("focus-ring-color")))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if this.active == id && this.set_session_provider(id, None, true, cx) {
+                                this.composer.open_menu = None;
+                                this.composer.focus(window, cx);
+                            }
+                        }))
+                }),
         )
     }
 

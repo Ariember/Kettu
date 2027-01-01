@@ -1,7 +1,7 @@
 //! Pure presentation models and responsive layout math for the live agent/model picker.
 use crate::{
     host::live::{
-        Agent, Availability, Choice, Live, label, mark,
+        Agent, Availability, Choice, Live, ModelOrigin, label, mark,
         options::{self, Group, Item, Kind, Phase},
     },
     session::{Session, UsagePlan},
@@ -241,13 +241,13 @@ pub(in crate::composer) fn partition_models(
     (main, more)
 }
 
-pub(super) fn draft_display_name(choice: &Choice) -> &str {
+pub(super) fn model_display_name(choice: &Choice) -> &str {
     if choice.id.starts_with("kettu-provider:")
         && let Some((_, display)) = choice.name.split_once(" · ")
     {
         return display;
     }
-    &choice.name
+    options::provider_model_path(&choice.name).unwrap_or(&choice.name)
 }
 
 /// Provider entries use the workflow catalog's "provider · display name" label.
@@ -598,11 +598,45 @@ pub(super) struct SessionSnapshot<'a> {
     pub checking: bool,
     pub slot_error: Option<&'a str>,
     pub host_model: Option<&'a str>,
+    host_origin: Option<&'a ModelOrigin>,
     pub host_effort: Option<&'a str>,
     pub live_agents: Option<&'a [Agent]>,
     pub live_error: Option<&'a str>,
     pub live_reason: Option<&'a str>,
     pub options: OptionsView<'a>,
+}
+
+pub(super) fn session_model<'a>(
+    session: &'a Session,
+    agent: Option<&'a Agent>,
+) -> (Option<&'a str>, Option<&'a ModelOrigin>) {
+    let host = session
+        .host_info
+        .model
+        .as_deref()
+        .filter(|s| !s.trim().is_empty());
+    let selected = OptionsView::from_state(session.option_state())
+        .group(Kind::Model)
+        .and_then(selected_or_pending_choice);
+    if let Some(id) = host
+        && let Some(path) = options::provider_model_path(id)
+    {
+        // A model path can belong to several providers. Match the full ID before
+        // falling back to the path while the agent catalog is still loading.
+        if let Some(choice) = agent.and_then(|a| a.models.iter().find(|m| m.id == id)) {
+            return (Some(model_display_name(choice)), choice.origin.as_ref());
+        }
+        if let Some(item) = selected
+            && item.origin.as_ref().is_some_and(|o| o.upstream == path)
+        {
+            return (Some(&item.name), item.origin.as_ref());
+        }
+        return (Some(path), None);
+    }
+    (
+        host.or_else(|| selected.map(|m| m.name.as_str())),
+        selected.and_then(|m| m.origin.as_ref()),
+    )
 }
 
 impl<'a> SessionSnapshot<'a> {
@@ -611,6 +645,8 @@ impl<'a> SessionSnapshot<'a> {
         live: &'a Live,
         live_reason: Option<&'a str>,
     ) -> Self {
+        let agent = live.agents().iter().find(|a| a.id == session.live.agent_id);
+        let (host_model, host_origin) = session_model(session, agent);
         Self {
             is_draft: session.is_draft(),
             running: session.running,
@@ -619,11 +655,8 @@ impl<'a> SessionSnapshot<'a> {
             checked: session.live.checked.as_deref(),
             checking: session.live.checking.is_some(),
             slot_error: session.live.error.as_deref(),
-            host_model: session
-                .host_info
-                .model
-                .as_deref()
-                .filter(|s| !s.trim().is_empty()),
+            host_model,
+            host_origin,
             host_effort: session
                 .host_info
                 .effort
@@ -656,7 +689,7 @@ impl<'a> SessionSnapshot<'a> {
         None
     }
 
-    pub(super) fn active_origin(&self) -> Option<&'a crate::host::live::ModelOrigin> {
+    pub(super) fn active_origin(&self) -> Option<&'a ModelOrigin> {
         if self.is_draft {
             let checked = self.checked?;
             let current = checked.model.as_ref()?;
@@ -667,9 +700,7 @@ impl<'a> SessionSnapshot<'a> {
                 .origin
                 .as_ref();
         }
-        selected_or_pending_choice(self.options.group(Kind::Model)?)?
-            .origin
-            .as_ref()
+        self.host_origin
     }
 
     pub(super) fn active_effort(&self) -> Option<&'a str> {
@@ -1508,7 +1539,7 @@ pub(super) fn build_trigger(snap: &SessionSnapshot<'_>, width: f32, t: Theme) ->
             .iter()
             .find(|choice| Some(&choice.id) == checked.model.as_ref());
         let label = selected
-            .map(draft_display_name)
+            .map(model_display_name)
             .unwrap_or_else(|| {
                 if checked.models.is_empty() {
                     checked.name.as_str()
@@ -1608,12 +1639,48 @@ mod tests {
             checking: false,
             slot_error: None,
             host_model: None,
+            host_origin: None,
             host_effort: None,
             live_agents: agents,
             live_error: None,
             live_reason: None,
             options: OptionsView::Missing,
         }
+    }
+
+    #[test]
+    fn provider_session_trigger_uses_the_current_agents_catalog_before_opening() {
+        let id = "kettu-provider:127-0-0-1-3425/codex/gpt-6.3-astra";
+        let mut session = Session::new(String::new(), "Test", "ClaudeMark", vec![]);
+        session.live.bind_test_hierarchy("session", None, false);
+        session.live.agent_id = "claude-code".into();
+        session.host_info.model = Some(id.into());
+        let mut live = Live::default();
+        let snap = SessionSnapshot::from_live(&session, &live, None);
+        assert_eq!(
+            build_trigger(&snap, 420., theme(true)).label,
+            "codex/gpt-6.3-astra"
+        );
+
+        live.agents = Some(
+            serde_json::from_value(serde_json::json!([
+                {"id":"codex","name":"Codex","state":"available","modes":[],
+                 "models":[{"id":id,"name":"Another agent"}]},
+                {"id":"claude-code","name":"Claude Code","state":"available","modes":[],
+                 "models":[
+                     {"id":"kettu-provider:other/codex/gpt-6.3-astra","name":"Another provider"},
+                     {"id":id,"name":"GPT-6.3 Astra",
+                      "origin":{"source":"Relay","upstream":"codex/gpt-6.3-astra"}}
+                 ]}
+            ]))
+            .unwrap(),
+        );
+        let snap = SessionSnapshot::from_live(&session, &live, None);
+        let trigger = build_trigger(&snap, 420., theme(false));
+        assert_eq!(trigger.label, "GPT-6.3 Astra");
+        assert_eq!(trigger.mark, Some("CodexMark"));
+        assert_eq!(snap.active_origin().unwrap().source, "Relay");
+        assert_eq!(session.host_info.model.as_deref(), Some(id));
     }
 
     #[test]

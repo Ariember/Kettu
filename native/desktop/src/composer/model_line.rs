@@ -33,14 +33,15 @@ fn stripped<'a>(name: &'a str, origin: Option<&ModelOrigin>) -> &'a str {
 }
 
 pub(super) fn whole(name: &str, effort: Option<&str>, origin: Option<&ModelOrigin>) -> String {
-    let mut text = stripped(name, origin).to_owned();
+    let name = stripped(name, origin);
+    let mut text = name.to_owned();
     if let Some(effort) = effort.filter(|level| !level.is_empty()) {
         text.push(' ');
         text.push_str(effort);
     }
     if let Some(origin) = origin {
         for word in [&origin.source, &origin.upstream] {
-            if !word.is_empty() {
+            if !word.is_empty() && word != name {
                 text.push_str(" · ");
                 text.push_str(word);
             }
@@ -55,14 +56,20 @@ fn words(
     effort: Option<&str>,
     origin: Option<&ModelOrigin>,
 ) -> Vec<(Part, String)> {
+    let name = stripped(name, origin);
     line.shown_parts()
         .filter_map(|part| {
             let text = match part {
-                Part::Model => stripped(name, origin).to_owned(),
+                Part::Model => name.to_owned(),
                 Part::Effort => effort?.to_owned(),
                 Part::Source => {
                     let origin = origin?;
-                    line.source_text(&origin.source, &origin.upstream)
+                    let upstream = if origin.upstream == name {
+                        ""
+                    } else {
+                        &origin.upstream
+                    };
+                    line.source_text(&origin.source, upstream)
                 }
             };
             (!text.is_empty()).then_some((part, text))
@@ -131,6 +138,23 @@ impl Trigger<'_> {
 mod tests {
     use super::*;
     use crate::settings::ModelLineSource;
+
+    #[test]
+    fn provider_session_without_an_alias_shows_the_model_path_once() {
+        let origin = ModelOrigin {
+            source: "Relay".into(),
+            upstream: "codex/astra".into(),
+        };
+        let name = origin.upstream.as_str();
+        let mut line = ModelLine::default();
+        assert_eq!(label(&line, name, Some(&origin)), "codex/astra · Relay");
+        line.source = ModelLineSource::Full;
+        assert_eq!(label(&line, name, Some(&origin)), "codex/astra · Relay");
+        assert_eq!(
+            whole(name, Some("High"), Some(&origin)),
+            "codex/astra High · Relay"
+        );
+    }
 
     #[test]
     fn provider_labels_follow_order_and_visibility_but_hover_keeps_both_names() {
