@@ -60,7 +60,7 @@ Oinas 桌面版的开发进度和后续计划。部分功能沿用上游 Kettu�
 
 - [x] 在回合运行时展示思考量估算和实测生成速度。思考量估算不计入计费用量。
 - [x] 使用深浅两套主题预览图表页面，支持按页批注/跳转并将所选页面导出为 SVG 或 Mermaid。
-- [x] 完成会话提醒、移动项目、机器人分组、交互式工作流提问、Diff 面板左右分栏与上下处改动步进、Windows 默认系统字体（`Segoe UI`，可切回 `Inter`）、Git 快捷键组与新同步 Windows 设置项（`close-window`、`effort-translated`、`toolbar-pin`、`notifications.subSessions`、`remoteDesktop.shareClipboard`）的原生操作入口。
+- [x] 完成会话提醒、移动项目、机器人分组、交互式工作流提问、Diff 面板左右分栏与上下处改动步进、Windows 默认系统字体（`Segoe UI`，可切回 `Inter`）、Git 快捷键组与新同步 Windows 设置项（`close-window`、`effort-translated`、`toolbar-pin`、`notifications.subSessions`）的原生操作入口。
 
 **桌面集成**
 
@@ -72,7 +72,7 @@ Oinas 桌面版的开发进度和后续计划。部分功能沿用上游 Kettu�
 
 - [ ] 扩展市场。技能、MCP 和工作流的安装状态与管理入口、远端目录设置和登录发布仍需实机确认。不适配市场主题和 Bot 头像包。
 - [ ] Bot。早期跑过本地渠道配置、记忆、项目和重启流程。逐项目授权、只读限制、两台电脑上同名 Bot 的 `@` 转交、附件传输、失败清理、断线重连和真实渠道双向收发仍需实机确认。
-- [ ] 其他服务。云账号登录与同步、SSH 和中继工作区、设备串流与控制、桌面共享、睡眠唤醒、作品导出、Git 子仓库、MCP、工作流和定时任务需在最终版本对接真实环境确认。
+- [ ] 其他服务。云账号登录与同步、SSH 和中继工作区、设备串流与控制、睡眠唤醒、作品导出、Git 子仓库、MCP、工作流和定时任务需在最终版本对接真实环境确认。
 - [x] Windows 自动化构建与测试状态。Windows 端已通过 Rust（`native/host-kernel`、`native/desktop` 的 `fmt`/`clippy`/`test`/`build`）、TypeScript（`lint`、`format:check`、`typecheck`、`test:unit`、`test:integration`、`build:services`）及 GPUI 桌面预览回归套件（`preview/verify.mjs` 含提醒、项目迁移、Bot 分组、工作流问答与图表）。视觉矩阵与 NSIS 安装包打包留待发布前验证。
 
 ## 以后

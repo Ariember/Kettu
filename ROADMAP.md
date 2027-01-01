@@ -60,7 +60,7 @@ The host includes session reminders, project folder changes, bot groups, workflo
 
 - [x] Show thinking estimates and measured generation speed while a turn runs. Keep estimates out of billed usage.
 - [x] Preview diagram pages in both themes, support page-scoped comments/jumps and export the selected page to SVG or Mermaid.
-- [x] Complete the native controls for reminders, moving projects, bot groups, interactive workflow questions, side-by-side Diff preview with change stepping, Windows system UI font default (`Segoe UI`, with `Inter` selectable), Git shortcut customization, and synced Windows settings (`close-window`, `effort-translated`, `toolbar-pin`, `notifications.subSessions`, `remoteDesktop.shareClipboard`).
+- [x] Complete the native controls for reminders, moving projects, bot groups, interactive workflow questions, side-by-side Diff preview with change stepping, Windows system UI font default (`Segoe UI`, with `Inter` selectable), Git shortcut customization, and synced Windows settings (`close-window`, `effort-translated`, `toolbar-pin`, `notifications.subSessions`).
 
 **Desktop integration**
 
@@ -72,7 +72,7 @@ The host includes session reminders, project folder changes, bot groups, workflo
 
 - [ ] Marketplace. Confirm final installed-state and management links for skills, MCP servers and workflows, remote catalog settings and signed-in publishing. Marketplace themes and Bot avatar packs are out of scope.
 - [ ] Bots. Local channel setup, memory, projects and restart were exercised earlier. Confirm project-by-project grants and read-level selection, cross-host same-name `@` targets, attachment transfer, failed-transfer cleanup, reconnects and real channel delivery.
-- [ ] Other services. Confirm cloud login and sync, SSH and relay workspaces, device streaming and control, desktop sharing, sleep and resume, artifact export, Git sub-repositories, MCP, workflows and routines against live endpoints on the final build.
+- [ ] Other services. Confirm cloud login and sync, SSH and relay workspaces, device streaming and control, sleep and resume, artifact export, Git sub-repositories, MCP, workflows and routines against live endpoints on the final build.
 - [x] Automated Windows build & test status. Windows CI checks pass across Rust (`native/host-kernel`, `native/desktop` `fmt`/`clippy`/`test`/`build`), TypeScript (`lint`, `format:check`, `typecheck`, `test:unit`, `test:integration`, `build:services`) and the GPUI desktop preview verification suites (`preview/verify.mjs` plus reminders, folder changes, bot groups, workflow questions and diagrams). Visual matrix and NSIS installer packaging checks remain for release verification.
 
 ## Later

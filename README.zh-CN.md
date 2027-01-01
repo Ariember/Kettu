@@ -61,8 +61,8 @@ _说明：上述数据仅衡量本地界面与服务启动表现，不包含模�
 
 - **多 Agent 并排工作台**：直接复用本机已登录的 Agent CLI 与自定义模型服务商；支持多分屏、自动 Git Worktree 隔离、跨 Agent 交接、分叉（Fork）、回退撤销、旁路提问（`/btw`）与运行中插话。
 - **内联审批与结构化交互**：改动前审阅语法高亮 Diff、工具操作、多步提问、URL 授权卡片与声明式 GenUI 卡片。本机 `--live` 会话支持按需在隔离的离线 WebView 中打开 HTML GenUI 卡片。
-- **一体化项目与会话面板**：多标签 **Files** 编辑器、**Git** 状态/Diff/PR 创建、每会话 **Terminal**（侧边栏或底部停靠）、**Overview**、**Tasks**、**Board**、**Swarm**、**Artifacts** 与 **Deck**、**Routines**、**Workflows**、**Marketplace**（Skills、MCP 服务器、工作流）、**Bots**、本地 **Devices**、**Usage**、主题管理与 **Settings**。
-- **本地优先与显式远程连接**：本机与局域网功能无需账号即可使用；连接远程主机、远程文件浏览、远程桌面查看/共享以及入站移动配对默认关闭，仅在用户主动确认后启用。
+- **一体化项目与会话面板**：多标签 **Files** 编辑器、**Git** 状态/Diff/PR 创建、每会话 **Terminal**（侧边栏或底部停靠）、**Overview**、**Tasks**、**Board**、**Swarm**、**Artifacts** 与 **Deck**、**Routines**、**Workflows**、**Marketplace**（Skills、MCP 服务器、工作流）、**Bots**、本地 **Devices**、**Usage** 与 **Settings**。
+- **本地优先与显式远程连接**：本机与局域网功能无需账号即可使用；连接远程主机、远程文件浏览以及入站移动配对默认关闭，仅在用户主动确认后启用。
 
 ### 与上游版本的主要差异
 

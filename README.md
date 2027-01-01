@@ -61,8 +61,8 @@ _Benchmarks measure local UI and service startup only (excluding model inference
 
 - **Multi-agent workbench**: Run local coding agents side by side across split panes with automatic Git worktrees, context hand-offs, forks, rewind/undo, side questions (`/btw`), and mid-turn steering.
 - **Inline approvals & structured cards**: Review syntax-highlighted diffs, tool actions, multi-step questions, URL authorization cards, and declarative GenUI inline. In local `--live` sessions, open HTML GenUI cards on demand in an isolated offline WebView.
-- **Integrated project & session panels**: Multi-tab **Files** editor, **Git** status/diffs/PR creation, per-session **Terminal** (side panel or bottom dock), **Overview**, **Tasks**, **Board**, **Swarm**, **Artifacts** & **Deck**, **Routines**, **Workflows**, **Marketplace** (skills, MCP servers, workflows), **Bots**, local **Devices**, **Usage**, **Themes**, and **Settings**.
-- **Local-first & explicit remote access**: Everything on your own machine and LAN works without an account. Outbound remote hosts, file browsing, Remote Desktop viewer/sharing, and inbound mobile pairing remain off until explicitly enabled and confirmed.
+- **Integrated project & session panels**: Multi-tab **Files** editor, **Git** status/diffs/PR creation, per-session **Terminal** (side panel or bottom dock), **Overview**, **Tasks**, **Board**, **Swarm**, **Artifacts** & **Deck**, **Routines**, **Workflows**, **Marketplace** (skills, MCP servers, workflows), **Bots**, local **Devices**, **Usage**, and **Settings**.
+- **Local-first & explicit remote access**: Everything on your own machine and LAN works without an account. Outbound remote hosts, file browsing, and inbound mobile pairing remain off until explicitly enabled and confirmed.
 
 ### Key Differences from Upstream
 
