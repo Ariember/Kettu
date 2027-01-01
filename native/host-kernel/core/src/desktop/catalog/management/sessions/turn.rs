@@ -1990,10 +1990,7 @@ fn opt_thumb(val: Option<&Value>) -> ResultOf<Option<&str>> {
 fn safe_path(raw: &str, local: bool) -> ResultOf<&str> {
     const SECS: &str = "|.git|.env|.npmrc|.netrc|.pypirc|.git-credentials|.ssh|.aws|.gnupg|id_rsa|id_dsa|id_ecdsa|id_ed25519|credentials.json|";
     const DEVS: &str = "|con|prn|aux|nul|conin$|conout$|";
-    if raw.is_empty()
-        || utf16_len(raw) > 4_096
-        || crate::desktop::files::redact_log_text(raw) != raw
-    {
+    if raw.is_empty() || utf16_len(raw) > 4_096 {
         return Err(RESTRICTED);
     }
     let rel = match (local, HOST_IS_WINDOWS) {
@@ -2022,6 +2019,14 @@ fn safe_path(raw: &str, local: bool) -> ResultOf<&str> {
             || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
             || "<>:\"|?*".contains(c)
     }) {
+        return Err(RESTRICTED);
+    }
+    let rel_check = if local && HOST_IS_WINDOWS {
+        std::borrow::Cow::Owned(rel.replace('\\', "/"))
+    } else {
+        std::borrow::Cow::Borrowed(rel)
+    };
+    if crate::desktop::files::redact_log_text(&rel_check) != rel_check.as_ref() {
         return Err(RESTRICTED);
     }
     let (mut prev, mut last) = (false, "");

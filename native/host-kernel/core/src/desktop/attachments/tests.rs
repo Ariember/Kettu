@@ -718,3 +718,28 @@ fn protects_attachments_owned_by_recovery_queued_sent_and_shared_drafts() {
             .exists()
     );
 }
+
+#[test]
+fn stages_multibyte_utf8_attachment_names_and_rejects_git_short_aliases() {
+    let (_tmp, profile, project, _other) = setup_dirs();
+    let png_b64 = BASE64_STANDARD.encode(PNG_1X1);
+
+    let staged = handle_stage(
+        &profile,
+        &json!({
+            "kind": "picture",
+            "name": "图片 1.png",
+            "data": png_b64,
+        }),
+        || Ok(project.to_string_lossy().into_owned()),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(staged["type"], "image");
+    assert_eq!(staged["name"], "图片 1.png");
+
+    assert_eq!(safe_name("图片/截图 1.png"), Ok(()));
+    assert_eq!(safe_name("GIT~1"), Err("operation_restricted"));
+    assert_eq!(safe_name("git~42"), Err("operation_restricted"));
+    let _ = selection::normalize_canonical_path(PathBuf::from(r"\\?\图片\a.png"));
+}

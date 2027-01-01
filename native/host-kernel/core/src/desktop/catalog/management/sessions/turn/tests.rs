@@ -1290,3 +1290,44 @@ fn creates_missing_threads_db_on_start_without_side_effects_in_open() {
     assert_eq!(msgs[0]["text"], "First message on fresh profile");
     assert_eq!(msgs[1]["text"], "Hello!");
 }
+
+#[test]
+fn user_content_accepts_multibyte_names_and_home_scoped_local_paths() {
+    let image = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    let home = if cfg!(windows) {
+        std::env::var("USERPROFILE").unwrap_or_else(|_| r"C:\Users\tester".to_owned())
+    } else {
+        std::env::var("HOME").unwrap_or_else(|_| "/home/tester".to_owned())
+    };
+    let local_file = PathBuf::from(&home).join("图片").join("截图 1.png");
+    let secret_file = PathBuf::from(&home).join("ghp_123456789012345678901234567890123456.txt");
+
+    let content = user_content(&json!({
+        "text": "看图",
+        "attachments": [
+            {"kind": "picture", "name": "图片 1.png", "data": image},
+            {"kind": "localImage", "localPath": local_file, "size": 67, "modified": 1000},
+        ]
+    }))
+    .unwrap();
+    assert_eq!(content.items.len(), 3);
+    assert_eq!(
+        content.items[1]["ref"]["attachment"]["name"],
+        json!("图片 1.png")
+    );
+    assert_eq!(
+        content.items[2]["ref"]["attachment"]["name"],
+        json!("截图 1.png")
+    );
+
+    assert_eq!(
+        user_content(&json!({
+            "text": "",
+            "attachments": [
+                {"kind": "local", "localPath": secret_file, "size": 3, "modified": 1000}
+            ]
+        }))
+        .err(),
+        Some("operation_restricted")
+    );
+}

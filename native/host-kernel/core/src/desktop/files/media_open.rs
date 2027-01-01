@@ -43,7 +43,7 @@ fn resolve_candidate(root: &Path, written: &str, home: Option<&str>) -> Option<P
     if written.is_empty() || written.contains('\0') {
         return None;
     }
-    if written.len() >= 5 && written[..5].eq_ignore_ascii_case("file:") {
+    if written.as_bytes().len() >= 5 && written.as_bytes()[..5].eq_ignore_ascii_case(b"file:") {
         return None;
     }
     if written.starts_with("//") || written.starts_with(r"\\") || written.starts_with(r"\??\") {
@@ -395,5 +395,15 @@ mod tests {
         assert_eq!(ext_granted["status"], "granted");
         assert_eq!(ext_granted["grant"]["mimeType"], "image/png");
         assert!(ext_granted.get("preview").is_none());
+    }
+
+    #[test]
+    fn resolve_candidate_handles_multibyte_utf8_names() {
+        let root = Path::new("/workspace");
+        assert_eq!(
+            resolve_candidate(root, "图片 1.png", None),
+            Some(root.join("图片 1.png"))
+        );
+        assert_eq!(resolve_candidate(root, "FILE:///etc/passwd", None), None);
     }
 }

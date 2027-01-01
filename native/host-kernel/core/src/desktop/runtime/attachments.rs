@@ -650,9 +650,10 @@ fn is_git_or_short_alias(segment: &str) -> bool {
     if segment.eq_ignore_ascii_case(".git") {
         return true;
     }
-    segment.len() > 4
-        && segment[..4].eq_ignore_ascii_case("git~")
-        && segment[4..].bytes().all(|b| b.is_ascii_digit())
+    let bytes = segment.as_bytes();
+    bytes.len() > 4
+        && bytes[..4].eq_ignore_ascii_case(b"git~")
+        && bytes[4..].iter().all(u8::is_ascii_digit)
 }
 
 fn is_sensitive_segment(segment: &str) -> bool {
@@ -931,9 +932,8 @@ fn normalize_canonical_path(path: PathBuf) -> Result<PathBuf, &'static str> {
     #[cfg(windows)]
     {
         let slashed = raw.replace('/', "\\");
-        if slashed.len() >= 8
-            && slashed.starts_with(r"\\?\")
-            && slashed[4..8].eq_ignore_ascii_case(r"UNC\")
+        let bytes = slashed.as_bytes();
+        if bytes.len() >= 8 && &bytes[..4] == br"\\?\" && bytes[4..8].eq_ignore_ascii_case(br"UNC\")
         {
             return Err("operation_restricted");
         }
@@ -2293,5 +2293,55 @@ mod tests {
         assert_eq!(prepared.images, vec![project.join("photo.png"), ext_pic]);
         assert_eq!(prepared.files, vec![project.join("doc.pdf")]);
         assert!(!profile.join("attachments").exists());
+    }
+
+    #[test]
+    fn resolves_multibyte_utf8_attachment_names_and_paths() {
+        let (_dir, profile, project, external) = make_workspace();
+        let proj_dir = project.join("图片");
+        let ext_dir = external.join("图片");
+        fs::create_dir_all(&proj_dir).expect("proj dir");
+        fs::create_dir_all(&ext_dir).expect("ext dir");
+        let proj_img = proj_dir.join("截图 1.png");
+        let proj_txt = proj_dir.join("说明.txt");
+        let ext_img = ext_dir.join("照片 1.png");
+        fs::write(&proj_img, PNG_1X1).expect("proj img");
+        fs::write(&proj_txt, "hello").expect("proj txt");
+        fs::write(&ext_img, PNG_1X1).expect("ext img");
+
+        let payload = json!({
+            "text": "请查看图片",
+            "attachments": [
+                {
+                    "kind": "picture",
+                    "name": "图片 1.png",
+                    "data": BASE64_STANDARD.encode(PNG_1X1),
+                },
+                selected_file(&project, "图片/截图 1.png", "image"),
+                selected_file(&project, "图片/说明.txt", "file"),
+                { "kind": "folder", "path": "图片" },
+                selected_local(&ext_img, "localImage"),
+            ]
+        });
+
+        assert_eq!(eligible(&payload), Ok(true));
+        let prepared = prepare(&profile, &project, &payload).expect("resolve utf8 attachments");
+        assert_eq!(prepared.images.len(), 3);
+        assert_eq!(
+            prepared.images[0].file_name().and_then(|n| n.to_str()),
+            Some("图片 1.png")
+        );
+        assert_eq!(prepared.images[1], proj_img);
+        assert_eq!(prepared.images[2], ext_img);
+        assert_eq!(prepared.files, vec![proj_txt, proj_dir]);
+
+        assert_eq!(
+            eligible(&json!({
+                "text": "",
+                "attachments": [{ "kind": "folder", "path": "GIT~1" }]
+            })),
+            Err("operation_restricted")
+        );
+        let _ = normalize_canonical_path(PathBuf::from(r"\\?\图片\a.png"));
     }
 }

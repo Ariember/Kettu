@@ -459,9 +459,10 @@ fn is_git_or_short_alias(segment: &str) -> bool {
     if segment.eq_ignore_ascii_case(".git") {
         return true;
     }
-    segment.len() > 4
-        && segment[..4].eq_ignore_ascii_case("git~")
-        && segment[4..].bytes().all(|b| b.is_ascii_digit())
+    let bytes = segment.as_bytes();
+    bytes.len() > 4
+        && bytes[..4].eq_ignore_ascii_case(b"git~")
+        && bytes[4..].iter().all(u8::is_ascii_digit)
 }
 
 fn is_sensitive_segment(segment: &str) -> bool {
@@ -1025,9 +1026,8 @@ pub fn normalize_canonical_path(path: PathBuf) -> Result<PathBuf, &'static str> 
     #[cfg(windows)]
     {
         let slashed = raw.replace('/', "\\");
-        if slashed.len() >= 8
-            && slashed.starts_with(r"\\?\")
-            && slashed[4..8].eq_ignore_ascii_case(r"UNC\")
+        let bytes = slashed.as_bytes();
+        if bytes.len() >= 8 && &bytes[..4] == br"\\?\" && bytes[4..8].eq_ignore_ascii_case(br"UNC\")
         {
             return Err("operation_restricted");
         }
