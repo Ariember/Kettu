@@ -10,14 +10,11 @@ pub(super) use errors::{Choice, Target};
 pub(super) struct Starter {
     pub(super) settings: bool,
     pub(super) client_prefs: bool,
-    pub(super) themes: bool,
-    #[serde(skip)]
-    pub(super) offers_themes: bool,
 }
 
 impl Starter {
     pub(super) fn valid(self) -> bool {
-        (self.settings || self.client_prefs || self.themes) && (!self.themes || self.offers_themes)
+        self.settings || self.client_prefs
     }
 }
 
@@ -477,7 +474,6 @@ struct WireSyncSnapshot {
     rolled_back: bool,
     #[serde(default)]
     reset_review: bool,
-    fresh_themes: Option<bool>,
     #[serde(default)]
     reset_completed: bool,
     #[serde(default)]
@@ -510,7 +506,6 @@ pub(super) struct SyncSnapshot {
     pub(super) statistics: Option<Statistics>,
     pub(super) rolled_back: bool,
     pub(super) reset_review: bool,
-    pub(super) fresh_themes: Option<bool>,
     pub(super) reset_completed: bool,
     pub(super) problem: Option<SyncProblem>,
     pub(super) copied: bool,
@@ -573,7 +568,6 @@ pub(super) fn parse_sync_snapshot(data: Value) -> Option<SyncSnapshot> {
         || wire.statistics.is_some_and(|stats| {
             stats.domains > stats.objects || !wire.preferences.is_some_and(|p| p.enabled)
         })
-        || (wire.fresh_themes.is_some() && (wire.has_key || wire.state != SyncHealth::NoKey))
         || (wire.reset_review
             && (wire.state != SyncHealth::Ready || !wire.has_key || wire.problem.is_some()))
         || (wire.reset_completed
@@ -632,7 +626,6 @@ pub(super) fn parse_sync_snapshot(data: Value) -> Option<SyncSnapshot> {
         statistics: wire.statistics,
         rolled_back: wire.rolled_back,
         reset_review: wire.reset_review,
-        fresh_themes: wire.fresh_themes,
         reset_completed: wire.reset_completed,
         problem: wire.problem,
         copied: wire.copied.unwrap_or(false),
@@ -848,7 +841,7 @@ impl SyncState {
                     && self
                         .snapshot
                         .as_ref()
-                        .is_some_and(|s| s.fresh_themes == Some(starter.offers_themes))
+                        .is_some_and(|s| !s.has_key && s.state == SyncHealth::NoKey)
             }
             SyncAction::Create => {
                 ctx.eligible_for_actions()
@@ -1269,10 +1262,10 @@ impl Workbench {
         "action":"sync","revision":1,"hasKey":true,"state":"error","problem":"review",
         "preferences":{"enabled":true,"relayPush":false,"settings":true,"clientPrefs":true,
            "terminal":false,"layout":false,"usage":false,
-           "collections":{"themes":true,"mcp":true,"commandsRoles":true,"workflows":true,"botPersonas":true,"botPersonasBackupOnly":true}},
+           "collections":{"skills":true,"mcp":true,"commandsRoles":true,"workflows":true,"botPersonas":true,"botPersonasBackupOnly":true}},
         "usedBytes":14680064,"quotaBytes":104857600,"statistics":{"objects":22,"domains":6},
         "backupCount":1,"backups":[{"createdAt":1767225600000_i64,"sizeBytes":4096}],
-        "workspace":{"supported":["themes","skills","mcp","workflows","commandsRoles","memory",
+        "workspace":{"supported":["skills","mcp","workflows","commandsRoles","memory",
            "secrets","hostsNetwork","tasksBoard","botPersonas","routines","sshBookmarks","modelProviders"],
           "approvals":[{"collection":"workflows","reference":"1b7c3d02","risks":[]},{"collection":"mcp","reference":"296f0e12","risks":[]}],
           "conflicts":[{"collection":"commandsRoles","reference":"a19cc432","risks":[],
@@ -1448,19 +1441,18 @@ impl Workbench {
     }
 
     pub(super) fn stage_enable_fresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let choice = match self
+        let choice = if self
             .live_account
             .sync
             .snapshot()
-            .and_then(|s| s.fresh_themes)
+            .is_some_and(|s| !s.has_key && s.state == SyncHealth::NoKey)
         {
-            Some(offers_themes) => SyncConfirm::EnableFresh(Starter {
+            SyncConfirm::EnableFresh(Starter {
                 settings: true,
                 client_prefs: true,
-                themes: offers_themes,
-                offers_themes,
-            }),
-            None => SyncConfirm::Create,
+            })
+        } else {
+            SyncConfirm::Create
         };
         self.stage_live_sync_confirm(choice, window, cx);
     }
@@ -1857,28 +1849,18 @@ mod tests {
         let local = ctx(false, true, Some("starter@example.invalid"));
         let mut state = SyncState {
             snapshot: parse_sync_snapshot(json!({"action":"sync","revision":1,
-                "state":"no-key","hasKey":false,"freshThemes":false})),
+                "state":"no-key","hasKey":false})),
             ..Default::default()
         };
         let grant = Starter {
             settings: true,
             client_prefs: true,
-            themes: false,
-            offers_themes: false,
         };
         assert!(state.can_dispatch(SyncAction::EnableFresh(grant), local));
         assert!(!state.can_dispatch(
             SyncAction::EnableFresh(Starter {
-                themes: true,
-                ..grant
-            }),
-            local
-        ));
-        assert!(!state.can_dispatch(
-            SyncAction::EnableFresh(Starter {
                 settings: false,
                 client_prefs: false,
-                ..grant
             }),
             local
         ));
@@ -1890,7 +1872,7 @@ mod tests {
             build_request_payload(SyncAction::EnableFresh(grant), Some(1), None),
             Some(
                 json!({"action":"syncEnableFresh","revision":1,"confirmed":true,
-                "starter":{"settings":true,"clientPrefs":true,"themes":false}})
+                "starter":{"settings":true,"clientPrefs":true}})
             )
         );
         state.begin(1, "p".into(), 31, SyncAction::EnableFresh(grant), local);
@@ -1909,11 +1891,6 @@ mod tests {
         );
         assert!(!state.copied_notice());
         assert!(!state.can_dispatch(SyncAction::EnableFresh(grant), local));
-        assert!(
-            parse_sync_snapshot(json!({"action":"sync","revision":2,
-            "state":"ready","hasKey":true,"freshThemes":true}))
-            .is_none()
-        );
     }
 
     #[test]

@@ -266,10 +266,6 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if launch.safe_theme {
-            self.settings.launch_safe_theme();
-            self.apply_theme(window, cx);
-        }
         for url in launch.urls {
             self.handle_deep_link(&url, window, cx);
         }

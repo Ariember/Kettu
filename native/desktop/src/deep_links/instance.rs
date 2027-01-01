@@ -37,7 +37,6 @@ const CHANNEL_CAPACITY: usize = 16;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ForwardedLaunch {
     pub urls: Vec<String>,
-    pub safe_theme: bool,
     pub activate: bool,
 }
 
@@ -72,8 +71,6 @@ struct ForwardWireMessage {
     profile_hash: String,
     #[serde(default)]
     urls: Vec<String>,
-    #[serde(default)]
-    safe_theme: bool,
     #[serde(default = "default_true")]
     activate: bool,
 }
@@ -237,7 +234,7 @@ fn write_rendezvous_atomically(path: &Path, data: &RendezvousFile) -> std::io::R
     Ok(())
 }
 
-fn try_forward_once(profile: &ProfileIdentity, urls: &[String], safe_theme: bool) -> ForwardResult {
+fn try_forward_once(profile: &ProfileIdentity, urls: &[String]) -> ForwardResult {
     let Some(entry) = read_rendezvous(&profile.rendezvous_path) else {
         return ForwardResult::NotRunning;
     };
@@ -256,7 +253,6 @@ fn try_forward_once(profile: &ProfileIdentity, urls: &[String], safe_theme: bool
         token: entry.token,
         profile_hash: profile.profile_hash.clone(),
         urls: urls.iter().take(MAX_URLS_PER_FORWARD).cloned().collect(),
-        safe_theme,
         activate: true,
     };
     let Ok(mut encoded) = serde_json::to_vec(&msg) else {
@@ -282,10 +278,9 @@ fn try_forward_once(profile: &ProfileIdentity, urls: &[String], safe_theme: bool
 fn try_forward_to_existing_with_wait(
     profile: &ProfileIdentity,
     urls: &[String],
-    safe_theme: bool,
     max_lock_wait: Duration,
 ) -> ForwardResult {
-    if try_forward_once(profile, urls, safe_theme) == ForwardResult::Forwarded {
+    if try_forward_once(profile, urls) == ForwardResult::Forwarded {
         return ForwardResult::Forwarded;
     }
     if !is_instance_lock_held(&profile.lock_path) {
@@ -296,7 +291,7 @@ fn try_forward_to_existing_with_wait(
     let deadline = Instant::now() + max_lock_wait;
     while Instant::now() < deadline {
         thread::sleep(FORWARD_RETRY_INTERVAL);
-        if try_forward_once(profile, urls, safe_theme) == ForwardResult::Forwarded {
+        if try_forward_once(profile, urls) == ForwardResult::Forwarded {
             return ForwardResult::Forwarded;
         }
         if !is_instance_lock_held(&profile.lock_path) {
@@ -308,12 +303,8 @@ fn try_forward_to_existing_with_wait(
 
 /// Attempts to forward a launch (optional `kettu://` deep links + activation) to an already
 /// running instance sharing the exact same `ProfileIdentity`.
-pub(crate) fn try_forward_to_existing(
-    profile: &ProfileIdentity,
-    urls: &[String],
-    safe_theme: bool,
-) -> ForwardResult {
-    try_forward_to_existing_with_wait(profile, urls, safe_theme, FORWARD_LOCK_WAIT)
+pub(crate) fn try_forward_to_existing(profile: &ProfileIdentity, urls: &[String]) -> ForwardResult {
+    try_forward_to_existing_with_wait(profile, urls, FORWARD_LOCK_WAIT)
 }
 
 pub(crate) struct InstanceGuard {
@@ -449,7 +440,6 @@ fn handle_connection(
         .collect();
     let launch = ForwardedLaunch {
         urls,
-        safe_theme: msg.safe_theme,
         activate: msg.activate,
     };
     if tx.try_send(launch).is_ok() {
@@ -482,7 +472,7 @@ mod tests {
         assert_ne!(prof_a.profile_hash, prof_b.profile_hash);
         assert_ne!(prof_a.profile_hash, prof_a_bundled.profile_hash);
         assert_eq!(
-            try_forward_to_existing(&prof_a, &["kettu://session/s1".into()], false),
+            try_forward_to_existing(&prof_a, &["kettu://session/s1".into()]),
             ForwardResult::NotRunning
         );
 
@@ -492,15 +482,15 @@ mod tests {
 
         // Other profile and other build channel do not collide.
         assert_eq!(
-            try_forward_to_existing(&prof_b, &["kettu://session/s1".into()], false),
+            try_forward_to_existing(&prof_b, &["kettu://session/s1".into()]),
             ForwardResult::NotRunning
         );
         assert_eq!(
-            try_forward_to_existing(&prof_a_bundled, &["kettu://session/s1".into()], false),
+            try_forward_to_existing(&prof_a_bundled, &["kettu://session/s1".into()]),
             ForwardResult::NotRunning
         );
 
-        // Same profile forwards cleanly and preserves deep link + safe_theme flag.
+        // Same profile forwards cleanly and preserves deep links.
         assert_eq!(
             try_forward_to_existing(
                 &prof_a,
@@ -508,13 +498,11 @@ mod tests {
                     "kettu://session/sess_9".into(),
                     "https://ignored.example".into()
                 ],
-                true,
             ),
             ForwardResult::Forwarded
         );
         let received = rx.recv_blocking().expect("receive forwarded launch");
         assert_eq!(received.urls, vec!["kettu://session/sess_9".to_owned()]);
-        assert!(received.safe_theme);
         assert!(received.activate);
 
         drop(guard);
@@ -545,12 +533,12 @@ mod tests {
         write_rendezvous_atomically(&prof.rendezvous_path, &stale).unwrap();
 
         assert_eq!(
-            try_forward_to_existing(&prof, &["kettu://project/Kettu".into()], false),
+            try_forward_to_existing(&prof, &["kettu://project/Kettu".into()]),
             ForwardResult::NotRunning
         );
         let (guard, rx) = bind_instance_listener(&prof).expect("take over stale rendezvous");
         assert_eq!(
-            try_forward_to_existing(&prof, &["kettu://project/Kettu".into()], false),
+            try_forward_to_existing(&prof, &["kettu://project/Kettu".into()]),
             ForwardResult::Forwarded
         );
         let received = rx.recv_blocking().expect("receive after takeover");
@@ -581,7 +569,7 @@ mod tests {
         // a secondary process still cannot steal or overwrite the live instance's entry.
         for i in 0..CHANNEL_CAPACITY {
             assert_eq!(
-                try_forward_to_existing(&prof, &[format!("kettu://session/s-{i}")], false),
+                try_forward_to_existing(&prof, &[format!("kettu://session/s-{i}")]),
                 ForwardResult::Forwarded
             );
         }
@@ -589,7 +577,6 @@ mod tests {
             try_forward_to_existing_with_wait(
                 &prof,
                 &["kettu://session/overflow".into()],
-                false,
                 Duration::from_millis(60),
             ),
             ForwardResult::NotRunning
@@ -605,7 +592,7 @@ mod tests {
             let _ = rx.recv_blocking().expect("drain queued launch");
         }
         assert_eq!(
-            try_forward_to_existing(&prof, &["kettu://session/after-drain".into()], false),
+            try_forward_to_existing(&prof, &["kettu://session/after-drain".into()]),
             ForwardResult::Forwarded
         );
         let received = rx.recv_blocking().expect("receive after drain");
@@ -637,7 +624,6 @@ mod tests {
             try_forward_to_existing_with_wait(
                 &prof_for_secondary,
                 &["kettu://session/s-race".into()],
-                false,
                 Duration::from_millis(800),
             )
         });
@@ -671,7 +657,7 @@ mod tests {
         assert!(!is_instance_lock_held(&prof.lock_path));
         let (guard, rx) = bind_instance_listener(&prof).expect("next instance binds cleanly");
         assert_eq!(
-            try_forward_to_existing(&prof, &["kettu://session/s-next".into()], false),
+            try_forward_to_existing(&prof, &["kettu://session/s-next".into()]),
             ForwardResult::Forwarded
         );
         let received = rx.recv_blocking().expect("receive launch");

@@ -43,7 +43,6 @@ pub(crate) enum ReviewKind {
     ComputerSetup,
     BrowserOrigin,
     FileAccess,
-    ProblemReport,
     ProjectHooks,
     BotTargetAccess,
     BotSshAccess,
@@ -981,35 +980,15 @@ struct BotLinkInFlight {
     digest: String,
 }
 
-#[derive(Clone, Debug)]
-struct ReportSaveInFlight {
-    row_id: usize,
-    anchor: String,
-    digest: String,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-struct PendingReportSave {
-    row_id: usize,
-    anchor: String,
-    digest: String,
-    save_token: String,
-    zip_base64: String,
-    fallback_reason: Option<String>,
-}
-
 #[derive(Debug, PartialEq, Eq)]
 enum ApplyOutcome {
     None,
     OpenArtifact(String),
-    ReportSent(Option<String>),
-    ReportSaveRequired(Box<PendingReportSave>),
 }
 
 #[derive(Default)]
 pub(crate) struct State {
     remote_workspace: bool,
-    cloud_report_ready: Option<bool>,
     in_flight: HashMap<u32, InFlight>,
     preview_in_flight: HashMap<u32, PreviewInFlight>,
     latest_preview_token: HashMap<(usize, String), u32>,
@@ -1019,9 +998,6 @@ pub(crate) struct State {
     decision_html_guard: Option<(usize, html_window::WindowGuard, gpui::Task<()>)>,
     file_access_in_flight: HashMap<u32, FileAccessOpInFlight>,
     bot_link_in_flight: HashMap<u32, BotLinkInFlight>,
-    report_save_in_flight: HashMap<u32, ReportSaveInFlight>,
-    report_cancel_tokens: HashSet<u32>,
-    report_dialog_open: HashSet<(usize, String)>,
     errors: HashMap<(usize, String), CardError>,
     awaiting_sync: HashMap<(usize, String), AwaitingSync>,
     selected_options: HashMap<(usize, String), SelectedOption>,
@@ -1044,16 +1020,6 @@ struct ReviewResponse {
     digest: String,
     #[serde(default)]
     open_artifact_id: Option<String>,
-    #[serde(default)]
-    report_outcome: Option<String>,
-    #[serde(default)]
-    report_id: Option<String>,
-    #[serde(default)]
-    save_token: Option<String>,
-    #[serde(default)]
-    zip_base64: Option<String>,
-    #[serde(default)]
-    fallback_reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1077,35 +1043,15 @@ fn is_valid_hex64(value: &str) -> bool {
 impl State {
     pub(crate) fn set_remote_workspace(&mut self, remote: bool) {
         self.remote_workspace = remote;
-        self.cloud_report_ready = if remote { Some(false) } else { None };
         if remote {
             self.html.clear_all();
             self.decision_html_in_flight.clear();
             self.decision_html_guard = None;
-            self.report_save_in_flight.clear();
-            self.report_cancel_tokens.clear();
-            self.report_dialog_open.clear();
         }
     }
 
     fn is_remote_workspace(&self) -> bool {
         self.remote_workspace
-    }
-
-    pub(super) fn cloud_report_ready(&self) -> Option<bool> {
-        if self.remote_workspace {
-            return Some(false);
-        }
-        self.cloud_report_ready
-    }
-
-    pub(super) fn needs_cloud_report_sync(&self) -> bool {
-        !self.remote_workspace && self.cloud_report_ready.is_none()
-    }
-
-    pub(super) fn is_report_dialog_open(&self, row_id: usize, anchor: &str) -> bool {
-        self.report_dialog_open
-            .contains(&(row_id, anchor.to_owned()))
     }
 
     fn html_view_for(
@@ -1192,10 +1138,6 @@ impl State {
         self.in_flight
             .values()
             .any(|item| item.row_id == row_id && item.anchor == anchor && item.digest == digest)
-            || self
-                .report_save_in_flight
-                .values()
-                .any(|item| item.row_id == row_id && item.anchor == anchor && item.digest == digest)
     }
 
     pub(crate) fn error_for(
@@ -1450,39 +1392,6 @@ impl State {
                     );
                     return ApplyOutcome::None;
                 }
-                if resp.report_outcome.as_deref() == Some("save_required") {
-                    let Some(save_token) = resp.save_token.filter(|s| is_valid_hex64(s)) else {
-                        self.errors.insert(
-                            key,
-                            CardError {
-                                digest: pending.digest,
-                                code: "request_failed".into(),
-                                decision: pending.decision,
-                            },
-                        );
-                        return ApplyOutcome::None;
-                    };
-                    let Some(zip_base64) = resp.zip_base64.filter(|s| !s.is_empty()) else {
-                        self.errors.insert(
-                            key,
-                            CardError {
-                                digest: pending.digest,
-                                code: "request_failed".into(),
-                                decision: pending.decision,
-                            },
-                        );
-                        return ApplyOutcome::None;
-                    };
-                    self.errors.remove(&key);
-                    return ApplyOutcome::ReportSaveRequired(Box::new(PendingReportSave {
-                        row_id: id,
-                        anchor: pending.anchor,
-                        digest: pending.digest,
-                        save_token,
-                        zip_base64,
-                        fallback_reason: resp.fallback_reason,
-                    }));
-                }
                 self.errors.remove(&key);
                 self.selected_options.remove(&key);
                 self.note_inputs.remove(&key);
@@ -1503,12 +1412,6 @@ impl State {
                         decision: pending.decision,
                     },
                 );
-                if resp.report_outcome.as_deref() == Some("sent") {
-                    let valid_id = resp
-                        .report_id
-                        .filter(|s| crate::settings_live::system::diagnostics::valid_report_id(s));
-                    return ApplyOutcome::ReportSent(valid_id);
-                }
                 ApplyOutcome::None
             }
             Err(code) => {
@@ -2925,9 +2828,7 @@ impl Workbench {
         if !matches_action {
             return;
         }
-        if self.live_review.is_in_flight(session_ix, &anchor, &digest)
-            || self.live_review.is_report_dialog_open(session_ix, &anchor)
-        {
+        if self.live_review.is_in_flight(session_ix, &anchor, &digest) {
             return;
         }
 
@@ -3728,199 +3629,6 @@ impl Workbench {
         cx.notify();
     }
 
-    pub(super) fn sync_problem_report_cloud_status(&mut self, cx: &mut Context<Self>) {
-        let next = if !self.settings.use_kettu_cloud || self.is_remote_workspace() {
-            Some(false)
-        } else if self.live_account_loaded() {
-            Some(self.live_account_signed_in())
-        } else {
-            self.load_live_account(cx);
-            None
-        };
-        if self.live_review.cloud_report_ready != next {
-            self.live_review.cloud_report_ready = next;
-            cx.notify();
-        }
-    }
-
-    fn send_cancel_problem_report_save(
-        &mut self,
-        row_id: usize,
-        anchor: String,
-        digest: String,
-        save_token: String,
-        cx: &mut Context<Self>,
-    ) {
-        if self.live.is_some()
-            && self.services_ready()
-            && let Some(tok) = self.send_service(
-                "review",
-                row_id,
-                json!({
-                    "action": "cancelProblemReportSave",
-                    "anchor": anchor,
-                    "digest": digest,
-                    "saveToken": save_token,
-                }),
-                cx,
-            )
-        {
-            self.live_review.report_cancel_tokens.insert(tok);
-        }
-    }
-
-    fn save_problem_report_locally(&mut self, save: PendingReportSave, cx: &mut Context<Self>) {
-        let PendingReportSave {
-            row_id,
-            anchor,
-            digest,
-            save_token,
-            zip_base64,
-            fallback_reason,
-        } = save;
-        if matches!(
-            fallback_reason.as_deref(),
-            Some("signed_out" | "unauthorized")
-        ) {
-            self.live_review.cloud_report_ready = Some(false);
-        }
-        let t = self.theme;
-        let Some(home) = std::env::home_dir() else {
-            self.send_cancel_problem_report_save(
-                row_id,
-                anchor.clone(),
-                digest.clone(),
-                save_token,
-                cx,
-            );
-            self.live_review.errors.insert(
-                (row_id, anchor),
-                CardError {
-                    digest,
-                    code: "report_save_failed".into(),
-                    decision: ReviewDecision::Confirm,
-                },
-            );
-            cx.notify();
-            return;
-        };
-        if let Some(reason) = fallback_reason.as_deref() {
-            let hint = match reason {
-                "network" => t.tr(
-                    "Could not reach Kettu. Choose where to save the report locally.",
-                    "无法连接 Kettu，请选择本地路径保存报告。",
-                ),
-                _ => t.tr(
-                    "Not signed in to Kettu cloud. Choose where to save the report locally.",
-                    "当前未登录 Kettu 云端，请选择本地路径保存报告。",
-                ),
-            };
-            self.notice(hint, cx);
-        }
-        let dialog_key = (row_id, anchor.clone());
-        self.live_review
-            .report_dialog_open
-            .insert(dialog_key.clone());
-        let dialog = cx.prompt_for_new_path(&home, Some("oinas-report.zip"));
-        cx.spawn(async move |this, cx| {
-            enum SaveOutcome {
-                Cancelled,
-                Saved,
-                Failed,
-            }
-            let outcome = match dialog.await {
-                Ok(Ok(None)) => SaveOutcome::Cancelled,
-                Ok(Ok(Some(mut path))) => {
-                    if path.extension().is_none() {
-                        path.set_extension("zip");
-                    }
-                    let ok = cx
-                        .background_executor()
-                        .spawn(async move {
-                            crate::settings_live::system::diagnostics::save_report_zip(
-                                &path,
-                                &zip_base64,
-                            )
-                            .is_ok()
-                        })
-                        .await;
-                    if ok {
-                        SaveOutcome::Saved
-                    } else {
-                        SaveOutcome::Failed
-                    }
-                }
-                _ => SaveOutcome::Failed,
-            };
-            let _ = this.update(cx, |this, cx| {
-                this.live_review.report_dialog_open.remove(&dialog_key);
-                match outcome {
-                    SaveOutcome::Cancelled => {
-                        this.send_cancel_problem_report_save(
-                            row_id, anchor, digest, save_token, cx,
-                        );
-                        cx.notify();
-                    }
-                    SaveOutcome::Failed => {
-                        this.send_cancel_problem_report_save(
-                            row_id,
-                            anchor.clone(),
-                            digest.clone(),
-                            save_token,
-                            cx,
-                        );
-                        this.live_review.errors.insert(
-                            (row_id, anchor),
-                            CardError {
-                                digest,
-                                code: "report_save_failed".into(),
-                                decision: ReviewDecision::Confirm,
-                            },
-                        );
-                        this.notice(
-                            t.tr(
-                                "Could not save the report. Choose a new .zip file.",
-                                "无法保存报告，请选择一个新的 .zip 文件。",
-                            ),
-                            cx,
-                        );
-                        cx.notify();
-                    }
-                    SaveOutcome::Saved => {
-                        let payload = json!({
-                            "action": "completeProblemReportSave",
-                            "anchor": anchor,
-                            "digest": digest,
-                            "saveToken": save_token,
-                        });
-                        if let Some(tok) = this.send_service("review", row_id, payload, cx) {
-                            this.live_review.errors.remove(&(row_id, anchor.clone()));
-                            this.live_review.report_save_in_flight.insert(
-                                tok,
-                                ReportSaveInFlight {
-                                    row_id,
-                                    anchor,
-                                    digest,
-                                },
-                            );
-                        } else {
-                            this.live_review.errors.insert(
-                                (row_id, anchor),
-                                CardError {
-                                    digest,
-                                    code: "request_failed".into(),
-                                    decision: ReviewDecision::Confirm,
-                                },
-                            );
-                        }
-                        cx.notify();
-                    }
-                }
-            });
-        })
-        .detach();
-    }
-
     fn open_bot_create_from_review(
         &mut self,
         prefill: ReviewBotCreatePrefill,
@@ -4105,56 +3813,6 @@ impl Workbench {
                                 digest: link_req.digest,
                                 code,
                                 decision: ReviewDecision::Open,
-                            },
-                        );
-                    }
-                }
-            }
-            cx.notify();
-            return;
-        }
-        if self.live_review.report_cancel_tokens.remove(&token) {
-            return;
-        }
-        if let Some(save_req) = self.live_review.report_save_in_flight.remove(&token) {
-            if save_req.row_id == id {
-                let key = (id, save_req.anchor.clone());
-                match result {
-                    Ok(value)
-                        if value["ok"] == true
-                            && value["anchor"].as_str() == Some(save_req.anchor.as_str())
-                            && value["digest"].as_str() == Some(save_req.digest.as_str()) =>
-                    {
-                        self.live_review.errors.remove(&key);
-                        self.live_review.awaiting_sync.insert(
-                            key,
-                            AwaitingSync {
-                                digest: save_req.digest,
-                                decision: ReviewDecision::Confirm,
-                            },
-                        );
-                        self.notice(
-                            self.theme.tr("Report saved locally.", "报告已保存到本地。"),
-                            cx,
-                        );
-                    }
-                    Ok(_) => {
-                        self.live_review.errors.insert(
-                            key,
-                            CardError {
-                                digest: save_req.digest,
-                                code: "conflict".into(),
-                                decision: ReviewDecision::Confirm,
-                            },
-                        );
-                    }
-                    Err(code) => {
-                        self.live_review.errors.insert(
-                            key,
-                            CardError {
-                                digest: save_req.digest,
-                                code,
-                                decision: ReviewDecision::Confirm,
                             },
                         );
                     }
@@ -4362,25 +4020,6 @@ impl Workbench {
                 self.cancel_live_review_html(cx);
                 self.page = crate::Page::Artifacts;
                 self.open_live_artifact(artifact_id, cx);
-            }
-            ApplyOutcome::ReportSent(report_id) => {
-                let msg = match report_id {
-                    Some(code) => {
-                        if self.theme.zh {
-                            format!("问题报告已发送 ({code})。")
-                        } else {
-                            format!("Problem report sent ({code}).")
-                        }
-                    }
-                    None => self
-                        .theme
-                        .tr("Problem report sent.", "问题报告已发送。")
-                        .to_owned(),
-                };
-                self.notice(msg, cx);
-            }
-            ApplyOutcome::ReportSaveRequired(save) => {
-                self.save_problem_report_locally(*save, cx);
             }
             ApplyOutcome::OpenArtifact(_) | ApplyOutcome::None => {}
         }
@@ -4744,43 +4383,6 @@ mod tests {
             ApplyOutcome::OpenArtifact("art_01J9Z3K4V5W6X7Y8Z9A0B1C2D3".into())
         );
 
-        // Problem report save_required must NOT enter awaiting_sync until saved locally.
-        let save_token = hex('5');
-        state.in_flight.insert(
-            13,
-            InFlight {
-                row_id: 0,
-                anchor: anchor.clone(),
-                digest: digest.clone(),
-                decision: ReviewDecision::Confirm,
-            },
-        );
-        assert_eq!(
-            state.apply_response(
-                0,
-                13,
-                Ok(json!({
-                    "ok": true,
-                    "anchor": anchor,
-                    "decision": "confirm",
-                    "digest": digest,
-                    "reportOutcome": "save_required",
-                    "saveToken": save_token,
-                    "zipBase64": "UEsDBA==",
-                    "fallbackReason": "signed_out",
-                }))
-            ),
-            ApplyOutcome::ReportSaveRequired(Box::new(PendingReportSave {
-                row_id: 0,
-                anchor: anchor.clone(),
-                digest: digest.clone(),
-                save_token,
-                zip_base64: "UEsDBA==".into(),
-                fallback_reason: Some("signed_out".into()),
-            }))
-        );
-        assert_eq!(state.awaiting_for(0, &anchor, &digest), None);
-
         let valid_target = CardTarget {
             session_ix: 0,
             anchor: anchor.clone(),
@@ -4795,36 +4397,6 @@ mod tests {
                 digest: digest.clone(),
             }
             .is_valid(0)
-        );
-
-        // Problem report sent marks awaiting_sync and validates report ID format.
-        state.in_flight.insert(
-            14,
-            InFlight {
-                row_id: 0,
-                anchor: anchor.clone(),
-                digest: digest.clone(),
-                decision: ReviewDecision::Confirm,
-            },
-        );
-        assert_eq!(
-            state.apply_response(
-                0,
-                14,
-                Ok(json!({
-                    "ok": true,
-                    "anchor": anchor,
-                    "decision": "confirm",
-                    "digest": digest,
-                    "reportOutcome": "sent",
-                    "reportId": "KR-7F3K2Q",
-                }))
-            ),
-            ApplyOutcome::ReportSent(Some("KR-7F3K2Q".into()))
-        );
-        assert_eq!(
-            state.awaiting_for(0, &anchor, &digest),
-            Some(ReviewDecision::Confirm)
         );
     }
 

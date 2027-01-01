@@ -24,13 +24,8 @@ pub(in crate::settings) fn advanced(
         this.load_network_preference(cx);
         this.ensure_network_inputs(window, cx);
         this.ensure_diagnostics(cx);
-        this.watch_recording_clock(cx);
+        this.watch_diagnostics_clock(cx);
     }
-    let draft_panel = if this.live.is_some() && !this.is_remote_workspace() {
-        this.render_live_draft_report_panel(window, cx)
-    } else {
-        None
-    };
     col()
         .child(page_header(
             t,
@@ -53,7 +48,6 @@ pub(in crate::settings) fn advanced(
             None,
         ))
         .child(diagnostics_card(this, cx))
-        .when_some(draft_panel, |el, panel| el.child(panel))
 }
 
 pub(crate) fn proxy_field(
@@ -402,7 +396,6 @@ fn diagnostics_card(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
     let busy = diag.pending.is_some();
     let failed = diag.failed;
     let logs = status.and_then(|s| s.folder.as_ref());
-    let recording = status.is_some_and(|s| s.recording_until != 0);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -410,17 +403,15 @@ fn diagnostics_card(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
     let verbose = status.map_or(0, |s| s.verbose_until);
     let debug = status.and_then(|s| s.inspector_port);
     let mut result = card(t, false);
-    let draft_busy = this
-        .live_settings
-        .agents_extra
-        .controls
-        .draft_report_token
-        .is_some();
-    let actions = row()
-        .flex_wrap()
-        .gap(px(6.))
-        .when(failed, |el| {
-            el.child(ghost_btn(
+    if failed {
+        result = result.child(setting_row(
+            t,
+            "advanced-diagnostics-retry",
+            state,
+            true,
+            t.tr("Logs unavailable", "日志暂不可用"),
+            None,
+            ghost_btn(
                 t,
                 "diagnostics-retry",
                 t.tr("Retry", "重试"),
@@ -428,49 +419,9 @@ fn diagnostics_card(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
                 |this, _, cx| {
                     this.request_diagnostics("status", json!({}), cx);
                 },
-            ))
-        })
-        .when(this.live.is_some() && !this.is_remote_workspace(), |el| {
-            el.child(
-                ghost_btn(
-                    t,
-                    "diagnostics-draft-report",
-                    if draft_busy {
-                        t.tr("Drafting…", "起草中…")
-                    } else {
-                        t.tr("Draft with agent", "智能体起草")
-                    },
-                    cx,
-                    move |this, window, cx| {
-                        if !draft_busy {
-                            this.open_live_draft_report(None, None, None, None, None, window, cx);
-                        }
-                    },
-                )
-                .when(draft_busy, |b| b.opacity(0.5)),
-            )
-        })
-        .child(
-            crate::ui::test_target(row(), "diagnostics-report").child(secondary_btn(
-                t,
-                "diagnostics-report",
-                t.setting("advanced.report.open"),
-                None,
-                cx,
-                |this, window, cx| {
-                    this.show_problem_report(false, window, cx);
-                },
-            )),
-        );
-    result = result.child(setting_row(
-        t,
-        "advanced-report",
-        state,
-        true,
-        t.setting("advanced.report.name"),
-        Some(t.setting("advanced.report.description")),
-        actions,
-    ));
+            ),
+        ));
+    }
     let mut logs_buttons = row().flex_wrap().gap(px(6.));
     if let Some(path) = logs {
         let folder = path.clone();
@@ -508,47 +459,10 @@ fn diagnostics_card(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
         t,
         "advanced-logs",
         state,
-        false,
+        !failed,
         t.setting("advanced.logs.name"),
         Some(t.setting("advanced.logs.description")),
         logs_buttons,
-    ));
-    let mut record = row().gap(px(8.));
-    if recording && let Some(status) = status {
-        let elapsed =
-            (30 * 60 * 1000u64).saturating_sub(status.recording_until.saturating_sub(now)) / 1000;
-        record = record.child(
-            div()
-                .text_size(px(t.ui - 1.))
-                .text_color(t.c("shell-muted"))
-                .child(format!("{}:{:02}", elapsed / 60, elapsed % 60)),
-        );
-    }
-    let record = record.child(
-        secondary_btn(
-            t,
-            "diagnostics-record",
-            if recording {
-                t.setting("advanced.record.stop")
-            } else {
-                t.setting("advanced.record.start")
-            },
-            None,
-            cx,
-            move |this, _, cx| {
-                this.request_diagnostics(if recording { "stop" } else { "start" }, json!({}), cx)
-            },
-        )
-        .when(busy, |el| el.opacity(0.6).cursor_default()),
-    );
-    result = result.child(setting_row(
-        t,
-        "advanced-record-steps",
-        state,
-        false,
-        t.setting("advanced.record.name"),
-        Some(t.setting("advanced.record.description")),
-        record,
     ));
     let mut details = row().gap(px(8.));
     if verbose > now {
@@ -564,7 +478,7 @@ fn diagnostics_card(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
                 .text_size(px(t.ui - 1.))
                 .child(text.replace("{{count}}", &remaining.to_string())),
         );
-    } else if !recording {
+    } else {
         details = details.child(ghost_btn(
             t,
             "diagnostics-delete",

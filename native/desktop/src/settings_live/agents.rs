@@ -890,9 +890,6 @@ pub(crate) fn localize_agent_error(code: &str, kind: Option<&str>, t: Theme) -> 
                     "无法改用 PATH 中的程序。",
                 )
                 .to_owned(),
-            Some("draftReport") => t
-                .tr("Could not draft problem report.", "无法生成问题报告草稿。")
-                .to_owned(),
             Some("revealPlace") => t
                 .tr("Could not open this location.", "无法打开该位置。")
                 .to_owned(),

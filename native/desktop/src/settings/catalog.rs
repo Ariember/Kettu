@@ -182,7 +182,6 @@ pub(crate) enum SubPage {
     SshServers,
     SshCredentials,
     SshAudit,
-    ProblemReport,
     AlwaysAllowSites,
     AlwaysAllowDevices,
     AlwaysAllowApps,
@@ -705,23 +704,6 @@ mod tests {
         );
         assert_eq!(results.hits[1].row_id, "agent-detail-compact");
         assert_eq!(results.hits[1].key, "agents.antigravity-auto-compact");
-    }
-
-    #[test]
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
-    fn remote_desktop_preferences_open_their_own_rows() {
-        let results = search_catalog("remote desktop", true);
-        for row in [
-            "remote-desktop-quality",
-            "remote-desktop-lock",
-            "remote-desktop-clipboard",
-            "remote-desktop-modifiers",
-        ] {
-            let key = format!("remote.{row}");
-            let hit = results.hits.iter().find(|hit| hit.key == key).unwrap();
-            assert_eq!(hit.section, SectionId::Remote);
-            assert_eq!(hit.row_id, row);
-        }
     }
 
     #[test]

@@ -761,7 +761,6 @@ enum PushEvent {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum LiveDetailTarget {
     BuiltinKettu,
-    RemoteDesktop,
     CatalogMcp(String),
     InstalledMcp(String),
     CatalogSkill(String),
@@ -776,7 +775,7 @@ impl LiveDetailTarget {
             Self::InstalledMcp(id) => Some(("mcp", id.as_str())),
             Self::BuiltinSkill(name) => Some(("builtin-skill", name.as_str())),
             Self::Community(id) => Some(("community", id.as_str())),
-            Self::CatalogMcp(_) | Self::CatalogSkill(_) | Self::RemoteDesktop => None,
+            Self::CatalogMcp(_) | Self::CatalogSkill(_) => None,
         }
     }
 }

@@ -270,25 +270,6 @@ impl Workbench {
                         |el, badge| el.child(badge),
                     )
             }
-            SidebarPage::RemoteDesktop => {
-                let count = (signals.remote_live_count + signals.remote_paused_count)
-                    .max(signals.remote_agent_count);
-                let mut end = row().gap(px(5.));
-                if signals.remote_agent_count > 0 {
-                    end = end.child(render_turn_dots("nav-remote-control", t));
-                } else if signals.remote_live_count > 0 {
-                    end = end.child(nav_dot(t.c("success")));
-                } else {
-                    end = end.child(
-                        div()
-                            .size(px(7.))
-                            .rounded_full()
-                            .border_1()
-                            .border_color(t.c("shell-muted")),
-                    );
-                }
-                end.child(count.to_string())
-            }
             SidebarPage::Usage => div().child(
                 self.today_label()
                     .or_else(|| demo_signed_in.then(|| self.demo_today_label()))?,
@@ -300,7 +281,6 @@ impl Workbench {
             SidebarPage::Marketplace => "sidebar-marketplace-badge",
             SidebarPage::Routines => "sidebar-routines-badge",
             SidebarPage::Usage => "sidebar-usage-badge",
-            SidebarPage::RemoteDesktop => "sidebar-remote-badge",
             SidebarPage::Artifacts => return None,
         };
         Some(

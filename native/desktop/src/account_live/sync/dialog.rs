@@ -207,11 +207,9 @@ impl Workbench {
     }
 
     #[cfg(feature = "visual-tests")]
-    pub(crate) fn sync_starter_for_capture(&self) -> Option<(bool, bool, bool)> {
+    pub(crate) fn sync_starter_for_capture(&self) -> Option<(bool, bool)> {
         match self.live_account.sync.confirm() {
-            Some(super::SyncConfirm::EnableFresh(s)) => {
-                Some((s.settings, s.client_prefs, s.themes))
-            }
+            Some(super::SyncConfirm::EnableFresh(s)) => Some((s.settings, s.client_prefs)),
             _ => None,
         }
     }

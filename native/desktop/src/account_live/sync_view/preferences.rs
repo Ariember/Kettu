@@ -81,13 +81,11 @@ pub(super) fn starter_choices(
     for (choice, value) in [
         (Choice::Settings, selection.settings),
         (Choice::Client, selection.client_prefs),
-        (Choice::Collection(Collection::Themes), selection.themes),
     ] {
         let mut next = selection;
         match choice {
             Choice::Settings => next.settings = !value,
             Choice::Client => next.client_prefs = !value,
-            _ if selection.offers_themes => next.themes = !value,
             _ => continue,
         }
         panel = panel.child(

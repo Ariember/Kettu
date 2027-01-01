@@ -175,10 +175,10 @@ mod tests {
             Target::Preference(Choice::Settings)
         );
         let mut next = before;
-        next.collections.toggle(Collection::Themes);
+        next.collections.toggle(Collection::Skills);
         assert_eq!(
             Target::for_action(SyncAction::Configure(next), Some(before)),
-            Target::Preference(Choice::Collection(Collection::Themes))
+            Target::Preference(Choice::Collection(Collection::Skills))
         );
         assert_eq!(
             Target::for_action(SyncAction::Review(Decision::Takeover, 0), None),

@@ -396,7 +396,7 @@ impl Default for Catalog {
             ],
             builtin_preset_menu_open: false,
             builtin_expanded_groups: std::collections::BTreeSet::new(),
-            builtin_disabled_groups: std::collections::BTreeSet::from(["reports".to_owned()]),
+            builtin_disabled_groups: std::collections::BTreeSet::from(["ssh".to_owned()]),
             builtin_external_enabled: false,
             builtin_cli_enabled: false,
             workflows: initial_workflows(),

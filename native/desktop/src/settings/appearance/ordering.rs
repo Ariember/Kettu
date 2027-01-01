@@ -14,7 +14,7 @@ enum Group {
 #[derive(Clone, Copy)]
 struct Slot(Group, usize);
 
-fn move_page(order: &mut [SidebarPage; 6], from: usize, to: usize) {
+fn move_page(order: &mut [SidebarPage; 5], from: usize, to: usize) {
     if from >= order.len() || to >= order.len() {
         return;
     }
@@ -759,12 +759,12 @@ mod tests {
     #[test]
     fn reordering_does_not_change_visibility_or_remove_intermediate_pages() {
         let mut order = SidebarPage::ALL;
-        move_page(&mut order, 5, 1);
-        assert_eq!(order[1], SidebarPage::RemoteDesktop);
+        move_page(&mut order, 4, 1);
+        assert_eq!(order[1], SidebarPage::Usage);
         assert_eq!(order[2], SidebarPage::Artifacts);
-        move_page(&mut order, 1, 5);
+        move_page(&mut order, 1, 4);
         assert_eq!(order, SidebarPage::ALL);
-        move_page(&mut order, 3, 6);
+        move_page(&mut order, 3, 5);
         assert_eq!(order, SidebarPage::ALL);
     }
 }

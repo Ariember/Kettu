@@ -204,7 +204,6 @@ impl Workbench {
             || self.remote_folder_picker_open()
             || self.edit_project_dialog_open()
             || self.migration_dialog_open()
-            || self.report_dialog_open()
             || self.installed_notes_open()
             || self.hosting_dialog_open()
             || self.session_delete_dialog().is_some()
@@ -404,18 +403,6 @@ impl Workbench {
                 return;
             }
         }
-        if self.report_dialog_open() {
-            if matches_binding(&event.keystroke, "Esc")
-                || matches_binding(&event.keystroke, "Mod+W")
-            {
-                if !event.is_held {
-                    self.dismiss_report_dialog(window, cx);
-                }
-                window.prevent_default();
-                cx.stop_propagation();
-            }
-            return;
-        }
         if self.installed_notes_open() || self.browser_update_focus().is_some() {
             if matches_binding(&event.keystroke, "Esc")
                 || matches_binding(&event.keystroke, "Mod+W")
@@ -601,17 +588,6 @@ impl Workbench {
                 || (self.overlay == Some(Overlay::Settings)
                     && (self.settings.is_composing(window, cx)
                         || self.live_hosts.topology.search_composing(cx)))
-            {
-                return;
-            }
-            if self.overlay == Some(Overlay::Settings)
-                && self
-                    .live_settings
-                    .system
-                    .diagnostics
-                    .editor
-                    .as_ref()
-                    .is_some_and(|editor| editor.description.read(cx).is_composing())
             {
                 return;
             }

@@ -700,7 +700,6 @@ impl Workbench {
             MarketSpace::Installed | MarketSpace::Updates | MarketSpace::Builtin
         ) {
             self.ensure_extension_status(cx);
-            self.sync_native_theme(cx);
             self.ensure_live_bot_avatar_packs(cx);
             if matches!(
                 self.live_market.current_space(),

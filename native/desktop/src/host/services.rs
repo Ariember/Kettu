@@ -37,7 +37,6 @@ enum Service {
     ProviderBridge,
     Providers,
     Queueundo,
-    Rd,
     Recovery,
     Reminders,
     Remote,
@@ -48,7 +47,6 @@ enum Service {
     Search,
     Sessions,
     Settings,
-    Sharing,
     Sideagents,
     Ssh,
     Tasks,
@@ -201,7 +199,6 @@ impl Workbench {
             Service::ProviderBridge => self.receive_provider_bridge(id, token, result, window, cx),
             Service::Providers => self.receive_providers(id, token, result, window, cx),
             Service::Queueundo => self.receive_queueundo(id, token, result, window, cx),
-            Service::Rd => self.receive_rd(id, token, result, window, cx),
             Service::Recovery => self.receive_recovery(id, token, result, window, cx),
             Service::Reminders => self.receive_reminders(id, token, result, window, cx),
             Service::Remote => self.receive_remote(id, token, result, window, cx),
@@ -233,7 +230,6 @@ impl Workbench {
                     self.receive_settings(id, token, result, window, cx);
                 }
             }
-            Service::Sharing => self.receive_sharing(id, token, result, window, cx),
             Service::Sideagents => self.receive_sideagents(id, token, result, window, cx),
             Service::Ssh => self.receive_ssh(id, token, result, window, cx),
             Service::Tasks => self.receive_tasks(id, token, result, window, cx),
@@ -250,7 +246,7 @@ impl Workbench {
     pub(super) fn receive_service_binary(
         &mut self,
         frame: BinaryFrame,
-        cx: &mut Context<Self>,
+        _cx: &mut Context<Self>,
     ) -> Result<(), &'static str> {
         if self.live.is_none() || !self.host.as_ref().is_some_and(|h| h.ready) {
             return Err("unsupported_version");
@@ -258,14 +254,14 @@ impl Workbench {
         let BinaryFrame {
             id,
             service,
-            data,
-            payload,
+            data: _,
+            payload: _,
         } = frame;
         if id >= self.sessions.len() {
             return Err("invalid_session_id");
         }
         match service {
-            BinaryService::Rd => self.receive_rd_binary(data, payload, cx),
+            BinaryService::Rd => {}
         }
         Ok(())
     }
@@ -279,7 +275,6 @@ impl Workbench {
         self.disconnect_projects();
         self.disconnect_sessions();
         self.live_settings.disconnected();
-        self.disconnect_native_themes();
         self.live_account = Default::default();
         self.live_git = Default::default();
         self.composer.worktree.disconnect();
@@ -325,9 +320,7 @@ impl Workbench {
         self.live_hosts = Default::default();
         self.init_workspace_selection();
         self.live_ssh = Default::default();
-        self.live_sharing = Default::default();
         self.disconnect_remote();
-        self.disconnect_rd();
         self.disconnect_devices();
     }
 }
@@ -430,9 +423,7 @@ mod tests {
             ("hosting", Service::Hosting),
             ("tunnels", Service::Tunnels),
             ("remote", Service::Remote),
-            ("rd", Service::Rd),
             ("ssh", Service::Ssh),
-            ("sharing", Service::Sharing),
             ("providerBridge", Service::ProviderBridge),
         ] {
             let frame: Response = serde_json::from_value(json!({

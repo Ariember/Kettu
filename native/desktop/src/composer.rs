@@ -6093,7 +6093,6 @@ impl Workbench {
                     .pb(px(if compact { 6. } else { 10. }))
                     .rounded(px(radius))
                     .bg(t.c("composer-bg"))
-                    .children(self.settings.theme_background("composer", t, radius))
                     .shadow(write_card_shadow(t))
                     .cursor(CursorStyle::IBeam)
                     .when(focused, |d| {

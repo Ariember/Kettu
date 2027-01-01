@@ -442,7 +442,6 @@ impl Workbench {
             && !self.terminal_inner_focused(window, cx)
             && !self.settings.recording_shortcut()
             && !self.composer.is_composing(cx)
-            && self.page != crate::Page::RemoteDesktop
             && !self.has_escape_popup()
         {
             if !focused {

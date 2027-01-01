@@ -1412,7 +1412,6 @@ mod tests {
                 Page::Routines,
                 Page::Marketplace,
                 Page::Usage,
-                Page::RemoteDesktop,
             ]
         );
         let preview_pages: Vec<Page> = SIDEBAR_PAGES

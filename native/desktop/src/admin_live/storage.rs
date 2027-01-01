@@ -479,8 +479,8 @@ fn storage_error_message(code: &str, t: Theme) -> &'static str {
             "所选文件已不存在，请重新扫描查看当前占用。",
         ),
         "operation_restricted" => t.tr(
-            "Check that the local service is available and no diagnostic recording is in progress.",
-            "请检查本机服务是否可用，以及是否正在录制诊断记录。",
+            "Check that the local service is available and detailed records are off.",
+            "请检查本机服务是否可用，以及详细记录是否已关闭。",
         ),
         "cleanup_failed" => t.tr(
             "Cleanup did not complete. Rescan to inspect the remaining files.",
@@ -493,12 +493,12 @@ fn storage_error_message(code: &str, t: Theme) -> &'static str {
 fn disabled_reason_text(reason: StorageDisabledReason, t: Theme) -> &'static str {
     match reason {
         StorageDisabledReason::NoProcessLogDir => t.tr(
-            "The local diagnostics service is unavailable.",
-            "本机诊断服务不可用。",
+            "The local log service is unavailable.",
+            "本机日志服务不可用。",
         ),
         StorageDisabledReason::Recording => t.tr(
-            "Finish recording diagnostic steps before cleaning rotated logs.",
-            "请先结束复现步骤录制，再清理历史轮转日志。",
+            "Turn off detailed records before cleaning rotated logs.",
+            "请先关闭详细记录，再清理历史轮转日志。",
         ),
         StorageDisabledReason::NoUpdaterOwner => t.tr(
             "This installation does not manage downloaded updates.",

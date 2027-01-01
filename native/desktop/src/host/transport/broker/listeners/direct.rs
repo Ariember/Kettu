@@ -166,9 +166,9 @@ impl Local {
         Ok(reply)
     }
 
-    fn stop_listener(&mut self, responses: &Sender<Event>) -> ResultOf<()> {
+    fn stop_listener(&mut self, _responses: &Sender<Event>) -> ResultOf<()> {
         self.direct.take();
-        self.sync_sharing_listener(responses)
+        Ok(())
     }
 
     pub(in super::super) fn poll_hosting(
@@ -240,7 +240,6 @@ impl Local {
                 activation.commit(path, &self.raw)?;
                 self.direct = Some(listener);
                 self.reload_settings(path);
-                self.sync_sharing_listener(responses)?;
                 return self.hosting_snapshot(path, &json!({"action":"status"}));
             }
             "stop" => {
@@ -270,7 +269,6 @@ impl Local {
                             self.reload_settings(path);
                         }
                         self.direct = Some(listener);
-                        self.sync_sharing_listener(responses)?;
                     }
                     return self.hosting_snapshot(path, &json!({"action":"status"}));
                 }

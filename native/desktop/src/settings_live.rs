@@ -45,13 +45,12 @@ use onboarding::{LiveOnboardingState, WireOnboarding};
 use split::LiveSplitState;
 use terminal_dock::LiveTerminalDockState;
 
-const PAGES: [&str; 6] = [
+const PAGES: [&str; 5] = [
     "overview",
     "artifacts",
     "routines",
     "marketplace",
     "usage",
-    "remoteDesktop",
 ];
 const INDICATORS: [&str; 3] = ["context", "quota", "reset"];
 const SIDEBAR: [&str; 4] = ["today", "cost", "limit", "off"];
@@ -284,10 +283,6 @@ struct StartedSessions {
 #[serde(rename_all = "camelCase")]
 struct Appearance {
     theme: ColorMode,
-    color_theme: Option<String>,
-    theme_mix: Option<Value>,
-    #[serde(default)]
-    trust_in_kettu_look: bool,
     #[serde(default)]
     this_computer_name: crate::settings::ComputerName,
     #[serde(default)]
@@ -523,8 +518,6 @@ pub(super) struct Snapshot {
     updates: ExtensionUpdates,
     usage: Usage,
     cloud: Cloud,
-    #[serde(default, rename = "remoteDesktop")]
-    remote_desktop: crate::settings::RemoteDesktopPrefs,
     #[serde(default)]
     pub(super) onboarding: Option<WireOnboarding>,
 }
@@ -598,9 +591,6 @@ impl Snapshot {
         s.started_unarchived = self.started_sessions.unarchived;
         let a = &self.appearance;
         s.color_mode = a.theme;
-        s.color_theme = a.color_theme.as_deref().unwrap_or("kettu").to_owned();
-        s.theme_mix = a.theme_mix.clone().unwrap_or_else(|| json!({}));
-        s.trust_in_kettu_look = a.trust_in_kettu_look;
         s.this_computer_name = a.this_computer_name;
         s.custom_host_name.clone_from(&self.custom_host_name);
         s.app_icon_style = a.app_icon;
@@ -741,7 +731,6 @@ impl Snapshot {
         }
         s.use_kettu_cloud = self.cloud.enabled;
         s.marketplace_catalog = self.cloud.marketplace_catalog;
-        s.remote_desktop.clone_from(&self.remote_desktop);
     }
 }
 
@@ -808,10 +797,7 @@ fn capture_appearance(s: &Settings) -> Value {
         EffortStyle::Classic => "classic",
     };
     let mut map = serde_json::Map::new();
-    map.insert("colorTheme".into(), json!(&s.color_theme));
-    map.insert("themeMix".into(), s.theme_mix.clone());
     map.insert("theme".into(), json!(s.color_mode));
-    map.insert("trustInKettuLook".into(), json!(s.trust_in_kettu_look));
     map.insert(
         "uiSize".into(),
         json!(s.ui_size.clamp(UI_SIZE_MIN, UI_SIZE_MAX)),
@@ -1022,7 +1008,6 @@ pub(crate) fn capture(s: &Settings) -> Value {
     root.insert("updates".into(), updates);
     root.insert("usage".into(), usage);
     root.insert("cloud".into(), cloud);
-    root.insert("remoteDesktop".into(), json!(s.remote_desktop));
     updates::capture_agent_settings(s, &mut root);
     Value::Object(root)
 }
@@ -1768,7 +1753,6 @@ impl Workbench {
             });
         } else {
             self.live_settings.disconnected();
-            self.disconnect_native_themes();
         }
     }
 
@@ -1781,7 +1765,6 @@ impl Workbench {
             ColorMode::Dark => true,
             ColorMode::System => system.dark,
         };
-        self.theme.dark = s.theme_dark(self.theme.dark);
         s.sync_theme_mode(self.theme.dark);
         self.theme.zh = s.language.is_zh(system.zh);
         self.theme.reduce_motion = s.reduce_motion();
@@ -1807,16 +1790,6 @@ impl Workbench {
             ob.sync_language(self.settings.language);
         }
         self.apply_theme(window, cx);
-        if !self.native_host()
-            || self.settings.color_theme != "kettu"
-            || self
-                .settings
-                .theme_mix
-                .as_object()
-                .is_none_or(|mix| !mix.is_empty())
-        {
-            self.sync_native_theme(cx);
-        }
     }
 
     fn install_preferences(
@@ -1855,10 +1828,6 @@ impl Workbench {
         {
             return;
         }
-        if self.pending_theme_response(token) {
-            self.receive_native_theme(token, result, window, cx);
-            return;
-        }
         if self.live_settings.workflow_choices.receive(token, &result) {
             cx.notify();
             return;
@@ -1888,7 +1857,7 @@ impl Workbench {
             && let Ok(message) = &result
             && message["event"] == "diagnostics"
         {
-            self.diagnostics_changed(message["autoReport"] == true, window, cx);
+            self.diagnostics_changed(cx);
             return;
         }
         if token == 0 {
@@ -1925,9 +1894,6 @@ impl Workbench {
                     self.refresh_today(cx);
                 } else if data["event"] == "gitTools" {
                     self.live_settings.developer.update_tools(&data);
-                } else if data["event"] == "themes" {
-                    self.live_settings.system.extensions.invalidate();
-                    self.refresh_native_themes(cx);
                 } else if data["event"] == "agents" {
                     self.refresh_live_agents_overview(cx);
                 } else if data["event"] == "updated" {
@@ -1954,7 +1920,6 @@ impl Workbench {
                     ) {
                         if data["marketplaceChanged"] == true {
                             self.refresh_installed_items(cx);
-                            self.refresh_native_themes(cx);
                             if self.live_market.overview.is_some() {
                                 self.request_live_market_overview(cx);
                             }
@@ -2494,30 +2459,6 @@ mod tests {
     }
 
     #[test]
-    fn remote_desktop_sidebar_entry_round_trips_in_live_settings() {
-        let mut payload = capture(&Settings::default());
-        payload["appearance"]["sidebarHidden"] = json!(["remoteDesktop"]);
-        let saved: Snapshot = serde_json::from_value(payload).unwrap();
-        let mut settings = Settings::default();
-        saved.install(&mut settings);
-        let index = crate::sidebar::SIDEBAR_PAGES
-            .iter()
-            .position(|page| *page == crate::Page::RemoteDesktop)
-            .unwrap();
-        assert!(!settings.sidebar_pages[index]);
-        let hidden = capture(&settings);
-        assert_eq!(
-            hidden["appearance"]["sidebarHidden"],
-            json!(["remoteDesktop"])
-        );
-        settings.sidebar_pages[index] = true;
-        assert_eq!(
-            delta(&hidden, &capture(&settings)),
-            Some(json!({"appearance":{"sidebarHidden":[]}}))
-        );
-    }
-
-    #[test]
     fn zoom_follows_shared_settings_steps() {
         assert_eq!(step_zoom(110, true), 125);
         assert_eq!(step_zoom(150, false), 125);
@@ -2540,7 +2481,6 @@ mod tests {
         settings.text_size = 18;
         settings.code_size = 14;
         settings.code_ligatures = true;
-        settings.trust_in_kettu_look = true;
         settings.notification_island = false;
         settings.idle_compact = true;
         settings.check_agents = false;
@@ -2555,7 +2495,6 @@ mod tests {
         assert_eq!(encoded["appearance"]["textSize"], json!(18));
         assert_eq!(encoded["appearance"]["codeSize"], json!(14));
         assert_eq!(encoded["appearance"]["codeLigatures"], json!(true));
-        assert_eq!(encoded["appearance"]["trustInKettuLook"], json!(true));
         assert_eq!(encoded["notifications"]["island"], json!(false));
         assert_eq!(encoded["idleSessions"]["compact"], json!(true));
         assert_eq!(encoded["updates"]["checkAgents"], json!(false));
@@ -2573,7 +2512,6 @@ mod tests {
         assert_eq!(restored.text_size, 18);
         assert_eq!(restored.code_size, 14);
         assert!(restored.code_ligatures);
-        assert!(restored.trust_in_kettu_look);
         assert!(!restored.notification_island);
         assert!(restored.idle_compact);
         assert!(!restored.check_agents);
@@ -2617,7 +2555,6 @@ mod tests {
             "macSyncAppBundleIcon",
             "uiSize",
             "codeLigatures",
-            "trustInKettuLook",
         ] {
             app.remove(key);
         }
@@ -2645,7 +2582,6 @@ mod tests {
         settings.text_size = 12;
         settings.code_size = 20;
         settings.code_ligatures = true;
-        settings.trust_in_kettu_look = true;
         settings.notification_island = false;
         settings.idle_compact = true;
         settings.check_agents = false;
@@ -2660,7 +2596,6 @@ mod tests {
         assert_eq!(settings.text_size, 16);
         assert_eq!(settings.code_size, 11);
         assert!(!settings.code_ligatures);
-        assert!(!settings.trust_in_kettu_look);
         assert!(settings.notification_island);
         assert!(!settings.idle_compact);
         assert!(settings.check_agents);
@@ -2879,18 +2814,15 @@ mod tests {
         let mut settings = Settings::default();
         assert!(!settings.minimize_on_close);
         assert!(!settings.effort_translated);
-        assert!(settings.remote_desktop.share_clipboard);
 
         settings.keep_in_tray = true;
         settings.minimize_on_close = true;
         settings.effort_translated = true;
-        settings.remote_desktop.share_clipboard = false;
 
         let encoded = capture(&settings);
         assert_eq!(encoded["general"]["background"], json!(true));
         assert_eq!(encoded["general"]["minimizeOnClose"], json!(true));
         assert_eq!(encoded["appearance"]["effortTranslated"], json!(true));
-        assert_eq!(encoded["remoteDesktop"]["shareClipboard"], json!(false));
 
         let saved: Snapshot = serde_json::from_value(encoded.clone()).unwrap();
         let mut restored = Settings::default();
@@ -2898,17 +2830,14 @@ mod tests {
         assert!(restored.keep_in_tray);
         assert!(restored.minimize_on_close);
         assert!(restored.effort_translated);
-        assert!(!restored.remote_desktop.share_clipboard);
         assert_eq!(delta(&encoded, &capture(&restored)), None);
 
         // Minimal delta only emits changed keys.
         restored.minimize_on_close = false;
-        restored.remote_desktop.share_clipboard = true;
         assert_eq!(
             delta(&encoded, &capture(&restored)),
             Some(json!({
                 "general": { "minimizeOnClose": false },
-                "remoteDesktop": { "shareClipboard": true },
             }))
         );
 
@@ -2922,13 +2851,11 @@ mod tests {
             .as_object_mut()
             .unwrap()
             .remove("effortTranslated");
-        legacy.as_object_mut().unwrap().remove("remoteDesktop");
         let parsed: Snapshot = serde_json::from_value(legacy).unwrap();
         let mut from_legacy = settings;
         parsed.install(&mut from_legacy);
         assert!(!from_legacy.minimize_on_close);
         assert!(!from_legacy.effort_translated);
-        assert!(from_legacy.remote_desktop.share_clipboard);
     }
 
     #[test]

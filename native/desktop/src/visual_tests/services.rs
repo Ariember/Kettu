@@ -107,8 +107,8 @@ pub(super) async fn exercise(
     })?;
     let tracker = pages::Tracker::default();
     let response_tracker = tracker.clone();
-    let reports = system_dialogs::Reports::default();
-    let response_reports = reports.clone();
+    let logs = system_dialogs::Logs;
+    let response_logs = logs.clone();
     let developer = system_dialogs::Developer::default();
     let response_developer = developer.clone();
     let weak = view.downgrade();
@@ -435,12 +435,8 @@ pub(super) async fn exercise(
                         let mode = if action == "networkProxy" { "environment" } else { "follow" };
                         app.receive_settings(id, token, Ok(json!({"mode":mode})), window, cx);
                     }
-                    ("settings", "agentDraftReport") => {
-                        assert_eq!(data,json!({"action":"agentDraftReport","origin":null,"sessionId":null,"agentId":null,"error":null,"language":app.theme.tr("en","zh-CN")}));
-                        app.receive_settings(id,token,Ok(json!({"draft":null,"agent":null,"fallbackFrom":null})),window,cx);
-                    }
                     ("settings", "diagnostics") => {
-                        app.receive_settings(id, token, Ok(response_reports.respond(&data)), window, cx);
+                        app.receive_settings(id, token, Ok(response_logs.respond(&data)), window, cx);
                     }
                     ("settings", "extensionStatus") => {
                         assert_eq!(data, json!({"action": "extensionStatus"}));
@@ -775,7 +771,7 @@ pub(super) async fn exercise(
                 app.settings.open_section(section);
                 app.navigate(Page::Settings, window, cx);
                 if section == SectionId::Advanced {
-                    app.flash_setting("advanced-report", cx);
+                    app.flash_setting("advanced-logs", cx);
                 }
             })
         })?;
@@ -783,7 +779,7 @@ pub(super) async fn exercise(
         if section == SectionId::About {
             system_dialogs::notes(path, view, cx).await?;
         } else if section == SectionId::Advanced {
-            reports.exercise(path, view, cx).await?;
+            logs.exercise(view, cx).await?;
         } else if section == SectionId::Devtools {
             developer.exercise(path, view, cx).await?;
         } else if section == SectionId::Account {

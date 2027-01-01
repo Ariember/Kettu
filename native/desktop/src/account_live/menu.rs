@@ -304,8 +304,8 @@ impl Workbench {
             } else {
                 menu = menu.child(div().px(px(12.)).pb(px(10.)).text_size(px(12. * t.ui_scale()))
                     .text_color(t.c("text-secondary")).child(t.tr(
-                        "Sign in for the relay, publishing artifacts to Kettu and problem reports.",
-                        "登录后可以用中继、把产物发布到 Kettu、提交问题报告。",
+                        "Sign in for the relay and publishing artifacts to Kettu.",
+                        "登录后可以用中继、把产物发布到 Kettu。",
                     )));
                 (
                     t.tr("Sign in to Kettu…", "登录 Kettu…"),

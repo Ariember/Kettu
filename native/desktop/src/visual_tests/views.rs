@@ -269,11 +269,6 @@ pub(super) async fn settings(
         if section == About {
             settings_routes::search(dir, view, cx).await?;
         }
-        if section == Appearance
-            && cx.update(|_, cx| view.read(cx).demo && view.read(cx).live.is_none())?
-        {
-            settings_routes::appearance(dir, view, cx).await?;
-        }
         if section == Workflows && cx.update(|_, cx| view.read(cx).demo)? {
             settings_routes::workflows(dir, view, cx).await?;
         }

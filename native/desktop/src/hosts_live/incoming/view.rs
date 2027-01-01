@@ -1,5 +1,5 @@
-//! Remote access for this computer. Account discovery, direct access and
-//! desktop sharing are independent controls.
+//! Remote access for this computer. Account discovery and direct access are
+//! independent controls.
 use gpui::{Context, Div, FontWeight, Role, SharedString, Window, div, prelude::*, px};
 use serde_json::json;
 
@@ -14,10 +14,9 @@ use crate::{
     Workbench,
     routines_live::local_datetime,
     settings::controls::{
-        card, group_head, nav_row, primary_btn, row_label, secondary_btn, segmented, setting_row,
+        card, group_head, primary_btn, row_label, secondary_btn, segmented, setting_row,
         switch_btn,
     },
-    sharing_live::SharingPhase,
     ui::{Theme, col, icon, row},
     usage_live::format_relative_ago,
 };
@@ -334,170 +333,7 @@ fn render_identity(app: &Workbench, s: &Snapshot, cx: &mut Context<Workbench>) -
             options,
         ));
     }
-    let installed = app
-        .live_sharing
-        .snapshot
-        .as_ref()
-        .is_some_and(|s| s.installed);
-    let summary = match app.live_sharing.snapshot.as_ref() {
-        None if app.live.is_none() => t.setting("remote.remoteDesktop.status.notInstalled"),
-        None if app.live_sharing.failed => t.tr(
-            "Could not read desktop sharing status",
-            "无法读取远程桌面状态",
-        ),
-        None => t.tr("Checking status…", "正在读取状态…"),
-        Some(s) if !s.supported => t.tr("Unavailable on this system", "当前系统不可用"),
-        Some(s) => match s.state {
-            SharingPhase::Installing | SharingPhase::Starting => t.tr("Preparing…", "正在准备…"),
-            SharingPhase::Failed => t.tr("Action required", "需要检查远程桌面设置"),
-            _ if !s.installed => t.setting("remote.remoteDesktop.status.notInstalled"),
-            _ if !s.permissions_ready => {
-                t.setting("remote.remoteDesktop.status.permissionsRequired")
-            }
-            SharingPhase::Off => t.setting("remote.remoteDesktop.status.off"),
-            SharingPhase::Ready => t.setting("remote.remoteDesktop.status.ready"),
-            SharingPhase::Sharing => t.tr("Desktop sharing is active", "正在共享此桌面"),
-        },
-    };
-    let desktop = t.setting("remote.remoteDesktop.name");
-    let manage = nav_row(
-        t,
-        ("remote-desktop-row", true, rows.narrow),
-        Some(
-            row()
-                .size(px(24.))
-                .rounded(px(7.))
-                .justify_center()
-                .bg(t.c("shell-ink"))
-                .child(icon("ComputerIcon", 15., t.c("shell-card")))
-                .into_any_element(),
-        ),
-        (desktop, Some(summary)),
-        Some(if installed {
-            t.setting("remote.remoteDesktop.manage")
-        } else {
-            t.setting("remote.remoteDesktop.install")
-        }),
-        cx,
-        |app, window, cx| {
-            use crate::{
-                Page,
-                catalog::{
-                    MarketKindFilter, MarketSpace, MarketSubView, data::REMOTE_DESKTOP_PLUGIN_ID,
-                },
-                market_live::LiveDetailTarget,
-            };
-            if app.is_remote_workspace() {
-                return;
-            }
-            app.navigate(Page::Marketplace, window, cx);
-            if app.live.is_some() {
-                app.ensure_live_market_loaded(cx);
-                app.live_market.space = Some(MarketSpace::Discover);
-                app.live_market.discover_kind = Some(MarketKindFilter::All);
-                app.open_live_market_detail(LiveDetailTarget::RemoteDesktop, cx);
-            } else {
-                app.catalog.market_space = MarketSpace::Discover;
-                app.catalog.discover_kind = MarketKindFilter::All;
-                app.catalog.market_view =
-                    MarketSubView::ItemDetail(REMOTE_DESKTOP_PLUGIN_ID.to_owned());
-            }
-            cx.notify();
-        },
-    );
-    let fields = fields.child(
-        rows.apply(manage, "remote-desktop-row", t, false, desktop)
-            .role(Role::Button),
-    );
-    if !app.remote_desktop_preferences_available() {
-        return fields;
-    }
-    desktop_preferences(app, fields, cx)
-}
-
-fn desktop_preferences(app: &Workbench, fields: Div, cx: &mut Context<Workbench>) -> Div {
-    let t = app.theme;
-    let rows = app.settings.row_state();
-    let prefs = &app.settings.remote_desktop;
-    let quality = match prefs.default_quality.as_str() {
-        "smooth" => "smooth",
-        "crisp" => "crisp",
-        "native" => "native",
-        _ => "auto",
-    };
-    let options = segmented(
-        t,
-        "hosting-desktop-quality",
-        quality,
-        &[
-            ("smooth", t.setting("remote.remoteDesktop.quality.smooth")),
-            ("auto", t.setting("remote.remoteDesktop.quality.auto")),
-            ("crisp", t.setting("remote.remoteDesktop.quality.crisp")),
-            ("native", t.setting("remote.remoteDesktop.quality.native")),
-        ],
-        cx,
-        |app, value, _, cx| {
-            if app.remote_desktop_preferences_available() {
-                app.settings.remote_desktop.default_quality = value.to_owned();
-                app.sync_live_settings(cx);
-                cx.notify();
-            }
-        },
-    );
-    let mut toggle =
-        |id: &'static str,
-         label: &'static str,
-         description: &'static str,
-         checked: bool,
-         set: fn(&mut crate::settings::RemoteDesktopPrefs, bool)| {
-            let control = switch_btn(
-                t,
-                SharedString::from(format!("toggle-{id}")),
-                checked,
-                false,
-                cx,
-                move |app, _, cx| {
-                    if app.remote_desktop_preferences_available() {
-                        set(&mut app.settings.remote_desktop, !checked);
-                        app.sync_live_settings(cx);
-                        cx.notify();
-                    }
-                },
-            )
-            .aria_label(label);
-            setting_row(t, id, rows, false, label, Some(description), control)
-        };
     fields
-        .child(setting_row(
-            t,
-            "remote-desktop-quality",
-            rows,
-            false,
-            t.setting("remote.remoteDesktop.quality.name"),
-            Some(t.setting("remote.remoteDesktop.quality.description")),
-            options,
-        ))
-        .child(toggle(
-            "remote-desktop-lock",
-            t.setting("remote.remoteDesktop.lock.name"),
-            t.setting("remote.remoteDesktop.lock.description"),
-            prefs.auto_lock_on_disconnect,
-            |prefs, checked| prefs.auto_lock_on_disconnect = checked,
-        ))
-        .child(toggle(
-            "remote-desktop-clipboard",
-            t.setting("remote.remoteDesktop.clipboard.name"),
-            t.setting("remote.remoteDesktop.clipboard.description"),
-            prefs.share_clipboard,
-            |prefs, checked| prefs.share_clipboard = checked,
-        ))
-        .child(toggle(
-            "remote-desktop-modifiers",
-            t.setting("remote.remoteDesktop.modifiers.name"),
-            t.setting("remote.remoteDesktop.modifiers.description"),
-            prefs.smart_modifier_map,
-            |prefs, checked| prefs.smart_modifier_map = checked,
-        ))
 }
 
 pub(super) fn device_type(t: Theme, d: &PairedDevice) -> (&'static str, String) {
@@ -950,7 +786,6 @@ impl Workbench {
         if self.live.is_some() {
             self.load_live_hosts(cx);
             self.load_live_hosting(cx);
-            self.load_live_sharing(cx);
             self.ensure_hosting_ports(cx);
             self.ensure_listen_choices(cx);
         }

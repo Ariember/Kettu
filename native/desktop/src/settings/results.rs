@@ -352,9 +352,6 @@ impl Workbench {
                 || results.per_section[SectionId::Hosts.index()] > 0)
         {
             self.load_live_hosting(cx);
-            if results.per_section[SectionId::Remote.index()] > 0 {
-                self.load_live_sharing(cx);
-            }
         }
         let t = self.theme;
         let status = self.live_hosts.incoming.snapshot.as_ref();
@@ -366,15 +363,10 @@ impl Workbench {
                     "remote.devices" => false,
                     _ => match hit.row_id {
                         "remote-access"
-                        | "remote-desktop-row"
                         | "remote-this-computer"
                         | "remote-workspaces"
                         | "remote-self-naming"
                         | "relay-push" => true,
-                        "remote-desktop-quality"
-                        | "remote-desktop-lock"
-                        | "remote-desktop-clipboard"
-                        | "remote-desktop-modifiers" => self.remote_desktop_preferences_available(),
                         "remote-account-hosts" => self.account_hosts_visible(),
                         "remote-auto-update-ssh" => {
                             hosts.is_some_and(|s| s.auto_update_ssh_daemons.is_some())

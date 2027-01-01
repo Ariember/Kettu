@@ -59,7 +59,6 @@ mod session;
 mod session_controls;
 mod settings;
 mod settings_live;
-mod sharing_live;
 mod shell;
 mod sideagents_live;
 mod sidebar;
@@ -104,7 +103,6 @@ enum Page {
     Marketplace,
     Usage,
     Settings,
-    RemoteDesktop,
     Bots,
 }
 
@@ -144,7 +142,6 @@ enum Scene {
 
 struct Options {
     opened_at_login: bool,
-    safe_theme: bool,
     width: f32,
     height: f32,
     explicit_size: bool,
@@ -169,7 +166,6 @@ impl Options {
     ) -> Result<(Self, Option<String>), String> {
         let mut result = Self {
             opened_at_login: false,
-            safe_theme: false,
             explicit_size: false,
             width: 1280.,
             height: 820.,
@@ -240,11 +236,6 @@ impl Options {
                         }
                     }
                     break;
-                }
-                "--safe-theme" | "--safe-mode" => result.safe_theme = true,
-                flag if flag.starts_with("--safe-theme=") || flag.starts_with("--safe-mode=") => {
-                    let value = flag.split_once('=').unwrap().1.to_ascii_lowercase();
-                    result.safe_theme |= !matches!(value.as_str(), "" | "0" | "off" | "false");
                 }
                 "--size" => {
                     let invalid = || "Expected --size WIDTHxHEIGHT (at least 640x600)".to_string();
@@ -418,7 +409,6 @@ struct Workbench {
     live_roles: roles_live::State,
     live_routines: routines_live::State,
     live_settings: settings_live::State,
-    live_sharing: sharing_live::State,
     live_sideagents: sideagents_live::State,
     live_ssh: ssh_live::State,
     live_tasks: tasks_live::State,
@@ -506,9 +496,6 @@ impl Workbench {
             settings.default_agent_id = None;
         }
         settings.set_system_motion(theme.reduce_motion);
-        if options.safe_theme {
-            settings.launch_safe_theme();
-        }
         cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
                 this.stop_shortcut = Default::default();
@@ -631,7 +618,6 @@ impl Workbench {
             live_roles: Default::default(),
             live_routines: Default::default(),
             live_settings: settings_live::State::new(options),
-            live_sharing: Default::default(),
             live_sideagents: Default::default(),
             live_ssh: Default::default(),
             live_tasks: Default::default(),
@@ -794,11 +780,8 @@ fn main() -> ExitCode {
     if let Some(dir) = profile_dir.as_deref() {
         let profile = deep_links::instance::ProfileIdentity::for_live_launch(dir);
         let initial_urls: Vec<String> = initial_deep_link.iter().cloned().collect();
-        if deep_links::instance::try_forward_to_existing(
-            &profile,
-            &initial_urls,
-            options.safe_theme,
-        ) == deep_links::instance::ForwardResult::Forwarded
+        if deep_links::instance::try_forward_to_existing(&profile, &initial_urls)
+            == deep_links::instance::ForwardResult::Forwarded
         {
             return ExitCode::SUCCESS;
         }
@@ -848,7 +831,6 @@ fn main() -> ExitCode {
             if !kettu_urls.is_empty() {
                 let _ = tx.try_send(deep_links::ForwardedLaunch {
                     urls: kettu_urls,
-                    safe_theme: false,
                     activate: true,
                 });
             }
@@ -973,34 +955,6 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn safe_theme_flags_respect_explicit_false_values_and_option_terminator() {
-        let safe = |args: &str| {
-            Options::parse(args.split_whitespace().map(str::to_owned))
-                .unwrap()
-                .safe_theme
-        };
-        for args in [
-            "--safe-theme",
-            "--live --safe-mode",
-            "--local --safe-mode=yes",
-            "--safe-theme=ON --safe-mode=false",
-            "--safe-theme=1 --",
-        ] {
-            assert!(safe(args), "{args}");
-        }
-        for args in [
-            "",
-            "--safe-mode=off",
-            "--safe-theme=FALSE",
-            "--safe-mode=",
-            "--safe-theme=0",
-            "-- --safe-mode",
-        ] {
-            assert!(!safe(args), "{args}");
-        }
-    }
 
     #[test]
     fn startup_validates_size_and_keeps_local_data_isolated() {

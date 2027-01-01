@@ -65,26 +65,6 @@ impl Routes {
         }
         label
     }
-
-    fn rd_path(&self, t: Theme) -> (String, bool) {
-        let names = self
-            .chain
-            .iter()
-            .filter(|leg| leg.desktop)
-            .map(|leg| leg.label(t))
-            .collect::<Vec<_>>();
-        let community = self.chain.iter().any(|leg| leg.kind == "community");
-        let key = match (names.is_empty(), community) {
-            (true, true) => "hosts.page.rdPath.directOnlySkipCommunity",
-            (true, false) => "hosts.page.rdPath.directOnly",
-            (false, true) => "hosts.page.rdPath.withFallbackSkipCommunity",
-            (false, false) => "hosts.page.rdPath.withFallback",
-        };
-        (
-            t.setting(key).replace("{{relays}}", &names.join(" → ")),
-            !names.is_empty(),
-        )
-    }
 }
 
 impl Workbench {
@@ -235,29 +215,6 @@ impl Workbench {
         let revision = s.revision;
         let busy = self.live_hosts.is_busy();
         if let Some(routes) = &host.routes {
-            let (desc, ready) = routes.rd_path(t);
-            let badge = if ready {
-                status_pill(
-                    t,
-                    PillTone::Success,
-                    t.setting("hosts.page.rdPath.badgeRelayReady"),
-                )
-            } else {
-                status_pill(
-                    t,
-                    PillTone::Neutral,
-                    t.setting("hosts.page.rdPath.badgeDirectP2p"),
-                )
-            };
-            group = group.child(setting_row(
-                t,
-                "host-desktop-path",
-                rows,
-                false,
-                t.setting("hosts.page.rdPath.name"),
-                Some(&desc),
-                badge,
-            ));
             if routes.chain.len() > 1 {
                 let default = routes
                     .chain

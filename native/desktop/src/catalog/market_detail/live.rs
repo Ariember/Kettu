@@ -99,7 +99,6 @@ impl Workbench {
             .and_then(|d| d.detail.as_ref());
         let label = match target {
             LiveDetailTarget::BuiltinKettu => Some("Oinas"),
-            LiveDetailTarget::RemoteDesktop => Some(self.theme.tr("Remote Desktop", "远程桌面")),
             LiveDetailTarget::CatalogMcp(id) | LiveDetailTarget::InstalledMcp(id) => {
                 let installed = match detail {
                     Some(LiveDetailPayload::Mcp(mcp)) => Some(&mcp.status),
@@ -163,31 +162,15 @@ impl Workbench {
         let scroll = window.use_keyed_state(scroll_key, cx, |_, _| gpui::ScrollHandle::new());
         let scroll = scroll.read(cx).clone();
 
-        let is_remote_desktop = matches!(target, LiveDetailTarget::RemoteDesktop);
-        let can_refresh = target.rpc_args().is_some() || is_remote_desktop;
+        let can_refresh = target.rpc_args().is_some();
         let target_refresh = target.clone();
         let loading = self.live_market.is_detail_loading();
-        let rd_initialized = window.use_keyed_state("live-mkt-remote-desktop-init", cx, |_, _| {
-            std::cell::Cell::new(false)
-        });
-        if is_remote_desktop {
-            if !rd_initialized.read(cx).get() {
-                rd_initialized.read(cx).set(true);
-                self.open_market_nativeext_plugin("sh.kettu.remote-desktop", window, cx);
-            }
-        } else if rd_initialized.read(cx).get() {
-            rd_initialized.read(cx).set(false);
-        }
-        let rd_init_back = rd_initialized.clone();
 
         let computer_item = match &target {
             LiveDetailTarget::CatalogMcp(id) | LiveDetailTarget::InstalledMcp(id) => {
                 Some(("mcp", id.clone(), None))
             }
             LiveDetailTarget::CatalogSkill(id) => Some(("skill", id.clone(), None)),
-            LiveDetailTarget::RemoteDesktop => {
-                Some(("native", "sh.kettu.remote-desktop".to_string(), None))
-            }
             LiveDetailTarget::Community(id) => self
                 .live_market
                 .detail_data
@@ -220,7 +203,6 @@ impl Workbench {
                     layout,
                     self.market_detail_title(&target),
                     move |this, _window, cx| {
-                        rd_init_back.read(cx).set(false);
                         this.close_live_market_detail(cx);
                     },
                     cx,
@@ -271,50 +253,13 @@ impl Workbench {
                         t,
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if matches!(target_refresh, LiveDetailTarget::RemoteDesktop) {
-                            this.refresh_market_nativeext(cx);
-                        } else {
-                            this.request_live_market_detail(target_refresh.clone(), cx);
-                        }
+                        this.request_live_market_detail(target_refresh.clone(), cx);
                         cx.notify();
                     })),
                 )
             });
 
-        if is_remote_desktop {
-            // Unify Remote Desktop detail with Tier 3 Native Plugin Home (`nativeext`) so
-            // update checks, deferred updates, rollback, recall confirmation, and uninstall
-            // match the Installed -> Native extensions flow.
-            let nativeext_view = self.render_market_nativeext(window, cx);
-            return col()
-                .relative()
-                .w(px(width))
-                .h(px(height))
-                .bg(t.c("bg-app"))
-                .child(
-                    div()
-                        .relative()
-                        .w_full()
-                        .pt(px(layout.top))
-                        .pr(px(SCROLLBAR_WIDTH))
-                        .pb(px(8.))
-                        .child(
-                            div()
-                                .absolute()
-                                .top_0()
-                                .left_0()
-                                .right_0()
-                                .h(px(layout.top))
-                                .window_control_area(WindowControlArea::Drag),
-                        )
-                        .child(div().w(px(col_w)).mx_auto().child(back_bar)),
-                )
-                .child(div().flex_1().min_h_0().w_full().child(nativeext_view))
-                .into_any_element();
-        }
-
         let content = match &target {
-            LiveDetailTarget::RemoteDesktop => col(),
             LiveDetailTarget::BuiltinKettu => self
                 .render_live_market_builtin_kettu_body(two_cols, cx)
                 .child(self.render_external_mcp_section(window, cx))

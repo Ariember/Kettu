@@ -1,12 +1,12 @@
 //! Live wire models and request/response state for extended Settings > Agents controls:
 //! proxy status/test, credential recovery, shared account checks, native providers,
-//! reset credits, Claude/Codebuddy settings, single-model pinning, agent ordering,
-//! session listing, and report drafting.
+//! reset credits, Claude/Codebuddy settings, single-model pinning, agent ordering
+//! and session listing.
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use gpui::{AppContext as _, Context, Entity, PathPromptOptions, Subscription, Window};
-use gpui_component::input::{InputEvent, InputState, TextareaState};
+use gpui_component::input::{InputEvent, InputState};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -329,30 +329,6 @@ pub(crate) enum LiveAgentSessionsLoad {
     Failed(String),
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct LiveDraftReport {
-    pub(crate) draft: Option<String>,
-    pub(crate) agent: Option<String>,
-    pub(crate) fallback_from: Option<String>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum LiveDraftReportLoad {
-    Loading,
-    Ready(LiveDraftReport),
-    Failed(String),
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct LiveDraftReportContext {
-    pub(crate) origin: Option<String>,
-    pub(crate) session_id: Option<String>,
-    pub(crate) agent_id: Option<String>,
-    pub(crate) agent_name: Option<String>,
-    pub(crate) error: Option<String>,
-}
-
 #[allow(dead_code)]
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -606,15 +582,6 @@ pub(crate) struct LiveAgentControlsState {
     pub(crate) sessions_all_folders: HashMap<String, bool>,
     pub(crate) sessions_token: Option<(u32, String)>,
     pub(crate) sessions_loading_more: Option<(u32, String)>,
-    pub(crate) draft_report: Option<LiveDraftReportLoad>,
-    pub(crate) draft_report_token: Option<u32>,
-    pub(crate) draft_report_panel_open: bool,
-    pub(crate) draft_report_context: Option<LiveDraftReportContext>,
-    pub(crate) draft_report_input: Option<Entity<TextareaState>>,
-    pub(crate) draft_report_observe: Option<Subscription>,
-    pub(crate) draft_report_pending_fill: Option<String>,
-    pub(crate) draft_report_user_edited: bool,
-    pub(crate) draft_report_applied: Option<String>,
     pub(crate) reveal_place_token: Option<u32>,
     pub(crate) expanded_official_account: Option<String>,
     pub(crate) env_drafts: HashMap<(String, String), LiveAgentEnvDraft>,
@@ -665,15 +632,6 @@ impl LiveAgentControlsState {
         self.sessions_all_folders.clear();
         self.sessions_token = None;
         self.sessions_loading_more = None;
-        self.draft_report = None;
-        self.draft_report_token = None;
-        self.draft_report_panel_open = false;
-        self.draft_report_context = None;
-        self.draft_report_input = None;
-        self.draft_report_observe = None;
-        self.draft_report_pending_fill = None;
-        self.draft_report_user_edited = false;
-        self.draft_report_applied = None;
         self.reveal_place_token = None;
         self.expanded_official_account = None;
         self.env_drafts.clear();
@@ -745,22 +703,6 @@ impl LiveAgentControlsState {
         }
         self.sessions
             .insert(agent_id, LiveAgentSessionsLoad::Ready(page));
-    }
-
-    pub(crate) fn take_draft_fill(&mut self, current_value: &str) -> Option<String> {
-        let pending = self.draft_report_pending_fill.take()?;
-        if self.draft_report_user_edited {
-            return None;
-        }
-        if current_value.trim().is_empty()
-            || self.draft_report_applied.as_deref() == Some(current_value)
-        {
-            self.draft_report_applied = Some(pending.clone());
-            Some(pending)
-        } else {
-            self.draft_report_user_edited = true;
-            None
-        }
     }
 
     pub(crate) fn proxy_test_for(
@@ -1904,162 +1846,6 @@ impl Workbench {
         );
     }
 
-    pub(crate) fn request_live_draft_report(
-        &mut self,
-        origin: Option<&str>,
-        session_id: Option<&str>,
-        agent_id: Option<&str>,
-        error: Option<&str>,
-        cx: &mut Context<Self>,
-    ) {
-        if self.live.is_none()
-            || self
-                .live_settings
-                .agents_extra
-                .controls
-                .draft_report_token
-                .is_some()
-        {
-            return;
-        }
-        let language = if self.theme.zh { "zh-CN" } else { "en" };
-        let payload = json!({
-            "action": "agentDraftReport",
-            "origin": origin,
-            "sessionId": session_id,
-            "agentId": agent_id,
-            "error": error,
-            "language": language
-        });
-        self.live_settings.agents_extra.controls.draft_report = Some(LiveDraftReportLoad::Loading);
-        if let Some(token) = self.send_service("settings", self.active, payload, cx) {
-            self.live_settings.agents_extra.controls.draft_report_token = Some(token);
-        } else {
-            self.live_settings.agents_extra.controls.draft_report =
-                Some(LiveDraftReportLoad::Failed(localize_agent_error(
-                    "request_failed",
-                    Some("draftReport"),
-                    self.theme,
-                )));
-        }
-        cx.notify();
-    }
-
-    /// Opens the AI-drafted problem report bridge panel and requests `agents.draftReport`.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn open_live_draft_report(
-        &mut self,
-        origin: Option<&str>,
-        session_id: Option<&str>,
-        agent_id: Option<&str>,
-        agent_name: Option<&str>,
-        error: Option<&str>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let placeholder = self.theme.setting("report:whatPlaceholder").to_owned();
-        let input = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .auto_grow(3, 7)
-                .placeholder(placeholder)
-        });
-        let observe = cx.observe(&input, |this, entity, cx| {
-            let val = entity.read(cx).value().to_string();
-            let controls = &mut this.live_settings.agents_extra.controls;
-            if controls.draft_report_applied.as_deref() != Some(val.as_str())
-                && !val.trim().is_empty()
-            {
-                controls.draft_report_user_edited = true;
-            }
-            cx.notify();
-        });
-        let controls = &mut self.live_settings.agents_extra.controls;
-        controls.draft_report_panel_open = true;
-        controls.draft_report_context = Some(LiveDraftReportContext {
-            origin: origin.map(str::to_owned),
-            session_id: session_id.map(str::to_owned),
-            agent_id: agent_id.map(str::to_owned),
-            agent_name: agent_name.map(str::to_owned),
-            error: error.map(str::to_owned),
-        });
-        controls.draft_report_input = Some(input.clone());
-        controls.draft_report_observe = Some(observe);
-        controls.draft_report_pending_fill = None;
-        controls.draft_report_user_edited = false;
-        controls.draft_report_applied = None;
-        controls.draft_report_token = None;
-        input.update(cx, |state, cx| state.focus(window, cx));
-        self.request_live_draft_report(origin, session_id, agent_id, error, cx);
-    }
-
-    pub(crate) fn close_live_draft_report(&mut self, cx: &mut Context<Self>) {
-        let controls = &mut self.live_settings.agents_extra.controls;
-        controls.draft_report_panel_open = false;
-        controls.draft_report_token = None;
-        controls.draft_report_pending_fill = None;
-        cx.notify();
-    }
-
-    /// Hands the current drafted description off into GPUI's full Problem Report page.
-    pub(crate) fn open_full_problem_report_with_draft(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let text = {
-            let controls = &self.live_settings.agents_extra.controls;
-            let from_input = controls
-                .draft_report_input
-                .as_ref()
-                .map(|inp| inp.read(cx).value().trim().to_owned())
-                .filter(|s| !s.is_empty());
-            from_input.or_else(|| match &controls.draft_report {
-                Some(LiveDraftReportLoad::Ready(report)) => report.draft.clone(),
-                _ => None,
-            })
-        };
-        self.live_settings
-            .agents_extra
-            .controls
-            .draft_report_panel_open = false;
-        self.show_problem_report(false, window, cx);
-        if let Some(draft) = text
-            && let Some(editor) = self.live_settings.system.diagnostics.editor.as_ref()
-        {
-            editor
-                .description
-                .update(cx, |state, cx| state.set_value(draft, window, cx));
-        }
-    }
-
-    /// Applies the latest ready agent draft into the open Problem Report dialog's description box.
-    pub(crate) fn apply_live_draft_to_report_editor(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let draft = match &self.live_settings.agents_extra.controls.draft_report {
-            Some(LiveDraftReportLoad::Ready(report)) => report.draft.clone(),
-            _ => None,
-        };
-        if let Some(text) = draft
-            && let Some(editor) = self.live_settings.system.diagnostics.editor.as_ref()
-        {
-            self.live_settings
-                .agents_extra
-                .controls
-                .draft_report_applied = Some(text.clone());
-            self.live_settings
-                .agents_extra
-                .controls
-                .draft_report_pending_fill = None;
-            editor
-                .description
-                .update(cx, |state, cx| state.set_value(text, window, cx));
-            cx.notify();
-        }
-    }
-
     /// Reveals an existing agent config folder or file on the local host without sending raw paths.
     pub(crate) fn reveal_live_agent_place(
         &mut self,
@@ -3051,31 +2837,6 @@ impl Workbench {
             cx.notify();
             return true;
         }
-        if controls.draft_report_token == Some(token) {
-            controls.draft_report_token = None;
-            controls.draft_report = Some(match result {
-                Ok(val) => match serde_json::from_value::<LiveDraftReport>(val.clone()) {
-                    Ok(draft) => {
-                        if let Some(text) = draft.draft.clone() {
-                            controls.draft_report_pending_fill = Some(text);
-                        }
-                        LiveDraftReportLoad::Ready(draft)
-                    }
-                    Err(_) => LiveDraftReportLoad::Failed(localize_agent_error(
-                        "request_failed",
-                        Some("draftReport"),
-                        self.theme,
-                    )),
-                },
-                Err(code) => LiveDraftReportLoad::Failed(localize_agent_error(
-                    code,
-                    Some("draftReport"),
-                    self.theme,
-                )),
-            });
-            cx.notify();
-            return true;
-        }
         if controls.reveal_place_token == Some(token) {
             controls.reveal_place_token = None;
             if let Err(code) = result {
@@ -3383,12 +3144,6 @@ mod tests {
             }
             other => panic!("unexpected sessions state: {other:?}"),
         }
-
-        state.draft_report_pending_fill = Some("Auto summary".into());
-        assert_eq!(state.take_draft_fill("").as_deref(), Some("Auto summary"));
-        state.draft_report_pending_fill = Some("Later overwrite".into());
-        assert_eq!(state.take_draft_fill("User typed text"), None);
-        assert!(state.draft_report_user_edited);
     }
 
     #[test]

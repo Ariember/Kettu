@@ -18,12 +18,10 @@ mod migration;
 mod panels;
 mod providers;
 mod publishing;
-mod rd;
 mod remote;
 mod roles;
 mod selection;
 mod services;
-mod sharing;
 mod sideagents;
 mod sidechat;
 mod thread_media;
@@ -76,12 +74,6 @@ struct Resume {
     search_archives: Option<Value>,
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     viewer: Option<Value>,
-    #[serde(
-        default,
-        rename = "nativeThemeIcons",
-        skip_serializing_if = "Option::is_none"
-    )]
-    native_theme_icons: Option<Vec<String>>,
     rows: HashMap<String, Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     preview: Option<Value>,
@@ -144,7 +136,6 @@ impl Resume {
             archives: Management::default(),
             search_archives: None,
             viewer: None,
-            native_theme_icons: None,
             rows: HashMap::new(),
             preview: None,
             visible: true,
@@ -224,8 +215,6 @@ struct Local {
     panels: panels::State,
     providers: providers::State,
     publishing: publishing::State,
-    rd: rd::State,
-    sharing: sharing::State,
     sideagents: sideagents::State,
     sidechat: sidechat::State,
     turn_edits: turn_edits::State,
@@ -320,8 +309,6 @@ impl Local {
             panels: Default::default(),
             providers: Default::default(),
             publishing: Default::default(),
-            rd: Default::default(),
-            sharing: Default::default(),
             sideagents: Default::default(),
             sidechat: Default::default(),
             turn_edits: Default::default(),
@@ -416,9 +403,6 @@ impl Local {
                     return Ok(vec![]);
                 }
                 if *service == "insights" && self.start_insight(path, resume, id, *token, data) {
-                    return Ok(vec![]);
-                }
-                if *service == "sharing" && self.start_sharing_install(path, id, *token, data) {
                     return Ok(vec![]);
                 }
                 if *service == "providers" && self.start_provider_request(path, id, *token, data) {
@@ -934,8 +918,6 @@ fn serve_profile(
                 services.poll_providers(path, responses)?;
                 services.poll_board(path, &resume, responses)?;
                 services.poll_insights(path, &resume, responses)?;
-                services.poll_sharing(path, responses)?;
-                services.sync_rd_settings();
                 if services
                     .board_live
                     .next_deadline_ms()
@@ -972,11 +954,9 @@ fn serve_profile(
                         && !services.providers.busy()
                         && !services.migration.busy()
                         && !services.insights.busy()
-                        && !services.sharing.busy()
                         && services.linkpreview.pending == 0
                         && !services.publishing.busy()
                         && !services.sidechat.busy()
-                        && !services.rd.active()
                         && !services.webhooks.busy()
                     {
                         break;

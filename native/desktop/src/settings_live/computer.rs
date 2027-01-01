@@ -227,15 +227,10 @@ impl Workbench {
         }
     }
 
-    pub(crate) fn has_desktop_viewers(&self) -> bool {
-        self.live_sharing
-            .snapshot
-            .as_ref()
-            .is_some_and(|s| s.viewer_count > 0 || s.controller.is_some())
-    }
-
     pub(crate) fn computer_stop_shortcut(&self) -> Option<&str> {
-        (self.live_settings.computer.holding || self.has_desktop_viewers())
+        self.live_settings
+            .computer
+            .holding
             .then(|| self.configured_stop_shortcut())
     }
 
@@ -324,9 +319,6 @@ impl Workbench {
     }
 
     pub(crate) fn stop_computer_use(&mut self, cx: &mut Context<Self>) {
-        if self.has_desktop_viewers() {
-            self.stop_live_sharing(cx);
-        }
         if self.live_settings.computer.holding {
             if self.live_settings.computer.hold.target_host_name.is_some() {
                 self.stop_session_computer_use(cx);

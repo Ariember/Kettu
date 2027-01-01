@@ -1112,10 +1112,6 @@ fn native_service_snapshots_match_the_desktop_wire() {
     let bridge: crate::providers_live::BridgeSnapshot =
         serde_json::from_value(read("providerBridge", "status")).unwrap();
     assert!(bridge.revision > 0);
-    let sharing: crate::sharing_live::Snapshot =
-        serde_json::from_value(read("sharing", "status")).unwrap();
-    assert!(!sharing.enabled);
-    assert_eq!(sharing.viewer_count, 0);
     let published: crate::settings_live::publishing::Status =
         serde_json::from_value(read("settings", "artifactSharing")["status"].take()).unwrap();
     assert!(!published.signed_in);
@@ -1123,7 +1119,6 @@ fn native_service_snapshots_match_the_desktop_wire() {
     assert!(read("roles", "list")["roles"].is_array());
     assert_eq!(read("admin", "storageStats")["stats"]["total"], 0);
     assert_eq!(read("computer", "status")["held"], false);
-    assert_eq!(read("rd", "list")["sessions"], json!([]));
     finish(connection);
 }
 
@@ -1151,9 +1146,7 @@ fn native_services_reject_invalid_requests_before_side_effects() {
         ("migration", json!({"action":"migration.importSession"})),
         ("insights", json!({"action":"outline"})),
         ("computer", json!({"action":"takeOver"})),
-        ("rd", json!({"action":"open","hostId":null})),
         ("devices", json!({"action":"input"})),
-        ("sharing", json!({"action":"start","confirmed":false})),
         (
             "linkpreview",
             json!({"action":"preview","url":"http://127.0.0.1/"}),

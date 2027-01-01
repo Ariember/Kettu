@@ -1432,12 +1432,6 @@ fn render_agents_common(
         )
     };
 
-    let draft_report_panel = if live {
-        this.render_live_draft_report_panel(window, cx)
-    } else {
-        None
-    };
-
     let task_confirm_panel = if live && this.live_settings.agents_extra.task_confirm.is_some() {
         Some(render_agent_task_confirm_card(this, cx))
     } else {
@@ -1450,7 +1444,6 @@ fn render_agents_common(
             t.setting("sections.agents"),
             t.setting("pages.agents"),
         ))
-        .when_some(draft_report_panel, |el, panel| el.child(panel))
         .child(list_header)
         .when_some(task_confirm_panel, |el, panel| el.child(panel))
         .child(list_section)
@@ -2106,11 +2099,6 @@ fn render_agent_detail_page(
         };
         this.ensure_agent_proxy(Some(&agent.id), saved, window, cx);
     }
-    let detail_draft_report_panel = if live {
-        this.render_live_draft_report_panel(window, cx)
-    } else {
-        None
-    };
     let provider_section =
         super::providers::agent_section(this, &agent.id, &agent.name, &agent.harness_id, cx);
     if live {
@@ -3286,12 +3274,6 @@ fn render_agent_detail_page(
         ));
     }
 
-    if live {
-        cfg_card = cfg_card.child(bridge_panels::render_diagnostics_row(
-            this, agent, flashed, cx,
-        ));
-    }
-
     let sessions_bridge_section = live
         .then(|| bridge_panels::render_sessions_bridge_section(this, agent, flashed, cx))
         .flatten();
@@ -3570,7 +3552,6 @@ fn render_agent_detail_page(
             None,
         ))
         .child(cfg_card)
-        .when_some(detail_draft_report_panel, |el, panel| el.child(panel))
         .when_some(sessions_bridge_section, |el, sec| el.child(sec))
         .when_some(capabilities_section, |el, sec| el.child(sec))
         .child(div().mt(px(20.)).child(danger_card))

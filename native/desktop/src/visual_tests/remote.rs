@@ -45,8 +45,6 @@ pub(super) async fn exercise(
         })
     })?;
 
-    let rd_loaded = Arc::new(AtomicBool::new(false));
-    let rd_loaded_flag = rd_loaded.clone();
     let weak = view.downgrade();
     cx.spawn(async move |cx| {
         while let Ok(line) = commands.recv().await {
@@ -350,15 +348,8 @@ pub(super) async fn exercise(
                                 next["relay"]["pools"].as_array_mut().unwrap().swap(0, 1);
                                 app.receive_hosting(id, token, Ok(next), window, cx);
                             }
-                            ("sharing", "status") => {
-                                app.receive_sharing(id, token, Ok(sharing_snapshot()), window, cx);
-                            }
                             ("access", "list") => {
                                 app.receive_access(id, token, Ok(access_snapshot()), window, cx);
-                            }
-                            ("rd", "list") => {
-                                app.receive_rd(id, token, Ok(rd_hosts_list()), window, cx);
-                                rd_loaded_flag.store(true, Ordering::SeqCst);
                             }
                             ("settings", "desktopPermissions") => {
                                 app.receive_settings(id, token, Ok(super::services::desktop_permissions()), window, cx);
@@ -413,17 +404,11 @@ pub(super) async fn exercise(
     cx.update(|window, cx| {
         view.update(cx, |app, cx| app.open_host_settings(window, cx));
     })?;
-    wait_for(
-        "remote hosts, hosting, sharing and access",
-        view,
-        cx,
-        |app| {
-            app.live_hosts.snapshot.is_some()
-                && app.live_hosts.incoming.snapshot.is_some()
-                && app.live_sharing.snapshot.is_some()
-                && app.live_access.snapshot.is_some()
-        },
-    )
+    wait_for("remote hosts, hosting and access", view, cx, |app| {
+        app.live_hosts.snapshot.is_some()
+            && app.live_hosts.incoming.snapshot.is_some()
+            && app.live_access.snapshot.is_some()
+    })
     .await?;
     cx.update(|_, cx| {
         let app = view.read(cx);
@@ -441,12 +426,6 @@ pub(super) async fn exercise(
         assert!(app.live_hosts.confirm_remove.is_none());
         let hosting = app.live_hosts.incoming.snapshot.as_ref().unwrap();
         assert_eq!(hosting.state, crate::hosts_live::incoming::HostState::Off);
-        let sharing = app.live_sharing.snapshot.as_ref().unwrap();
-        assert_eq!(sharing.state, crate::sharing_live::SharingPhase::Off);
-        assert!(!sharing.installed);
-        assert!(!sharing.enabled);
-        assert!(!sharing.permissions_ready);
-        assert!(!sharing.show_global_indicator());
     })?;
     frame(path, "remote-settings", cx).await?;
     scope::exercise(path, view, cx, &selected).await?;
@@ -740,43 +719,7 @@ pub(super) async fn exercise(
                 && app.settings.section == SectionId::Remote
         },
     )?;
-    // Frame 2: Remote Desktop hub host picker with online, P2P-only and offline hosts.
-    cx.update(|window, cx| {
-        view.update(cx, |app, cx| {
-            app.close_settings(window, cx);
-            app.navigate(Page::RemoteDesktop, window, cx);
-        });
-    })?;
-    wait_for("remote desktop host list", view, cx, |_| {
-        rd_loaded.load(Ordering::SeqCst)
-    })
-    .await?;
-    frame(path, "remote-desktop-hosts", cx).await?;
-
-    // Frame 3: Remote Desktop hub read-only empty state via push host list update.
-    cx.update(|window, cx| {
-        view.update(cx, |app, cx| {
-            app.receive_rd(0, 0, Ok(rd_empty_hosts_event()), window, cx);
-        });
-    })?;
-    frame(path, "remote-desktop-empty", cx).await?;
-
-    // Frame 4: Local desktop sharing off state with required system permissions notice.
-    cx.update(|window, cx| {
-        view.update(cx, |app, cx| {
-            app.receive_sharing(0, 0, Ok(sharing_permissions_snapshot()), window, cx);
-            let sharing = app.live_sharing.snapshot.as_ref().unwrap();
-            assert_eq!(sharing.revision, 2);
-            assert_eq!(sharing.state, crate::sharing_live::SharingPhase::Off);
-            assert!(!sharing.enabled);
-            assert!(!sharing.permissions_ready);
-            assert_eq!(sharing.reason.as_deref(), Some("permissions_required"));
-            assert!(!sharing.show_global_indicator());
-        });
-    })?;
-    frame(path, "remote-sharing-permissions", cx).await?;
-
-    // Frame 5: Settings > Model providers with uninstalled protocol bridge and edit form open.
+    // Frame 2: Settings > Model providers with uninstalled protocol bridge and edit form open.
     cx.update(|window, cx| {
         view.update(cx, |app, cx| {
             app.settings.open_section(SectionId::Providers);
@@ -929,57 +872,6 @@ pub(super) fn access_snapshot() -> Value {
     })
 }
 
-fn rd_hosts_list() -> Value {
-    json!({
-        "hosts": [
-            {
-                "id": "00000000000000000000000000000001",
-                "name": "Studio Mac",
-                "platform": "darwin",
-                "online": true,
-                "state": "online",
-                "version": "0.9.4",
-                "via": "lan",
-                "supportsDataLane": true,
-                "supportsP2p": true,
-                "onBlockedRdRelay": false
-            },
-            {
-                "id": "00000000000000000000000000000003",
-                "name": "Windows Lab",
-                "platform": "win32",
-                "online": true,
-                "state": "online",
-                "version": "0.9.4",
-                "via": "relay",
-                "supportsDataLane": true,
-                "supportsP2p": true,
-                "onBlockedRdRelay": true
-            },
-            {
-                "id": "00000000000000000000000000000002",
-                "name": "Build Box",
-                "platform": "linux",
-                "online": false,
-                "state": "offline",
-                "version": "0.9.3",
-                "via": null,
-                "supportsDataLane": false,
-                "supportsP2p": false,
-                "onBlockedRdRelay": false
-            }
-        ],
-        "session": null
-    })
-}
-
-fn rd_empty_hosts_event() -> Value {
-    json!({
-        "event": "hosts",
-        "hosts": []
-    })
-}
-
 pub(super) fn providers_snapshot() -> Value {
     json!({
         "revision": 1,
@@ -1049,33 +941,6 @@ pub(super) fn providers_snapshot() -> Value {
     })
 }
 
-fn sharing_snapshot() -> Value {
-    json!({
-        "revision": 1,
-        "supported": true,
-        "listening": false,
-        "installed": false,
-        "enabled": false,
-        "permissionsReady": false,
-        "viewerCount": 0,
-        "state": "off"
-    })
-}
-
-fn sharing_permissions_snapshot() -> Value {
-    json!({
-        "revision": 2,
-        "supported": true,
-        "listening": true,
-        "installed": true,
-        "enabled": false,
-        "permissionsReady": false,
-        "viewerCount": 0,
-        "state": "off",
-        "reason": "permissions_required"
-    })
-}
-
 fn provider_bridge_snapshot() -> Value {
     json!({
         "revision": 1,
@@ -1096,7 +961,6 @@ mod tests {
             incoming::{HostState as HostingState, Snapshot as HostingSnapshot},
         },
         providers_live::Snapshot as ProvidersSnapshot,
-        sharing_live::{SharingPhase, Snapshot as SharingSnapshot},
     };
 
     #[test]
@@ -1123,29 +987,6 @@ mod tests {
         assert!(hosting.devices.is_empty());
         assert!(hosting.pairing.is_none());
 
-        let sharing: SharingSnapshot = serde_json::from_value(sharing_snapshot()).unwrap();
-        assert_eq!(sharing.revision, 1);
-        assert!(sharing.supported);
-        assert!(!sharing.listening);
-        assert!(!sharing.installed);
-        assert!(!sharing.enabled);
-        assert!(!sharing.permissions_ready);
-        assert_eq!(sharing.viewer_count, 0);
-        assert_eq!(sharing.state, SharingPhase::Off);
-        assert!(!sharing.show_global_indicator());
-
-        let sharing_perm: SharingSnapshot =
-            serde_json::from_value(sharing_permissions_snapshot()).unwrap();
-        assert_eq!(sharing_perm.revision, 2);
-        assert!(sharing_perm.supported);
-        assert!(sharing_perm.listening);
-        assert!(sharing_perm.installed);
-        assert!(!sharing_perm.enabled);
-        assert!(!sharing_perm.permissions_ready);
-        assert_eq!(sharing_perm.state, SharingPhase::Off);
-        assert_eq!(sharing_perm.reason.as_deref(), Some("permissions_required"));
-        assert!(!sharing_perm.show_global_indicator());
-
         let access: AccessSnapshot = serde_json::from_value(access_snapshot()).unwrap();
         assert_eq!(access.revision, 1);
         assert_eq!(access.devices.count(), Some(0));
@@ -1166,20 +1007,5 @@ mod tests {
         assert_eq!(bridge["state"], "idle");
         assert!(bridge.get("progress").is_none());
         assert!(bridge.get("reason").is_none());
-
-        let rd = rd_hosts_list();
-        assert!(rd["session"].is_null());
-        let rd_hosts = rd["hosts"].as_array().unwrap();
-        assert_eq!(rd_hosts.len(), 3);
-        assert!(rd_hosts.iter().any(|h| h["online"].as_bool() == Some(true)));
-        assert!(
-            rd_hosts
-                .iter()
-                .any(|h| h["online"].as_bool() == Some(false))
-        );
-
-        let empty = rd_empty_hosts_event();
-        assert_eq!(empty["event"], "hosts");
-        assert_eq!(empty["hosts"].as_array().unwrap().len(), 0);
     }
 }

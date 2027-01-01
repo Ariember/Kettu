@@ -16,7 +16,7 @@ use std::{
     path::Path,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicU8, Ordering},
     },
 };
 
@@ -117,95 +117,30 @@ impl Developer {
 }
 
 #[derive(Clone, Default)]
-pub(super) struct Reports {
-    dropped: Arc<AtomicBool>,
-}
+pub(super) struct Logs;
 
-impl Reports {
+impl Logs {
     pub(super) fn respond(&self, data: &Value) -> Value {
         let logs = if cfg!(windows) {
             r"C:\KettuFixture\logs"
         } else {
             "/kettu-fixture/logs"
         };
-        match data["command"].as_str() {
-            Some("status") => assert_eq!(*data, json!({"action":"diagnostics","command":"status"})),
-            Some("prepare") => {
-                assert_eq!(
-                    *data,
-                    json!({"action":"diagnostics","command":"prepare",
-                    "description":"x","range":"hour","verbose":false,"titles":false,"messages":false})
-                );
-                return json!({"id":5,"size":10,
-                    "files":[{"path":"summary.txt","size":10}],"localOnly":false});
-            }
-            Some("preview") => {
-                assert_eq!(
-                    *data,
-                    json!({"action":"diagnostics","command":"preview",
-                    "id":5,"file":"summary.txt","offset":0})
-                );
-                return json!({"text":"demo only\n","more":false});
-            }
-            Some("drop") => {
-                assert_eq!(
-                    *data,
-                    json!({"action":"diagnostics","command":"drop","id":5})
-                );
-                assert!(!self.dropped.swap(true, Ordering::SeqCst));
-            }
-            _ => panic!("unexpected diagnostics operation"),
-        }
-        json!({"folder":logs,"recordingUntil":0,"verboseUntil":0,"recorded":false})
+        assert_eq!(*data, json!({"action":"diagnostics","command":"status"}));
+        json!({"folder":logs,"verboseUntil":0})
     }
 
     pub(super) async fn exercise(
         &self,
-        path: &Path,
         view: &Entity<Workbench>,
         cx: &mut AsyncWindowContext,
     ) -> Result<()> {
-        wait_for("advanced diagnostics", view, cx, |app| {
+        wait_for("advanced log status", view, cx, |app| {
             app.live_settings.system.diagnostics.status.is_some()
         })
         .await?;
-        hit("diagnostics-report", cx).await?;
-        check(view, cx, "open report draft", |app, _| {
-            app.report_dialog_open()
-        })?;
-        frame(path, "report", cx).await?;
-        key("x", cx).await?;
-        check(view, cx, "report description receives focus", |app, cx| {
-            app.live_settings
-                .system
-                .diagnostics
-                .editor
-                .as_ref()
-                .is_some_and(|editor| editor.description.read(cx).value().as_ref() == "x")
-        })?;
-        hit("report-view", cx).await?;
-        wait_for("local report preview", view, cx, |app| {
-            app.live_settings
-                .system
-                .diagnostics
-                .editor
-                .as_ref()
-                .and_then(|editor| editor.preview.as_ref())
-                .is_some_and(|preview| preview.text == "demo only\n" && preview.approval.is_none())
-        })
-        .await?;
-        frame(path, "report-preview", cx).await?;
-        key("escape", cx).await?;
-        wait_for("dispose report preview", view, cx, |app| {
-            let state = &app.live_settings.system.diagnostics;
-            self.dropped.load(Ordering::SeqCst)
-                && state.pending.is_none()
-                && state.editor.is_none()
-                && !state.failed
-        })
-        .await?;
-        check(view, cx, "Escape returns to Advanced", |app, _| {
-            !app.report_dialog_open()
+        check(view, cx, "log status stays on Advanced", |app, _| {
+            !app.live_settings.system.diagnostics.failed
                 && app.overlay == Some(Overlay::Settings)
                 && app.settings.section == SectionId::Advanced
         })

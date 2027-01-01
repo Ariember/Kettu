@@ -9,17 +9,15 @@ pub(crate) enum SidebarPage {
     Routines,
     Marketplace,
     Usage,
-    RemoteDesktop,
 }
 
 impl SidebarPage {
-    pub(crate) const ALL: [Self; 6] = [
+    pub(crate) const ALL: [Self; 5] = [
         Self::Overview,
         Self::Artifacts,
         Self::Routines,
         Self::Marketplace,
         Self::Usage,
-        Self::RemoteDesktop,
     ];
 
     pub(crate) fn index(self) -> usize {
@@ -33,7 +31,6 @@ impl SidebarPage {
             Self::Routines => "appearance-sidebar-routines",
             Self::Marketplace => "appearance-sidebar-marketplace",
             Self::Usage => "appearance-sidebar-usage",
-            Self::RemoteDesktop => "appearance-sidebar-remoteDesktop",
         }
     }
 
@@ -44,7 +41,6 @@ impl SidebarPage {
             Self::Routines => t.setting("appearance.sidebarPages.routines"),
             Self::Marketplace => t.setting("appearance.sidebarPages.marketplace"),
             Self::Usage => t.setting("appearance.sidebarPages.usage"),
-            Self::RemoteDesktop => t.setting("appearance.sidebarPages.remoteDesktop"),
         }
     }
 }
@@ -295,7 +291,7 @@ mod tests {
             sidebar_auto_follow: false,
             ..Preferences::default()
         };
-        initial.sidebar_order.swap(0, 5);
+        initial.sidebar_order.swap(0, 4);
         initial.sidebar_pages[2] = false;
         initial.fonts.insert("prose".into(), "A User Face".into());
         initial.fonts.insert("proseCjk".into(), "思源宋体".into());
@@ -308,7 +304,7 @@ mod tests {
         let before = capture(&restored);
         assert_eq!(before["appearance"], value["appearance"]);
         assert_eq!(before["appearance"]["appIcon"], "origami-night");
-        assert_eq!(before["appearance"]["sidebarOrder"][0], "remoteDesktop");
+        assert_eq!(before["appearance"]["sidebarOrder"][0], "usage");
         assert!(!restored.sidebar_auto_follow);
         restored.fonts.remove("prose");
         assert_eq!(

@@ -680,7 +680,6 @@ impl Workbench {
             || self.remote_folder_picker_open()
             || self.edit_project_dialog_open()
             || self.migration_dialog_open()
-            || self.report_dialog_open()
             || self.installed_notes_open()
             || self.hosting_dialog_open()
         {

@@ -2,7 +2,6 @@ pub(crate) mod artifacts;
 mod bots;
 pub(crate) mod kit;
 mod overview;
-mod remote_desktop;
 mod usage;
 
 pub(crate) use artifacts::deck_card_glow;
@@ -16,7 +15,6 @@ pub(crate) struct Pages {
     artifacts: artifacts::ArtifactsState,
     pub(crate) usage: usage::UsageState,
     bots: bots::BotsState,
-    remote_desktop: remote_desktop::RemoteDesktopState,
     subscriptions: Vec<gpui::Subscription>,
     last_zh: Option<bool>,
 }
@@ -44,7 +42,6 @@ impl Workbench {
             Page::Artifacts => self.render_artifacts_page(width, height, window, cx),
             Page::Usage => self.render_usage_page(width, height, window, cx),
             Page::Bots => self.render_bots_page(width, height, window, cx),
-            Page::RemoteDesktop => self.render_remote_desktop_page(width, height, window, cx),
             _ => gpui::div()
                 .w(gpui::px(width.max(0.0)))
                 .h(gpui::px(height.max(0.0)))

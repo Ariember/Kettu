@@ -191,7 +191,7 @@ fn live_market_installed_builtin_loads_agents_and_dispatches_edits() {
                             "name": "kettu",
                             "title": "Oinas",
                             "running": true,
-                            "disabledGroups": ["reports"],
+                            "disabledGroups": ["ssh"],
                             "disabledTools": [],
                             "offAgents": [],
                             "tools": [
@@ -205,9 +205,9 @@ fn live_market_installed_builtin_loads_agents_and_dispatches_edits() {
                                     "core": true
                                 },
                                 {
-                                    "name": "submit_report",
-                                    "description": "Draft a problem report",
-                                    "group": "reports",
+                                    "name": "ssh_run",
+                                    "description": "Run a command on a saved server",
+                                    "group": "ssh",
                                     "off": true,
                                     "bytes": 800,
                                     "alwaysLoad": false,

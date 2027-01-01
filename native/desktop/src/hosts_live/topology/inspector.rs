@@ -22,7 +22,7 @@ use super::{
         AccountState, DisconnectPlan, EndKind, FleetReport, LinkDirection, POOL_INSPECTOR_ORDER,
         PathKind, RelayPool, RelayState, RttScope, TopoEnd, TopoLink, TopoRelay, Topology,
         disconnect_plan, failover_order, format_bytes, format_since, how_text, link_direction,
-        pool_nodes, pool_relays_text, relay_state_text, remote_desktop_allowed, rtt_text, via_name,
+        pool_nodes, pool_relays_text, relay_state_text, rtt_text, via_name,
     },
 };
 
@@ -981,37 +981,6 @@ impl Workbench {
             .child(chips)
             .child(note(t, t.setting("remote.topology.inspector.failoverNote")));
 
-        // Remote desktop permission on this path.
-        let rd_ok = remote_desktop_allowed(&link.via);
-        let rd_text = if rd_ok {
-            t.setting("remote.topology.inspector.rdYes").to_owned()
-        } else {
-            t.setting("remote.topology.inspector.rdNo")
-                .replace("{{path}}", via_name(t, &link.via))
-        };
-        let rd_sec = col()
-            .gap(px(5.))
-            .child(section_head(
-                t,
-                t.setting("remote.topology.inspector.remoteDesktop"),
-                None,
-            ))
-            .child(
-                row()
-                    .gap(px(6.))
-                    .items_start()
-                    .child(icon(
-                        if rd_ok { "Tick02Icon" } else { "Cancel01Icon" },
-                        15.,
-                        if rd_ok {
-                            t.c("topo-direct")
-                        } else {
-                            t.c("shell-muted")
-                        },
-                    ))
-                    .child(note(t, rd_text)),
-            );
-
         col()
             .gap(px(12.))
             .child(head)
@@ -1038,7 +1007,6 @@ impl Workbench {
             })
             .child(standby_sec)
             .child(failover_sec)
-            .child(rd_sec)
             .when_some(report_note, |el, msg| el.child(note(t, msg)))
             .child(actions_block)
     }

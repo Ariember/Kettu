@@ -23,7 +23,7 @@ impl Storage {
         if data["action"] == "syncStatus" {
             assert_ne!(self.selected, 0, "signed-out cloud must remain idle");
             return json!({"action":"sync","revision":self.revision,"state":"no-key",
-                "hasKey":false,"freshThemes":true,"handoffPeers":["Studio"]});
+                "hasKey":false,"handoffPeers":["Studio"]});
         }
         assert_eq!(data["action"], "syncBackends");
         if let Some(index) = data.get("index") {
@@ -60,17 +60,16 @@ async fn enrollment(
         view,
         cx,
         "first run shows all ordinary supported categories",
-        |app, _| app.sync_starter_for_capture() == Some((true, true, true)),
+        |app, _| app.sync_starter_for_capture() == Some((true, true)),
     )?;
     frame(dir, "sync-enrollment-scope", cx).await?;
-    hit("domain-themes", cx).await?;
     hit("sync-client", cx).await?;
     hit("sync-general", cx).await?;
     check(
         view,
         cx,
         "an empty first run cannot be selected",
-        |app, _| app.sync_starter_for_capture() == Some((true, false, false)),
+        |app, _| app.sync_starter_for_capture() == Some((true, false)),
     )?;
     key("escape", cx).await?;
     check(view, cx, "cancel drops the pending enrollment", |app, _| {

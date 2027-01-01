@@ -253,11 +253,11 @@ pub(crate) fn compute_bots_sash_height(
 /// `visible_pages`, preserving the relative slots of hidden and unavailable pages.
 /// Mirrors `reorderVisibleSidebarPages` in `src/shared/sidebar-activity-layout.ts`.
 pub(crate) fn reorder_visible_sidebar_pages(
-    full_order: [SidebarPage; 6],
+    full_order: [SidebarPage; 5],
     visible_pages: &[SidebarPage],
     from_index: usize,
     to_index: usize,
-) -> Option<[SidebarPage; 6]> {
+) -> Option<[SidebarPage; 5]> {
     if from_index == to_index
         || from_index >= visible_pages.len()
         || to_index >= visible_pages.len()
@@ -325,9 +325,6 @@ pub(crate) struct ActivityPageSignalsInput {
     pub(crate) routine_running_count: usize,
     pub(crate) marketplace_attention: usize,
     pub(crate) marketplace_updates: usize,
-    pub(crate) remote_live_count: usize,
-    pub(crate) remote_paused_count: usize,
-    pub(crate) remote_agent_count: usize,
 }
 
 /// Aggregates blocking attention items vs routine updates from live Marketplace overview & OAuth
@@ -364,43 +361,6 @@ pub(crate) fn aggregate_marketplace_signals(
     }
 
     (attention, updates)
-}
-
-/// Aggregates Remote Desktop live, paused/ready, and agent-control counts from the local sharing
-/// snapshot (`self.live_sharing.snapshot`).
-pub(crate) fn aggregate_remote_desktop_signals(
-    sharing: Option<&crate::sharing_live::Snapshot>,
-) -> (usize, usize, usize) {
-    let Some(snap) = sharing else {
-        return (0, 0, 0);
-    };
-    let live_count =
-        if snap.state == crate::sharing_live::SharingPhase::Sharing || snap.viewer_count > 0 {
-            snap.viewer_count.max(1)
-        } else {
-            0
-        };
-    let paused_count = if live_count == 0
-        && (snap.enabled
-            || snap.listening
-            || snap.state == crate::sharing_live::SharingPhase::Ready)
-    {
-        1
-    } else {
-        0
-    };
-    let agent_count = if live_count > 0
-        && snap.mode == Some(crate::sharing_live::SharingMode::Control)
-        && snap
-            .controller
-            .as_deref()
-            .is_some_and(|c| c.to_ascii_lowercase().contains("agent"))
-    {
-        1
-    } else {
-        0
-    };
-    (live_count, paused_count, agent_count)
 }
 
 /// Formats an Activity bar badge pill count: digits `1..=9`, then `9+` over 9.
@@ -480,27 +440,6 @@ pub(crate) fn resolve_activity_page_signal(
                     waiting_count: 0,
                     badge: ActivityBarBadge::Dot {
                         tone: ActivityBadgeTone::Blue,
-                    },
-                })
-            } else {
-                None
-            }
-        }
-        SidebarPage::RemoteDesktop => {
-            if input.remote_live_count > 0 {
-                Some(RankedActivitySignal {
-                    priority: 25,
-                    waiting_count: 0,
-                    badge: ActivityBarBadge::Dot {
-                        tone: ActivityBadgeTone::Green,
-                    },
-                })
-            } else if input.remote_paused_count > 0 {
-                Some(RankedActivitySignal {
-                    priority: 22,
-                    waiting_count: 0,
-                    badge: ActivityBarBadge::Dot {
-                        tone: ActivityBadgeTone::Ring,
                     },
                 })
             } else {
@@ -710,7 +649,6 @@ pub(super) fn page_setting_row_id(page: Option<SidebarPage>) -> &'static str {
         Some(SidebarPage::Routines) => "appearance-sidebar-routines",
         Some(SidebarPage::Marketplace) => "appearance-sidebar-marketplace",
         Some(SidebarPage::Usage) => "appearance-sidebar-usage",
-        Some(SidebarPage::RemoteDesktop) => "appearance-sidebar-remoteDesktop",
         None => "appearance-sidebar-pins",
     }
 }
@@ -961,8 +899,6 @@ impl Workbench {
             &self.live_market.mcp_oauth_states,
             crate::market_live::now_unix_ms(),
         );
-        let (remote_live_count, remote_paused_count, remote_agent_count) =
-            aggregate_remote_desktop_signals(self.live_sharing.snapshot.as_ref());
         ActivityPageSignalsInput {
             overview_waiting,
             overview_unread,
@@ -970,9 +906,6 @@ impl Workbench {
             routine_running_count: routine_running,
             marketplace_attention,
             marketplace_updates,
-            remote_live_count,
-            remote_paused_count,
-            remote_agent_count,
         }
     }
 
@@ -1098,31 +1031,6 @@ impl Workbench {
                     None
                 }
             }
-            SidebarPage::RemoteDesktop => {
-                if signals.remote_agent_count > 0 {
-                    Some(t.tr("Agent in control", "智能体操控中").to_owned())
-                } else if signals.remote_live_count > 0 {
-                    let total = signals
-                        .remote_live_count
-                        .saturating_add(signals.remote_paused_count);
-                    Some(if t.zh {
-                        format!("{total} 个连接")
-                    } else if total == 1 {
-                        "1 connection".to_owned()
-                    } else {
-                        format!("{total} connections")
-                    })
-                } else if signals.remote_paused_count > 0 {
-                    let c = signals.remote_paused_count;
-                    Some(if t.zh {
-                        format!("{c} 个后台保活")
-                    } else {
-                        format!("{c} paused")
-                    })
-                } else {
-                    None
-                }
-            }
             SidebarPage::Usage => {
                 let value = self
                     .today_label()
@@ -1210,7 +1118,6 @@ impl Workbench {
             .h_full()
             .pt(px(top_inset.max(0.0)))
             .bg(t.c("bg-sidebar"))
-            .children(self.settings.theme_background("sidebar", t, 0.))
             .text_size(px(t.ui))
             .text_color(t.c("shell-row"))
             .child(self.render_activity_bar_column(
@@ -2488,7 +2395,6 @@ mod tests {
             SidebarPage::Overview,
             SidebarPage::Routines,
             SidebarPage::Usage,
-            SidebarPage::RemoteDesktop,
         ];
         // Drag Overview (0) after Usage (2).
         let next = reorder_visible_sidebar_pages(full, &visible, 0, 2).expect("reordered");
@@ -2500,20 +2406,18 @@ mod tests {
                 SidebarPage::Marketplace,
                 SidebarPage::Usage,
                 SidebarPage::Overview,
-                SidebarPage::RemoteDesktop,
             ]
         );
-        // Drag RemoteDesktop (3) before Routines (1).
-        let back = reorder_visible_sidebar_pages(full, &visible, 3, 1).expect("reordered");
+        // Drag Usage (2) before Routines (1).
+        let back = reorder_visible_sidebar_pages(full, &visible, 2, 1).expect("reordered");
         assert_eq!(
             back,
             [
                 SidebarPage::Overview,
                 SidebarPage::Artifacts,
-                SidebarPage::RemoteDesktop,
+                SidebarPage::Usage,
                 SidebarPage::Routines,
                 SidebarPage::Marketplace,
-                SidebarPage::Usage,
             ]
         );
         assert!(reorder_visible_sidebar_pages(full, &visible, 1, 1).is_none());
@@ -2534,9 +2438,6 @@ mod tests {
             routine_running_count: 1,
             marketplace_attention: 0,
             marketplace_updates: 2,
-            remote_live_count: 1,
-            remote_paused_count: 0,
-            remote_agent_count: 0,
         };
         assert_eq!(
             resolve_activity_page_signal(SidebarPage::Overview, &input).map(|s| s.badge),
@@ -2579,16 +2480,11 @@ mod tests {
         let dot_input = ActivityPageSignalsInput {
             routine_signal: Some(RoutineActivitySignal::Failed),
             marketplace_updates: 3,
-            remote_live_count: 1,
             ..Default::default()
         };
         assert_eq!(
             resolve_hidden_pages_badge(
-                &[
-                    SidebarPage::Marketplace,
-                    SidebarPage::RemoteDesktop,
-                    SidebarPage::Routines
-                ],
+                &[SidebarPage::Marketplace, SidebarPage::Routines],
                 &dot_input
             ),
             Some(ActivityBarBadge::Dot {
@@ -2749,37 +2645,5 @@ mod tests {
         let (attention, updates) = aggregate_marketplace_signals(Some(&overview), &oauth, now_ms);
         assert_eq!(attention, 3);
         assert_eq!(updates, 0);
-
-        // Remote Desktop signals: None -> (0,0,0)
-        assert_eq!(aggregate_remote_desktop_signals(None), (0, 0, 0));
-
-        // Listening / Ready with 0 viewers -> paused/held ring dot
-        let ready: crate::sharing_live::Snapshot = serde_json::from_value(serde_json::json!({
-            "revision": 1,
-            "supported": true,
-            "listening": true,
-            "enabled": true,
-            "viewerCount": 0,
-            "state": "ready"
-        }))
-        .expect("ready snap");
-        assert_eq!(aggregate_remote_desktop_signals(Some(&ready)), (0, 1, 0));
-
-        // Active viewers with agent controller -> live + agent
-        let agent_live: crate::sharing_live::Snapshot = serde_json::from_value(serde_json::json!({
-            "revision": 2,
-            "supported": true,
-            "listening": true,
-            "enabled": true,
-            "viewerCount": 2,
-            "controller": "Agent (Codex)",
-            "mode": "control",
-            "state": "sharing"
-        }))
-        .expect("sharing snap");
-        assert_eq!(
-            aggregate_remote_desktop_signals(Some(&agent_live)),
-            (2, 0, 1)
-        );
     }
 }

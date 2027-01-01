@@ -168,9 +168,7 @@ impl Render for Workbench {
         }
         self.sync_turn_undo_dialog(window, cx);
         let viewport = window.viewport_size();
-        let (w, h) = (viewport.width.as_f32(), viewport.height.as_f32());
-        let recovery = self.theme_recovery_banner(w, window, cx);
-        let h = (h - recovery.as_ref().map_or(0., |(_, height)| *height)).max(1.);
+        let (w, h) = (viewport.width.as_f32(), viewport.height.as_f32().max(1.));
         let t = self.theme;
         let mut root = div()
             .id("workbench")
@@ -183,7 +181,6 @@ impl Render for Workbench {
             .bg(t.c("bg-sidebar"))
             // Capture resize motion before hover listeners on the content underneath.
             .child(self.track_editor_resize(cx))
-            .children(self.settings.theme_background("window", t, 0.))
             .text_color(t.c("shell-row"))
             .track_focus(&self.focus)
             .when(
@@ -220,9 +217,7 @@ impl Render for Workbench {
                     return;
                 }
                 if this.toast_key(event, window, cx)
-                    || this.recover_theme_shortcut(event, window, cx)
                     || this.handle_tray_panel_key(event, window, cx)
-                    || this.theme_package_key(event, window, cx)
                     || this.turn_undo_key(event, window, cx)
                 {
                     return;
@@ -609,12 +604,6 @@ impl Render for Workbench {
                 root = root.child(import);
             }
 
-            if let Some(dialog) =
-                crate::settings::themes::secure_dialog(|| self.theme_package_dialog(w, h, cx))
-            {
-                block_surfaces = true;
-                root = root.child(dialog);
-            }
             if let Some(dialog) = crate::settings::themes::protected(|| {
                 self.render_session_delete_dialog(w, h, window, cx)
             }) {
@@ -677,9 +666,6 @@ impl Render for Workbench {
         if let Some(bar) = self.render_computer_control_bar(w, cx) {
             root = root.child(bar);
         }
-        if let Some(indicator) = self.render_live_sharing_indicator(w, cx) {
-            root = root.child(indicator);
-        }
         if let Some(hint) = self.render_quit_hint() {
             root = root.child(hint);
         }
@@ -705,15 +691,7 @@ impl Render for Workbench {
         }
         #[cfg(not(windows))]
         let _ = header_open;
-        if let Some((banner, _)) = recovery {
-            col()
-                .size_full()
-                .child(banner)
-                .child(root.h(px(h)))
-                .into_any_element()
-        } else {
-            root.into_any_element()
-        }
+        root.into_any_element()
     }
 }
 
@@ -1460,11 +1438,7 @@ impl Workbench {
         let mut glow_composer = None;
         if empty {
             stage = stage.relative();
-            if let Some(picture) = self.settings.theme_background("thread", t, 0.) {
-                stage = stage.child(picture);
-            } else if self.settings.theme_background("window", t, 0.).is_none()
-                && !self.is_workflow_text_only(index)
-            {
+            if !self.is_workflow_text_only(index) {
                 let round_bottom_right = float_layout.is_none_or(|fl| fl.overlay);
                 let glow = self.start_glow(index, round_bottom_right, window, cx);
                 stage = stage.child(glow.underlay);
@@ -1623,7 +1597,6 @@ impl Workbench {
                         }
                     }))
                 })
-                .children(self.settings.theme_background("thread", t, 0.))
                 .when(focused, |el| el.child(self.wheel_zoom_capture_layer(cx)))
                 .child(if focused && !window.is_a11y_active() {
                     self.panel_frames

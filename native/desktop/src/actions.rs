@@ -47,7 +47,6 @@ impl Page {
                 | Self::Marketplace
                 | Self::Usage
                 | Self::Settings
-                | Self::RemoteDesktop
                 | Self::Bots
         )
     }
@@ -58,11 +57,6 @@ fn page_available(page: Page, live: bool, remote_workspace: bool) -> bool {
         return live && page.available_on_host();
     }
     !live || page.available_in_live()
-}
-
-fn should_leave_rd(from_page: Page, from_settings: bool, to_page: Page, to_settings: bool) -> bool {
-    from_page == Page::RemoteDesktop
-        && (to_page != Page::RemoteDesktop || (!from_settings && to_settings))
 }
 
 fn should_leave_chat_session(
@@ -225,14 +219,6 @@ impl Workbench {
         self.deep_links
             .on_manual_navigation(settings_section != Some(crate::settings::SectionId::Providers));
         let subpage = normalize_subpage(page, place.subpage, live);
-        if should_leave_rd(
-            self.page,
-            self.overlay == Some(Overlay::Settings),
-            page,
-            settings_section.is_some(),
-        ) {
-            self.leave_rd(cx);
-        }
         if should_leave_chat_session(
             self.page,
             self.overlay == Some(Overlay::Settings),
@@ -363,14 +349,6 @@ impl Workbench {
                 self.clear_live_bot_shown(cx);
             }
             let from_subpage = self.current_subpage();
-            if should_leave_rd(
-                self.page,
-                self.overlay == Some(Overlay::Settings),
-                self.page,
-                true,
-            ) {
-                self.leave_rd(cx);
-            }
             if should_leave_chat_session(
                 self.page,
                 self.overlay == Some(Overlay::Settings),
@@ -503,9 +481,6 @@ impl Workbench {
         } else {
             None
         };
-        if closing_settings && self.dismiss_report_dialog(window, cx) {
-            return;
-        }
         if closing_settings && self.close_browser_update(window, cx) {
             return;
         }
@@ -522,7 +497,6 @@ impl Workbench {
             return;
         }
         if closing_settings {
-            self.hide_theme_library();
             self.settings.cancel_recording();
             self.leave_settings_host(window, cx);
             self.settings.close_confirmation(window, cx);
@@ -530,7 +504,6 @@ impl Workbench {
             self.close_catalog_editors(None, window, cx);
             self.live_ssh.close_page();
             self.leave_settings_archives(cx);
-            self.clear_report_editor(cx);
             self.dismiss_hosting_pair(cx);
             self.commit_live_settings_inputs(window, cx);
             self.cancel_live_sync(Some(window), cx);
@@ -1118,7 +1091,6 @@ mod tests {
             Page::Marketplace,
             Page::Usage,
             Page::Settings,
-            Page::RemoteDesktop,
             Page::Bots,
         ];
         for page in all_pages {
@@ -1133,63 +1105,10 @@ mod tests {
             );
             assert_eq!(
                 page_available(page, true, true),
-                !matches!(page, Page::Settings | Page::RemoteDesktop),
+                !matches!(page, Page::Settings),
                 "{page:?} remote workspace availability mismatch"
             );
         }
-    }
-
-    #[test]
-    fn leaving_remote_desktop_triggers_cleanup_for_page_and_settings_transitions() {
-        assert!(should_leave_rd(
-            Page::RemoteDesktop,
-            false,
-            Page::Chat,
-            false
-        ));
-        assert!(should_leave_rd(
-            Page::RemoteDesktop,
-            false,
-            Page::Overview,
-            false
-        ));
-        assert!(should_leave_rd(
-            Page::RemoteDesktop,
-            false,
-            Page::RemoteDesktop,
-            true
-        ));
-        assert!(should_leave_rd(
-            Page::RemoteDesktop,
-            true,
-            Page::Chat,
-            false
-        ));
-        assert!(!should_leave_rd(
-            Page::RemoteDesktop,
-            false,
-            Page::RemoteDesktop,
-            false
-        ));
-        assert!(!should_leave_rd(
-            Page::RemoteDesktop,
-            true,
-            Page::RemoteDesktop,
-            true
-        ));
-        assert!(!should_leave_rd(
-            Page::RemoteDesktop,
-            true,
-            Page::RemoteDesktop,
-            false
-        ));
-        assert!(!should_leave_rd(Page::Chat, false, Page::Settings, true));
-        assert!(!should_leave_rd(
-            Page::Chat,
-            false,
-            Page::RemoteDesktop,
-            false
-        ));
     }
 
     #[test]

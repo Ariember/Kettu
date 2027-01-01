@@ -1061,10 +1061,6 @@ pub(crate) fn relay_pool_of_via(via: &str) -> Option<RelayPool> {
     }
 }
 
-pub(crate) fn remote_desktop_allowed(via: &str) -> bool {
-    via != "community-relay" && via != "main-relay"
-}
-
 pub(crate) fn pool_nodes(topology: &Topology, include_standby: bool) -> Vec<PoolNode> {
     let mut counts: HashMap<&str, usize> = HashMap::new();
     let mut standby_wanted: HashSet<&str> = HashSet::new();
@@ -1479,8 +1475,6 @@ mod tests {
         let pools = pool_nodes(&topo, false);
         assert_eq!(pools.len(), 1);
         assert_eq!(pools[0].pool, RelayPool::Official);
-        assert!(!remote_desktop_allowed("community-relay"));
-        assert!(remote_desktop_allowed("official-relay"));
         assert_eq!(format_bytes(512), "512 B");
         assert_eq!(format_bytes(3 * 1024 * 1024), "3.0 MB");
 

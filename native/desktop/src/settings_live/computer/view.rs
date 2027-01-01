@@ -361,7 +361,7 @@ impl Workbench {
         })
         .shadow_md();
 
-        let top = BAND.max(HEADER) + if self.has_desktop_viewers() { 50. } else { 8. };
+        let top = BAND.max(HEADER) + 8.;
         let max_w = (width - 32.).clamp(240., 680.);
         let mut container = col()
             .id("computer-control-global-bar")

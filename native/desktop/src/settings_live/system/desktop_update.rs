@@ -13,11 +13,7 @@ use gpui::{
     AppContext, Context, Div, Entity, FontWeight, MouseButton, Stateful, Window, div, prelude::*,
     px,
 };
-use gpui_component::{
-    Disableable as _,
-    checkbox::Checkbox,
-    input::{Textarea, TextareaState},
-};
+use gpui_component::input::{Textarea, TextareaState};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -70,8 +66,6 @@ pub(crate) struct BetaStatusSummary {
     #[serde(default)]
     pub(crate) block_points: u32,
     pub(crate) my_verdict: Option<String>,
-    #[serde(default)]
-    pub(crate) my_report_id: Option<String>,
     #[serde(default)]
     pub(crate) settlement_status: Option<String>,
     #[serde(default)]
@@ -164,14 +158,6 @@ fn valid_source_id(value: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
 }
 
-fn valid_report_tag(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 32
-        && value
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
-}
-
 fn valid_beta_status(beta: &BetaStatusSummary) -> bool {
     valid_version(&beta.version)
         && beta.approval_rate <= 100
@@ -191,7 +177,6 @@ fn valid_beta_status(beta: &BetaStatusSummary) -> bool {
             .my_verdict
             .as_deref()
             .is_none_or(|v| matches!(v, "approve" | "block"))
-        && beta.my_report_id.as_deref().is_none_or(valid_report_tag)
         && beta
             .settlement_status
             .as_deref()
@@ -297,7 +282,6 @@ pub(crate) struct State {
     failed: bool,
     beta_drawer_open: bool,
     beta_reason: Option<Entity<TextareaState>>,
-    beta_skip_report: bool,
     beta_submit_error: Option<String>,
 }
 
@@ -491,11 +475,6 @@ impl Workbench {
         cx.notify();
     }
 
-    pub(crate) fn set_beta_attach_report(&mut self, attach: bool, cx: &mut Context<Self>) {
-        self.live_settings.system.desktop_update.beta_skip_report = !attach;
-        cx.notify();
-    }
-
     pub(crate) fn submit_beta_block_vote(&mut self, cx: &mut Context<Self>) {
         let Some(input) = self.live_settings.system.desktop_update.beta_reason.clone() else {
             return;
@@ -529,7 +508,6 @@ impl Workbench {
             cx.notify();
             return;
         }
-        let attach_report = !self.live_settings.system.desktop_update.beta_skip_report;
         self.live_settings.system.desktop_update.beta_submit_error = None;
         self.send_desktop_update(
             Command::BetaVote,
@@ -538,7 +516,6 @@ impl Workbench {
                 "command": "betaVote",
                 "verdict": "block",
                 "reason": trimmed,
-                "attachReport": attach_report,
             }),
             cx,
         );
@@ -1540,11 +1517,7 @@ fn render_beta_verification_well(
             } else {
                 format!("Reported an issue on v{}", beta.version)
             };
-            let meta = match beta.my_report_id.as_deref() {
-                Some(id) => format!("{community} · #{id}"),
-                None => community,
-            };
-            (title, meta)
+            (title, community)
         }
         _ => {
             let title = if t.zh {
@@ -1745,44 +1718,26 @@ fn render_beta_verification_well(
                     .child(err.to_owned()),
             );
         }
-        let footer = if narrow {
-            col().gap(px(8.))
-        } else {
-            row().justify_between().items_center().gap(px(12.))
-        };
         drawer = drawer.child(
-            footer
-                .child(
-                    Checkbox::new("beta-well-attach-logs")
-                        .label(t.tr(
-                            "Attach recent diagnostic logs (last hour)",
-                            "附带最近 1 小时诊断日志",
-                        ))
-                        .checked(!state.beta_skip_report)
-                        .disabled(busy)
-                        .on_change(cx.listener(|this, &checked, _, cx| {
-                            this.set_beta_attach_report(checked, cx);
-                        })),
-                )
-                .child(
-                    row()
-                        .gap(px(8.))
-                        .child(ghost_btn(
-                            t,
-                            "beta-well-cancel",
-                            t.tr("Cancel", "取消"),
-                            cx,
-                            |this, window, cx| this.toggle_beta_block_drawer(window, cx),
-                        ))
-                        .child(primary_btn(
-                            t,
-                            "beta-well-submit-block",
-                            t.tr("Submit feedback", "提交反馈"),
-                            None,
-                            cx,
-                            |this, _, cx| this.submit_beta_block_vote(cx),
-                        )),
-                ),
+            row().justify_end().child(
+                row()
+                    .gap(px(8.))
+                    .child(ghost_btn(
+                        t,
+                        "beta-well-cancel",
+                        t.tr("Cancel", "取消"),
+                        cx,
+                        |this, window, cx| this.toggle_beta_block_drawer(window, cx),
+                    ))
+                    .child(primary_btn(
+                        t,
+                        "beta-well-submit-block",
+                        t.tr("Submit feedback", "提交反馈"),
+                        None,
+                        cx,
+                        |this, _, cx| this.submit_beta_block_vote(cx),
+                    )),
+            ),
         );
         inner = inner.child(drawer);
     }
@@ -1968,7 +1923,6 @@ mod tests {
                 "approvePoints": 2,
                 "blockPoints": 3,
                 "myVerdict": null,
-                "myReportId": null,
                 "settlementStatus": null,
                 "settledPoints": null,
                 "canVote": true,

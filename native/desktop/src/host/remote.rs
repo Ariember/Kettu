@@ -1157,7 +1157,6 @@ impl Workbench {
         let opening = cx.open_window(window_options, move |remote_window, cx| {
             let options = Options {
                 opened_at_login: false,
-                safe_theme: false,
                 explicit_size: false,
                 width: 1280.,
                 height: 820.,

@@ -67,13 +67,12 @@ const HOST_MARK: &str = if cfg!(target_os = "macos") {
 };
 
 // Keep these indices stable: the same order is persisted by the appearance settings.
-pub(crate) const SIDEBAR_PAGES: [Page; 7] = [
+pub(crate) const SIDEBAR_PAGES: [Page; 6] = [
     Page::Overview,
     Page::Artifacts,
     Page::Routines,
     Page::Marketplace,
     Page::Usage,
-    Page::RemoteDesktop,
     Page::Bots,
 ];
 
@@ -660,7 +659,6 @@ pub(crate) fn page_label(page: Page, t: Theme) -> &'static str {
         Page::Marketplace => t.tr("Marketplace", "市场"),
         Page::Usage => t.tr("Usage", "用量"),
         Page::Settings => t.tr("Settings", "设置"),
-        Page::RemoteDesktop => t.tr("Remote Desktop", "远程桌面"),
         Page::Bots => t.tr("Bots", "Bot"),
     }
 }
@@ -850,7 +848,6 @@ pub(crate) fn page_icon(page: Page) -> &'static str {
         Page::Marketplace => "Store01Icon",
         Page::Usage => "PieChartIcon",
         Page::Settings => "Settings01Icon",
-        Page::RemoteDesktop => "ComputerIcon",
         Page::Bots => "BotIcon",
     }
 }
@@ -859,9 +856,9 @@ fn show_top_nav_page(
     page: Page,
     enabled: bool,
     live: bool,
-    demo: bool,
+    _demo: bool,
     remote_workspace: bool,
-    current_page: Page,
+    _current_page: Page,
 ) -> bool {
     if !enabled || (remote_workspace && !page.available_on_host()) || matches!(page, Page::Bots) {
         return false;
@@ -869,10 +866,7 @@ fn show_top_nav_page(
     if live {
         return page.available_in_live();
     }
-    match page {
-        Page::RemoteDesktop => demo && current_page == Page::RemoteDesktop,
-        _ => true,
-    }
+    true
 }
 
 fn show_host_menu_add(live: bool, demo: bool, remote_workspace: bool) -> bool {
@@ -1569,7 +1563,6 @@ impl Workbench {
                 .on_key_down(cx.listener(Self::sidebar_row_key))
                 .size_full()
                 .bg(t.c("bg-sidebar"))
-                .children(self.settings.theme_background("sidebar", t, 0.))
                 .text_size(px(t.ui))
                 .text_color(t.c("shell-row"))
                 .when(!hide_top_bar, |el| {
@@ -1694,7 +1687,6 @@ impl Workbench {
             .pb(m.snap(8.0))
             .bg(t.c("bg-sidebar"))
             .on_drag_move::<crate::split::SessionDrag>(cx.listener(Self::on_sidebar_root_drag_move))
-            .children(self.settings.theme_background("sidebar", t, 0.))
             .text_size(px(t.ui))
             .text_color(t.c("shell-row"))
             .when(!hide_top_bar, |el| {
@@ -5230,7 +5222,6 @@ mod tests {
                 Page::Routines,
                 Page::Marketplace,
                 Page::Usage,
-                Page::RemoteDesktop,
                 Page::Bots,
             ]
         );
@@ -5248,7 +5239,6 @@ mod tests {
                 Page::Routines,
                 Page::Marketplace,
                 Page::Usage,
-                Page::RemoteDesktop,
             ]
         );
         // Bots now has its own collapsible group above Pinned.
@@ -5286,30 +5276,6 @@ mod tests {
                 Page::Usage,
             ]
         );
-        assert!(show_top_nav_page(
-            Page::RemoteDesktop,
-            true,
-            false,
-            true,
-            false,
-            Page::RemoteDesktop,
-        ));
-        assert!(show_top_nav_page(
-            Page::RemoteDesktop,
-            true,
-            true,
-            false,
-            false,
-            Page::RemoteDesktop,
-        ));
-        assert!(!show_top_nav_page(
-            Page::RemoteDesktop,
-            true,
-            false,
-            false,
-            false,
-            Page::RemoteDesktop,
-        ));
     }
 
     #[test]

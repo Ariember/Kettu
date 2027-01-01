@@ -1108,23 +1108,6 @@ mod tests {
         assert!(valid_family("Maple Mono NF CN"));
     }
 
-    #[test]
-    fn inter_theme_alternate_is_scoped_to_the_theme_face() {
-        let mut settings = Settings::default();
-        settings.set_test_theme_prose_font("inter");
-        assert!(
-            settings
-                .prose_font()
-                .features
-                .tag_value_list()
-                .iter()
-                .any(|(tag, value)| tag == "cv11" && *value == 1)
-        );
-        assert!(settings.ui_font().features.tag_value_list().is_empty());
-        settings.fonts.insert("prose".into(), "Inter".into());
-        assert!(settings.prose_font().features.tag_value_list().is_empty());
-    }
-
     #[cfg(windows)]
     #[test]
     fn windows_chinese_faces_follow_role_overrides_before_platform_fallback() {
@@ -1149,60 +1132,15 @@ mod tests {
     }
 
     #[test]
-    fn display_face_tracks_ui_until_a_heading_face_is_installed() {
+    fn display_face_tracks_ui_font() {
         let mut settings = Settings::default();
         settings.fonts.insert("ui".into(), "Manrope".into());
         settings.fonts.insert("uiCjk".into(), "Custom SC".into());
         assert_eq!(settings.display_font(), settings.ui_font());
-        settings.set_test_theme_heading_font("inter");
-        assert_eq!(settings.display_family(), "Inter");
-        let heading = settings.display_font();
-        assert_eq!(heading.family.as_ref(), "Inter");
-        assert_eq!(heading.fallbacks, settings.ui_font().fallbacks);
-        assert!(
-            heading
-                .features
-                .tag_value_list()
-                .iter()
-                .any(|(tag, value)| tag == "cv11" && *value == 1)
-        );
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn serif_cjk_follows_the_theme_but_explicit_fonts_use_neutral_fallbacks() {
-        let mut settings = Settings::default();
-        assert_eq!(settings.prose_scale(), 1.);
-        settings.set_test_theme_prose_font("source-serif-4");
-        assert_eq!(settings.prose_scale(), 1.1);
-        let families = |font: Font| font.fallbacks.unwrap().fallback_list().to_vec();
-        assert_eq!(families(settings.prose_font())[0], "Noto Serif CJK SC");
-        settings
-            .fonts
-            .insert("proseCjk".into(), "Source Han Serif SC".into());
-        assert_eq!(
-            families(settings.prose_font()),
-            [
-                "Source Han Serif SC",
-                "Noto Serif CJK SC",
-                "STSong",
-                "Microsoft YaHei",
-                "Noto Sans CJK SC"
-            ]
-        );
-        settings.fonts.remove("proseCjk");
-        settings
-            .fonts
-            .insert("prose".into(), "Source Serif 4".into());
-        assert_eq!(settings.prose_scale(), 1.);
-        assert_eq!(
-            families(settings.prose_font()),
-            families(settings.ui_font())
-        );
     }
 
     #[test]
-    fn code_font_applies_ligature_features_and_respects_cjk_and_theme_family() {
+    fn code_font_applies_ligature_features_and_respects_cjk() {
         let mut settings = Settings::default();
         assert!(!settings.code_ligatures);
         let off = settings.code_font();
@@ -1238,13 +1176,6 @@ mod tests {
         assert!(settings.ui_font().features.tag_value_list().is_empty());
         assert!(settings.prose_font().features.tag_value_list().is_empty());
 
-        // An unavailable user font falls back to the active theme's font before the built-in face.
-        settings.set_test_theme_prose_font("source-serif-4");
-        assert_eq!(settings.prose_family(), "Source Serif 4");
-        settings
-            .fonts
-            .insert("prose".into(), "Missing Face From Other Host".into());
-        assert_eq!(settings.prose_family(), "Source Serif 4");
         settings.fonts.insert("prose".into(), "Manrope".into());
         assert_eq!(settings.prose_family(), "Manrope");
     }

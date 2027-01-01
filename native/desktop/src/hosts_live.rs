@@ -1557,24 +1557,6 @@ impl Workbench {
         self.open_remote_workspace(host.id, host.name, window, cx);
     }
 
-    pub(crate) fn open_live_host_remote_desktop(
-        &mut self,
-        host_id: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(host_id) = self
-            .live_hosts
-            .online_host(&host_id)
-            .map(|host| host.id.clone())
-        else {
-            return;
-        };
-        self.close_settings(window, cx);
-        self.navigate(crate::Page::RemoteDesktop, window, cx);
-        self.select_rd_host(host_id, cx);
-    }
-
     pub(crate) fn dismiss_hosts_error(&mut self, cx: &mut Context<Self>) {
         if self.live_hosts.last_error.take().is_some() {
             cx.notify();

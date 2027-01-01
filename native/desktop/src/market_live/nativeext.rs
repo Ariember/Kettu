@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 
 use crate::{Workbench, ui::Theme};
 
-use super::{ExtensionPanel, LiveDetailTarget, market_error_label};
+use super::{ExtensionPanel, market_error_label};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum BusyAction {
@@ -30,7 +30,6 @@ pub(super) enum BusyAction {
     Rollback,
     Uninstall,
     UpdateSettings,
-    RequestPermission,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,8 +45,6 @@ enum PendingRequest {
     Rollback { plugin_id: String },
     Uninstall { plugin_id: String },
     UpdateSettings { plugin_id: String },
-    ProbePermissions,
-    RequestPermission { plugin_id: String },
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -293,15 +290,6 @@ impl From<RawWireNativePlugin> for WireNativePlugin {
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct WireRemoteDesktopPermissions {
-    #[serde(default)]
-    pub(crate) screen_recording: bool,
-    #[serde(default)]
-    pub(crate) accessibility: bool,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
 pub(crate) struct WireNativeExtSettingsWritable {
     #[serde(default)]
     pub(crate) updates_alerts: bool,
@@ -320,14 +308,6 @@ pub(crate) struct WireNativeExtSettings {
     pub(crate) updates_alerts: bool,
     #[serde(default)]
     pub(crate) plan_limits_alerts: bool,
-    #[serde(default)]
-    pub(crate) remote_desktop_quality: String,
-    #[serde(default)]
-    pub(crate) remote_desktop_auto_lock: bool,
-    #[serde(default)]
-    pub(crate) remote_desktop_smart_modifiers: bool,
-    #[serde(default)]
-    pub(crate) remote_desktop_stop_shortcut: String,
     #[serde(default)]
     pub(crate) writable: WireNativeExtSettingsWritable,
 }
@@ -370,8 +350,6 @@ struct DetailPayload {
     #[serde(default)]
     plugin: Option<RawWireNativePlugin>,
     #[serde(default)]
-    remote_desktop_permissions: Option<WireRemoteDesktopPermissions>,
-    #[serde(default)]
     settings: Option<WireNativeExtSettings>,
 }
 
@@ -397,14 +375,6 @@ struct UpdateSettingsPayload {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct PermissionsPayload {
-    action: String,
-    #[serde(default)]
-    remote_desktop_permissions: Option<WireRemoteDesktopPermissions>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct ChangedEventPayload {
     event: String,
     #[serde(default)]
@@ -421,7 +391,6 @@ pub(crate) struct State {
     pub(super) detail_plugin: Option<WireNativePlugin>,
     pub(super) detail_missing: bool,
     pub(super) detail_error: Option<String>,
-    pub(super) remote_desktop_permissions: Option<WireRemoteDesktopPermissions>,
     pub(super) filter_input: Option<Entity<InputState>>,
     _filter_sub: Option<Subscription>,
     pub(super) scroll: ScrollHandle,
@@ -435,7 +404,6 @@ pub(crate) struct State {
     pub(super) overview_loading: bool,
     pub(super) detail_loading: bool,
     pub(super) checking_all_updates: bool,
-    pub(super) perm_probing: bool,
     pending: HashMap<(usize, u32), PendingRequest>,
 }
 
@@ -464,14 +432,12 @@ impl State {
         self.detail_plugin = None;
         self.detail_missing = false;
         self.detail_error = None;
-        self.remote_desktop_permissions = None;
         self.clear_dialogs();
         self.action_error = None;
         self.busy_plugin = None;
         self.overview_loading = false;
         self.detail_loading = false;
         self.checking_all_updates = false;
-        self.perm_probing = false;
         self.pending.clear();
     }
 
@@ -648,7 +614,6 @@ impl State {
                         {
                             self.detail_missing = payload.missing;
                             self.detail_plugin = payload.plugin.map(Into::into);
-                            self.remote_desktop_permissions = payload.remote_desktop_permissions;
                             if let Some(settings) = payload.settings
                                 && let Some(ov) = self.overview.as_mut()
                             {
@@ -876,7 +841,6 @@ impl State {
                                 .map(|p| p.title.clone())
                                 .unwrap_or_else(|| plugin_id.clone());
                             self.sync_native_plugins_list(plugins);
-                            self.remote_desktop_permissions = None;
                             self.action_error = None;
                             return ApplyEffect::Notify(if zh {
                                 format!("已卸载：{title}")
@@ -900,30 +864,6 @@ impl State {
                             {
                                 ov.settings = Some(settings);
                             }
-                            self.action_error = None;
-                        }
-                        _ => self.action_error = Some("request_failed".to_owned()),
-                    },
-                    Err(code) => self.action_error = Some(code.clone()),
-                }
-                ApplyEffect::Updated
-            }
-            PendingRequest::ProbePermissions => {
-                self.perm_probing = false;
-                if let Ok(val) = result
-                    && let Ok(payload) = serde_json::from_value::<PermissionsPayload>(val.clone())
-                    && payload.action == "nativeext.probePermissions"
-                {
-                    self.remote_desktop_permissions = payload.remote_desktop_permissions;
-                }
-                ApplyEffect::Updated
-            }
-            PendingRequest::RequestPermission { plugin_id } => {
-                self.clear_busy(&plugin_id);
-                match result {
-                    Ok(val) => match serde_json::from_value::<PermissionsPayload>(val.clone()) {
-                        Ok(payload) if payload.action == "nativeext.requestPermission" => {
-                            self.remote_desktop_permissions = payload.remote_desktop_permissions;
                             self.action_error = None;
                         }
                         _ => self.action_error = Some("request_failed".to_owned()),
@@ -1018,12 +958,7 @@ impl Workbench {
         self.live_market.nativeext.from_overview = self.live_market.extension_panel
             == Some(ExtensionPanel::Native)
             && self.live_market.nativeext.selected_plugin_id.is_none();
-        // Remote Desktop already embeds this page under its own breadcrumb.
-        if plugin_id != "sh.kettu.remote-desktop"
-            || self.live_market.active_detail != Some(LiveDetailTarget::RemoteDesktop)
-        {
-            self.live_market.extension_panel = Some(ExtensionPanel::Native);
-        }
+        self.live_market.extension_panel = Some(ExtensionPanel::Native);
         self.live_market.nativeext.detail_scroll = ScrollHandle::new();
         self.live_market.nativeext.selected_plugin_id = Some(plugin_id.clone());
         self.live_market.nativeext.detail_missing = false;
@@ -1431,48 +1366,6 @@ impl Workbench {
                 .nativeext
                 .pending
                 .insert((id, token), PendingRequest::UpdateSettings { plugin_id });
-        }
-    }
-
-    pub(super) fn request_nativeext_probe_permissions(
-        &mut self,
-        plugin_id: String,
-        cx: &mut Context<Self>,
-    ) {
-        let id = self.active;
-        let payload = json!({
-            "action": "nativeext.probePermissions",
-            "pluginId": plugin_id,
-        });
-        if let Some(token) = self.send_service("market", id, payload, cx) {
-            self.live_market.nativeext.perm_probing = true;
-            self.live_market
-                .nativeext
-                .pending
-                .insert((id, token), PendingRequest::ProbePermissions);
-        }
-    }
-
-    pub(super) fn request_nativeext_request_permission(
-        &mut self,
-        plugin_id: String,
-        permission: &'static str,
-        cx: &mut Context<Self>,
-    ) {
-        let id = self.active;
-        let payload = json!({
-            "action": "nativeext.requestPermission",
-            "pluginId": plugin_id,
-            "permission": permission,
-        });
-        if let Some(token) = self.send_service("market", id, payload, cx) {
-            self.live_market.nativeext.action_error = None;
-            self.live_market.nativeext.busy_plugin =
-                Some((plugin_id.clone(), BusyAction::RequestPermission));
-            self.live_market
-                .nativeext
-                .pending
-                .insert((id, token), PendingRequest::RequestPermission { plugin_id });
         }
     }
 }

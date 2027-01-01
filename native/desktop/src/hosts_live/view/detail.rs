@@ -543,7 +543,6 @@ impl Workbench {
             )));
         {
             let sessions = host.id.clone();
-            let desktop = host.id.clone();
             let settings = host.id.clone();
             let online = host.online;
             let actions = row()
@@ -560,22 +559,7 @@ impl Workbench {
                             this.open_live_host_sessions(sessions.clone(), window, cx)
                         },
                     ))
-                })
-                .child(
-                    secondary_btn(
-                        t,
-                        "computer-desktop",
-                        t.tr("Remote desktop", "远程桌面"),
-                        Some("ComputerIcon"),
-                        cx,
-                        move |this, window, cx| {
-                            if online {
-                                this.open_live_host_remote_desktop(desktop.clone(), window, cx)
-                            }
-                        },
-                    )
-                    .when(!online, |d| d.opacity(0.5).cursor_default()),
-                );
+                });
             page = page.child(
                 card(t, false)
                     .mt(px(36.))

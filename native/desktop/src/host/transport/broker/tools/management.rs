@@ -9,7 +9,7 @@ pub(super) fn schema(name: &str) -> Option<Value> {
         "find_settings" => (json!({"query":{"type":"string","maxLength":200}}), vec![]),
         "open_settings" => (json!({"id":text}), vec!["id"]),
         "list_extensions" => (
-            json!({"kind":{"type":"string","enum":["skill","theme"]}}),
+            json!({"kind":{"type":"string","enum":["skill"]}}),
             vec![],
         ),
         "search_marketplace" => (
@@ -23,7 +23,7 @@ pub(super) fn schema(name: &str) -> Option<Value> {
                     vec!["id", "value"],
                 ),
                 "switch_extension" => (
-                    json!({"id":text,"kind":{"type":"string","enum":["skill","theme"]},"use":{"type":"boolean","enum":[true]},"enabled":flag}),
+                    json!({"id":text,"kind":{"type":"string","enum":["skill"]},"enabled":flag}),
                     vec!["id", "kind"],
                 ),
                 _ => (
@@ -106,19 +106,13 @@ fn patch(changes: &[Value]) -> ResultOf<Value> {
 
 fn extensions(path: &Path, local: &Local, kind: Option<&str>) -> ResultOf<Vec<Value>> {
     let mut entries = vec![];
-    if kind != Some("theme") {
+    if kind.is_none() || kind == Some("skill") {
         let rows = market::service(path, &local.raw, &json!({"action":"skills.state"}))?;
         for (field, builtin) in [("installed", false), ("builtin", true)] {
             for row in rows[field].as_array().ok_or("request_failed")? {
                 entries.push(json!({"kind":"skill","name":row["name"],"id":if builtin {&row["name"]}else{&row["id"]},
                     "builtin":builtin,"enabled":if builtin {&row["enabled"]}else{&row["on"]}}));
             }
-        }
-    }
-    if kind != Some("skill") {
-        for mut item in settings::installed_themes(path)? {
-            item["active"] = json!(local.settings["appearance"]["colorTheme"] == item["id"]);
-            entries.push(item);
         }
     }
     Ok(entries)
@@ -180,13 +174,7 @@ fn apply_switch(local: &mut Local, path: &Path, change: &Value) -> ResultOf<()> 
     if matching.next().is_some() {
         return Err("conflict");
     }
-    if change["kind"] == "theme" {
-        if change["use"] != true || !change["enabled"].is_null() {
-            return Err("invalid_request");
-        }
-        return apply_patch(local, path, json!({"appearance":{"colorTheme":row["id"]}}));
-    }
-    if !change["use"].is_null() || !change["enabled"].is_boolean() {
+    if change["kind"] != "skill" || !change["enabled"].is_boolean() {
         return Err("invalid_request");
     }
     let data = if row["builtin"] == true {

@@ -1482,23 +1482,6 @@ mod tests {
             assert_eq!(featured.contains(&id), item.featured, "{}", item.id);
             assert!(item.version.is_empty() && !item.installed);
         }
-        let manifest = include_str!("../../../../src/host-services/native-plugins/host.ts");
-        let plugin = items
-            .iter()
-            .find(|it| it.tile == TileBrand::RemoteDesktop)
-            .unwrap();
-        for value in [
-            plugin.name_en,
-            plugin.name_zh,
-            plugin.desc_en,
-            plugin.desc_zh,
-        ] {
-            assert!(manifest.contains(value), "remote desktop manifest changed");
-        }
-        assert!(manifest.contains(&format!(
-            "DEFAULT_REMOTE_DESKTOP_VERSION = '{}'",
-            plugin.version
-        )));
     }
 
     #[test]
@@ -1609,16 +1592,7 @@ mod tests {
         for kind in kinds {
             assert!(items.iter().any(|item| item.kind == kind));
         }
-        let mut native = items.iter().filter(|item| item.kind == MarketKind::Native);
-        let desktop = native.next().expect("remote desktop stays available");
-        assert_eq!(desktop.id, crate::catalog::data::REMOTE_DESKTOP_PLUGIN_ID);
-        assert_eq!(desktop.tile, TileBrand::RemoteDesktop);
-        assert!(native.next().is_none());
-        assert!(
-            items
-                .iter()
-                .all(|item| kinds.contains(&item.kind) || item.id == desktop.id)
-        );
+        assert!(items.iter().all(|item| kinds.contains(&item.kind)));
     }
 
     #[test]

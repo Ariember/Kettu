@@ -1,6 +1,5 @@
 mod advanced;
 pub(crate) use advanced::proxy_field;
-mod reports;
 
 use gpui::{ClipboardItem, Context, Div, SharedString, Stateful, div, prelude::*, px};
 use std::collections::BTreeSet;

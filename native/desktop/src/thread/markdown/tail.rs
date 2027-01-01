@@ -486,23 +486,7 @@ mod tests {
             .0
             .live
             .set(Some((Layout::for_layout(&ctx).unwrap(), prefix)));
-        let mut heading = Settings::default();
-        heading.fonts.insert("ui".into(), "Manrope".into());
-        heading.set_test_theme_heading_font("inter");
-        ctx.settings = &heading;
-        assert_eq!(ctx.settings.display_family(), "Inter");
-        assert_eq!(cache.prepare(&ctx, 8).prefix.blocks, 0);
-        let mut themed = Settings::default();
-        themed.set_test_theme_prose_font("source-serif-4");
-        ctx.settings = &themed;
-        assert_eq!(ctx.prose_size(), ctx.theme.prose * 1.1);
-        cache
-            .0
-            .live
-            .set(Some((Layout::for_layout(&ctx).unwrap(), prefix)));
-        assert_eq!(cache.prepare(&ctx, 8).prefix, prefix);
         let mut manual = Settings::default();
-        manual.set_test_theme_prose_font("source-serif-4");
         manual.fonts.insert("prose".into(), "Source Serif 4".into());
         ctx.settings = &manual;
         assert_eq!(ctx.settings.prose_family(), "Source Serif 4");

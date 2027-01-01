@@ -5,9 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use gpui::prelude::*;
-use gpui::{
-    AnyElement, Div, FontWeight, MouseButton, SharedString, Stateful, Window, div, px, rgba,
-};
+use gpui::{AnyElement, Div, FontWeight, MouseButton, SharedString, Stateful, Window, div, px};
 
 use crate::Workbench;
 use crate::catalog::data::{MarketItem, TileBrand};
@@ -15,8 +13,8 @@ use crate::catalog::market::components::{
     FilterChipDot, render_filter_chip_with_dot, render_icon_refresh_button, render_market_page_head,
 };
 use crate::catalog::widgets::{
-    BtnSize, BtnVariant, PillTone, agent_display_name, button_base, float_shadow, item_tile_sized,
-    status_pill, text_medium, toggle_switch,
+    BtnSize, BtnVariant, agent_display_name, button_base, float_shadow, item_tile_sized,
+    text_medium, toggle_switch,
 };
 use crate::catalog::{InstalledFilter, MarketKind, MarketKindFilter, MarketSpace, MarketSubView};
 use crate::host::live::Availability;
@@ -25,12 +23,11 @@ use crate::market_live::{
     MarketOverview, now_unix_ms,
 };
 use crate::settings::TokenUnit;
-use crate::settings::themes::InstalledThemeSummary;
 use crate::ui::agents::agent_mark;
 use crate::ui::{Theme, col, icon, row};
 
 /// Display order for Built into Kettu capability groups (everyday tools first).
-pub(crate) const BUILTIN_GROUP_DISPLAY_ORDER: [&str; 17] = [
+pub(crate) const BUILTIN_GROUP_DISPLAY_ORDER: [&str; 16] = [
     "artifacts",
     "sessions",
     "browser",
@@ -47,7 +44,6 @@ pub(crate) const BUILTIN_GROUP_DISPLAY_ORDER: [&str; 17] = [
     "mcp",
     "settings",
     "ssh",
-    "reports",
 ];
 
 /// How many built-in groups preview on Installed > All before the "All N" jump button.
@@ -108,7 +104,6 @@ impl BuiltinPreset {
                 "marketplace",
                 "settings",
                 "mcp",
-                "reports",
                 "genui",
                 "sessions",
                 "workflows",
@@ -128,7 +123,6 @@ impl BuiltinPreset {
                 "marketplace",
                 "computer",
                 "ssh",
-                "reports",
             ],
         }
     }
@@ -286,15 +280,6 @@ pub(crate) fn builtin_group_meta(id: &str, t: Theme) -> BuiltinGroupMeta {
                 "在你存好的服务器上跑命令、看文件",
             ),
             guide_skill: Some("kettu-ssh"),
-        },
-        "reports" => BuiltinGroupMeta {
-            icon: "Flag01Icon",
-            title: t.tr("Problem reports", "问题反馈"),
-            desc: t.tr(
-                "Write up what went wrong, for you to send",
-                "出了问题，帮你写好反馈，由你来发",
-            ),
-            guide_skill: None,
         },
         _ => BuiltinGroupMeta {
             icon: "PlugSocketIcon",
@@ -778,50 +763,6 @@ fn render_builtin_cards_shelf(t: Theme) -> Div {
     )
 }
 
-/// Dual light/dark color swatch for a theme row or hero card.
-fn theme_swatch(theme: &InstalledThemeSummary, size: f32, t: Theme) -> Div {
-    let light_bg = theme
-        .light_bg
-        .map(rgba)
-        .unwrap_or_else(|| rgba(0xffffff_ff));
-    let light_accent = theme
-        .light_accent
-        .map(rgba)
-        .unwrap_or_else(|| rgba(0x3b82f6_ff));
-    let dark_bg = theme.dark_bg.map(rgba).unwrap_or_else(|| rgba(0x18181b_ff));
-    let dark_accent = theme
-        .dark_accent
-        .map(rgba)
-        .unwrap_or_else(|| rgba(0x60a5fa_ff));
-    let half = size / 2.;
-    row()
-        .flex_none()
-        .w(px(size))
-        .h(px(size))
-        .rounded(px(10.))
-        .overflow_hidden()
-        .border_1()
-        .border_color(t.c("border-subtle"))
-        .child(
-            col()
-                .w(px(half))
-                .h_full()
-                .bg(light_bg)
-                .items_center()
-                .justify_center()
-                .child(div().size(px(size * 0.2)).rounded_full().bg(light_accent)),
-        )
-        .child(
-            col()
-                .w(px(half))
-                .h_full()
-                .bg(dark_bg)
-                .items_center()
-                .justify_center()
-                .child(div().size(px(size * 0.2)).rounded_full().bg(dark_accent)),
-        )
-}
-
 // -- Live Installed & Built-in Page on Workbench -------------------------------
 
 impl Workbench {
@@ -838,7 +779,7 @@ impl Workbench {
         if self.is_remote_workspace() {
             return 0;
         }
-        self.settings.installed_user_theme_count() + self.live_bots.avatar_packs.len()
+        self.live_bots.avatar_packs.len()
     }
 
     /// Renders the refactored upstream Marketplace > Installed page in live mode.
@@ -2180,11 +2121,11 @@ impl Workbench {
         rows
     }
 
-    /// Upstream `LooksList` ("Looks"): active theme hero + other themes + Bot avatar packs.
+    /// Installed Bot avatar packs.
     fn render_live_installed_looks(&self, cx: &mut gpui::Context<Self>) -> Div {
         let t = self.theme;
         let scale = t.ui_scale();
-        if self.is_remote_workspace() {
+        if self.is_remote_workspace() || self.live_bots.avatar_packs.is_empty() {
             return render_installed_empty(
                 Some(InstalledFilter::Themes),
                 t,
@@ -2197,149 +2138,7 @@ impl Workbench {
             );
         }
 
-        let summaries = self.settings.installed_theme_summaries();
-        let active = summaries.iter().find(|s| s.active);
-        let others: Vec<&InstalledThemeSummary> = summaries.iter().filter(|s| !s.active).collect();
         let mut stack = col().w_full();
-
-        if let Some(in_use) = active {
-            let desc = in_use
-                .description
-                .clone()
-                .unwrap_or_else(|| t.tr("Built in", "内置").to_owned());
-            let hero = row()
-                .w_full()
-                .flex_wrap()
-                .gap(px(20.))
-                .p(px(18.))
-                .rounded(px(14.))
-                .border_1()
-                .border_color(t.c("border-subtle"))
-                .bg(t.c("bg-app"))
-                .child(theme_swatch(in_use, 88., t))
-                .child(
-                    col()
-                        .flex_1()
-                        .min_w(px(200.))
-                        .gap(px(6.))
-                        .child(row().child(status_pill(
-                            t,
-                            if in_use.tweaked {
-                                t.tr("In use · adjusted", "使用中 · 已微调")
-                            } else {
-                                t.tr("In use", "使用中")
-                            },
-                            PillTone::Accent,
-                        )))
-                        .child(
-                            div()
-                                .text_size(px(18. * scale))
-                                .line_height(px(24. * scale))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(t.c("fill-ink"))
-                                .child(in_use.name.clone()),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(13. * scale))
-                                .line_height(px(19. * scale))
-                                .text_color(t.c("text-secondary"))
-                                .child(desc),
-                        )
-                        .child(
-                            row().mt(px(6.)).gap(px(8.)).child(
-                                button_base(
-                                    "inst-theme-customize",
-                                    t.tr("Customize", "定制"),
-                                    None,
-                                    BtnVariant::Primary,
-                                    BtnSize::Sm,
-                                    t,
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, window, cx| {
-                                        this.open_appearance_themes(window, cx);
-                                    },
-                                )),
-                            ),
-                        ),
-                );
-            stack = stack.child(hero);
-        }
-
-        if !others.is_empty() {
-            let list = installed_row_list(t).children(others.into_iter().enumerate().map(
-                |(idx, theme)| {
-                    let choose_id = theme.id.clone();
-                    let status = if theme.tweaked {
-                        t.tr("Adjusted", "已微调")
-                    } else if theme.is_builtin {
-                        t.tr("Built in", "内置")
-                    } else {
-                        t.tr("Installed", "已安装")
-                    };
-                    let sub = match (&theme.author, &theme.version) {
-                        (Some(a), Some(v)) => format!("{a} · v{v}"),
-                        (Some(a), None) => a.clone(),
-                        (None, Some(v)) => format!("{status} · v{v}"),
-                        (None, None) => status.to_owned(),
-                    };
-                    row()
-                        .id(SharedString::from(format!("inst-theme-row-{}", theme.id)))
-                        .w_full()
-                        .min_h(px(60. * scale))
-                        .px(px(12.))
-                        .py(px(8.))
-                        .gap(px(12.))
-                        .rounded(px(10.))
-                        .when(idx > 0, |el| {
-                            el.border_t_1().border_color(t.c("border-subtle"))
-                        })
-                        .hover(|s| s.bg(t.c("bg-hover")))
-                        .child(theme_swatch(theme, 40., t))
-                        .child(
-                            col()
-                                .flex_1()
-                                .min_w_0()
-                                .gap(px(1.))
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_size(px(13.5 * scale))
-                                        .font_weight(text_medium(&theme.name))
-                                        .text_color(t.c("fill-ink"))
-                                        .child(theme.name.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_size(px(12.5 * scale))
-                                        .text_color(t.c("text-tertiary"))
-                                        .child(sub),
-                                ),
-                        )
-                        .child(
-                            button_base(
-                                SharedString::from(format!("inst-theme-use-{}", theme.id)),
-                                t.tr("Use", "使用"),
-                                None,
-                                BtnVariant::Secondary,
-                                BtnSize::Sm,
-                                t,
-                            )
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    this.choose_installed_theme(choose_id.clone(), cx);
-                                },
-                            )),
-                        )
-                },
-            ));
-            stack = stack.child(
-                installed_shelf(t.tr("Other themes", "其他主题"), None, None, false, t).child(list),
-            );
-        }
-
         if !self.live_bots.avatar_packs.is_empty() {
             let list =
                 installed_row_list(t).children(self.live_bots.avatar_packs.iter().enumerate().map(
@@ -2401,85 +2200,13 @@ impl Workbench {
 
     fn render_live_installed_looks_rows(
         &self,
-        include_builtin: bool,
-        cx: &mut gpui::Context<Self>,
+        _include_builtin: bool,
+        _cx: &mut gpui::Context<Self>,
     ) -> Div {
         let t = self.theme;
         let scale = t.ui_scale();
-        let themes: Vec<InstalledThemeSummary> = self
-            .settings
-            .installed_theme_summaries()
-            .into_iter()
-            .filter(|s| include_builtin || !s.is_builtin)
-            .collect();
         let mut list = installed_row_list(t);
         let mut idx = 0usize;
-        for theme in themes {
-            let choose_id = theme.id.clone();
-            let active = theme.active;
-            list = list.child(
-                row()
-                    .id(SharedString::from(format!("inst-all-theme-{}", theme.id)))
-                    .w_full()
-                    .min_h(px(60. * scale))
-                    .px(px(12.))
-                    .py(px(8.))
-                    .gap(px(12.))
-                    .rounded(px(10.))
-                    .when(idx > 0, |el| {
-                        el.border_t_1().border_color(t.c("border-subtle"))
-                    })
-                    .hover(|s| s.bg(t.c("bg-hover")))
-                    .child(theme_swatch(&theme, 40., t))
-                    .child(
-                        col()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(px(1.))
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(13.5 * scale))
-                                    .font_weight(text_medium(&theme.name))
-                                    .text_color(t.c("fill-ink"))
-                                    .child(theme.name.clone()),
-                            )
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(12.5 * scale))
-                                    .text_color(t.c("text-tertiary"))
-                                    .child(t.tr("Theme", "主题")),
-                            ),
-                    )
-                    .child(if active {
-                        row()
-                            .gap(px(6.))
-                            .child(div().size(px(6.)).rounded_full().bg(t.c("success")))
-                            .child(
-                                div()
-                                    .text_size(px(12.5 * scale))
-                                    .text_color(t.c("text-secondary"))
-                                    .child(t.tr("In use", "使用中")),
-                            )
-                            .into_any_element()
-                    } else {
-                        button_base(
-                            SharedString::from(format!("inst-all-theme-use-{}", theme.id)),
-                            t.tr("Use", "使用"),
-                            None,
-                            BtnVariant::Secondary,
-                            BtnSize::Xs,
-                            t,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.choose_installed_theme(choose_id.clone(), cx);
-                        }))
-                        .into_any_element()
-                    }),
-            );
-            idx += 1;
-        }
         for pack in &self.live_bots.avatar_packs {
             list = list.child(
                 row()
@@ -3399,10 +3126,6 @@ fn demo_builtin_groups() -> Vec<DemoBuiltinGroup> {
             id: "ssh",
             tokens: 1_400,
         },
-        DemoBuiltinGroup {
-            id: "reports",
-            tokens: 285,
-        },
     ]
 }
 
@@ -3460,7 +3183,7 @@ mod tests {
 
     #[test]
     fn builtin_preset_matching_handles_full_coding_minimal_and_custom() {
-        let available: BTreeSet<&str> = ["artifacts", "browser", "memory", "plan", "reports"]
+        let available: BTreeSet<&str> = ["artifacts", "browser", "memory", "plan", "ssh"]
             .into_iter()
             .collect();
         assert_eq!(
@@ -3468,12 +3191,12 @@ mod tests {
             Some(BuiltinPreset::Full)
         );
         assert_eq!(
-            match_builtin_preset(&["artifacts".into(), "reports".into()], &[], &available),
+            match_builtin_preset(&["artifacts".into()], &[], &available),
             Some(BuiltinPreset::Coding)
         );
         assert_eq!(
             match_builtin_preset(
-                &["artifacts".into(), "browser".into(), "reports".into()],
+                &["artifacts".into(), "browser".into(), "ssh".into()],
                 &[],
                 &available
             ),
@@ -3484,9 +3207,9 @@ mod tests {
             match_builtin_preset(&[], &["create_artifact".into()], &available),
             None
         );
-        // Disabling only `reports` is Custom (as shown in the user screenshot).
+        // Disabling only `ssh` is Custom.
         assert_eq!(
-            match_builtin_preset(&["reports".into()], &[], &available),
+            match_builtin_preset(&["ssh".into()], &[], &available),
             None
         );
     }
@@ -3495,14 +3218,14 @@ mod tests {
     fn summarize_builtin_context_splits_upfront_and_on_demand_tokens() {
         let t1 = sample_tool("create_artifact", "artifacts", 4000, false, true);
         let t2 = sample_tool("read_artifact", "artifacts", 8000, false, false);
-        let t3 = sample_tool("send_report", "reports", 1140, true, false);
+        let t3 = sample_tool("ssh_run", "ssh", 1140, true, false);
         let parts = vec![
             BuiltinPart {
                 id: "artifacts",
                 tools: vec![&t1, &t2],
             },
             BuiltinPart {
-                id: "reports",
+                id: "ssh",
                 tools: vec![&t3],
             },
         ];
@@ -3522,13 +3245,13 @@ mod tests {
             tools_count: 3,
             active_tools_count: 3,
             tools: vec![
-                sample_tool("send_report", "reports", 1140, true, false),
+                sample_tool("ssh_run", "ssh", 1140, true, false),
                 locked,
                 sample_tool("create_artifact", "artifacts", 2000, false, true),
             ],
             places: Vec::new(),
             external_enabled: false,
-            disabled_groups: vec!["reports".into()],
+            disabled_groups: vec!["ssh".into()],
             disabled_tools: Vec::new(),
             off_agents: Vec::new(),
         };
@@ -3536,6 +3259,6 @@ mod tests {
         assert_eq!(parts.len(), 2);
         assert_eq!(parts[0].id, "artifacts");
         assert_eq!(parts[0].tools.len(), 1);
-        assert_eq!(parts[1].id, "reports");
+        assert_eq!(parts[1].id, "ssh");
     }
 }

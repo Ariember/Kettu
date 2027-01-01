@@ -31,10 +31,6 @@ function messages(locale) {
   const updates = JSON.parse(
     readFileSync('../../src/shared/locales/' + locale + '/updates.json', 'utf8'),
   )
-  const report = JSON.parse(
-    readFileSync('../../src/shared/locales/' + locale + '/report.json', 'utf8'),
-  )
-  collect(report, 'report:')
   collect(updates.releaseNotes, 'updates:releaseNotes.')
   collect(updates.browserExtension, 'updates:browserExtension.')
   result.set('updates:whatsNew', updates.whatsNew)

@@ -1031,7 +1031,6 @@ impl Workbench {
                     self.ensure_session_browser_overview(cx);
                     self.sync_session_browser_focus(cx);
                     self.load_site_visits(cx);
-                    self.sync_native_theme(cx);
                     if self.onboarding.is_some() {
                         self.ensure_onboarding_migration_detect(cx);
                     }

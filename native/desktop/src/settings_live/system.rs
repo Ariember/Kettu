@@ -53,7 +53,7 @@ impl Workbench {
         if self.receive_network_preference(token, result, cx) {
             return true;
         }
-        if self.receive_diagnostic_reply(token, result, window, cx) {
+        if self.receive_diagnostic_reply(token, result, cx) {
             return true;
         }
         if self.receive_release_notes(token, result, cx) {

@@ -7,7 +7,6 @@ use std::collections::BTreeMap;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) enum Collection {
-    Themes,
     Skills,
     Mcp,
     Workflows,
@@ -24,8 +23,7 @@ pub(super) enum Collection {
 }
 
 impl Collection {
-    pub(super) const ALL: [Self; 14] = [
-        Self::Themes,
+    pub(super) const ALL: [Self; 13] = [
         Self::Skills,
         Self::Mcp,
         Self::Workflows,
@@ -52,7 +50,6 @@ impl Collection {
     }
     pub(super) const fn row(self) -> &'static str {
         match self {
-            Self::Themes => "domain-themes",
             Self::Skills => "domain-skills",
             Self::Mcp => "domain-mcp",
             Self::Workflows => "domain-workflows",
@@ -70,7 +67,6 @@ impl Collection {
     }
     pub(super) fn name(self, t: Theme) -> &'static str {
         match self {
-            Self::Themes => t.setting("sync.core.themes.name"),
             Self::Skills => t.setting("sync.core.skills.name"),
             Self::Mcp => t.setting("sync.core.mcp.name"),
             Self::Workflows => t.setting("sync.core.workflows.name"),
@@ -88,7 +84,6 @@ impl Collection {
     }
     pub(super) fn description(self, t: Theme) -> &'static str {
         match self {
-            Self::Themes => t.setting("sync.core.themes.description"),
             Self::Skills => t.setting("sync.core.skills.description"),
             Self::Mcp => t.setting("sync.core.mcp.description"),
             Self::Workflows => t.setting("sync.core.workflows.description"),
@@ -148,7 +143,7 @@ impl<'de> Deserialize<'de> for Choices {
         let mut choices = Self::default();
         let mut parsed = Vec::with_capacity(values.len());
         for (raw, on) in values {
-            if raw == "plugins" {
+            if raw == "plugins" || raw == "themes" {
                 continue;
             }
             let key: Collection = serde_json::from_value(serde_json::Value::String(raw))
@@ -249,7 +244,7 @@ fn deserialize_supported_collections<'de, D: Deserializer<'de>>(
     let raw = Vec::<String>::deserialize(deserializer)?;
     let mut out = Vec::with_capacity(raw.len());
     for item in raw {
-        if item == "plugins" {
+        if item == "plugins" || item == "themes" {
             continue;
         }
         let col: Collection = serde_json::from_value(serde_json::Value::String(item))

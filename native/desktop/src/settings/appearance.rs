@@ -35,8 +35,6 @@ pub(super) struct State {
     toolbar_preview: Option<(usize, usize)>,
     fonts: fonts::FontState,
     icons: icons::IconState,
-    themes: themes::NativeThemes,
-    library_open: bool,
 }
 
 impl Settings {
@@ -51,7 +49,7 @@ impl Settings {
     }
 
     pub(crate) fn reduce_motion(&self) -> bool {
-        self.shown_reduce_motion() || self.appearance.system_motion || self.theme_reduces_motion()
+        self.shown_reduce_motion() || self.appearance.system_motion
     }
 
     pub(crate) fn allows_motion(&self, window_active: bool) -> bool {
@@ -69,7 +67,6 @@ impl Workbench {
                 WindowAppearance::Dark | WindowAppearance::VibrantDark
             ),
         };
-        self.theme.dark = self.settings.theme_dark(self.theme.dark);
         self.settings.sync_theme_mode(self.theme.dark);
         self.settings.last_theme_dark = Some(self.theme.dark);
         self.theme.reduce_motion = self.settings.reduce_motion();
@@ -85,24 +82,6 @@ impl Workbench {
         if !self.settings.fonts.is_empty() {
             self.load_font_families(false, window, cx);
         }
-    }
-
-    fn theme_library_open(&self) -> bool {
-        self.overlay == Some(crate::actions::Overlay::Settings)
-            && self.settings.section == super::SectionId::Appearance
-            && self.settings.appearance.library_open
-    }
-
-    pub(crate) fn hide_theme_library(&mut self) {
-        self.settings.appearance.library_open = false;
-    }
-
-    fn toggle_theme_library(&mut self, cx: &mut Context<Self>) {
-        self.settings.appearance.library_open = !self.settings.appearance.library_open;
-        if self.settings.appearance.library_open {
-            self.show_theme_library(cx);
-        }
-        cx.notify();
     }
 }
 
@@ -281,114 +260,30 @@ pub(crate) fn render_layout_page(
 fn theme_card(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
     let t = this.theme;
     let state = this.settings.row_state();
-    let key = "appearance-theme";
-    let label = t.setting("appearance.theme.name");
-    let name = this.settings.theme_name();
-    let description = if this.settings.theme_failed() {
-        t.setting("appearance.theme.loadFailedShort")
-            .replace("{{id}}", &this.settings.color_theme)
-    } else {
-        t.setting("appearance.theme.manageLocal").to_owned()
-    };
-
-    let theme = setting_row(
+    card(t, false).child(setting_row(
         t,
-        key,
+        "appearance-color-mode",
         state,
         true,
-        label,
-        Some(&description),
-        crate::ui::test_target(row(), "manage-installed-themes")
-            .gap(px(8.))
-            .text_size(px(t.ui - 0.5))
-            .line_height(px(19.5))
-            .text_color(t.c("text-secondary"))
-            .when(this.settings.theme_failed(), |end| {
-                end.child(themes::always_protected(|| {
-                    icon("Alert02Icon", 14., t.c("warning"))
-                }))
-            })
-            .child(div().max_w(px(196.)).truncate().child(name.to_owned()))
-            .child(icon(
-                if this.theme_library_open() {
-                    "ArrowDown01Icon"
-                } else {
-                    "ArrowRight01Icon"
-                },
-                14.,
-                t.c("shell-faint"),
-            )),
-    )
-    .role(Role::Button)
-    .aria_label(format!("{label}: {name}"))
-    .rounded_t(px(12.))
-    .cursor_pointer()
-    .focusable()
-    .tab_stop(true)
-    .hover(|s| s.bg(t.c("shell-hover")))
-    .focus_visible(|s| s.bg(t.c("control-on-tint")))
-    .aria_expanded(this.theme_library_open())
-    .on_click(cx.listener(|this, _, _, cx| this.toggle_theme_library(cx)));
-    card(t, false)
-        .when(
-            (this.live.is_some() && !this.is_remote_workspace())
-                || this.installed_theme_count() > 0,
-            |el| {
-                el.child(theme).when(this.theme_library_open(), |el| {
-                    el.child(
-                        div()
-                            .w_full()
-                            .p(px(12.))
-                            .child(this.render_installed_themes(cx)),
-                    )
-                })
+        t.setting("appearance.colorMode.name"),
+        None,
+        segmented(
+            t,
+            "seg-color-mode",
+            this.settings.color_mode,
+            &[
+                (ColorMode::System, t.setting("appearance.colorMode.system")),
+                (ColorMode::Light, t.setting("appearance.colorMode.light")),
+                (ColorMode::Dark, t.setting("appearance.colorMode.dark")),
+            ],
+            cx,
+            |this, value, window, cx| {
+                this.settings.color_mode = value;
+                this.apply_color_mode(window, cx);
+                this.sync_live_settings(cx);
             },
-        )
-        .child(setting_row(
-            t,
-            "appearance-color-mode",
-            state,
-            false,
-            t.setting("appearance.colorMode.name"),
-            None,
-            segmented(
-                t,
-                "seg-color-mode",
-                this.settings.color_mode,
-                &[
-                    (ColorMode::System, t.setting("appearance.colorMode.system")),
-                    (ColorMode::Light, t.setting("appearance.colorMode.light")),
-                    (ColorMode::Dark, t.setting("appearance.colorMode.dark")),
-                ],
-                cx,
-                |this, value, window, cx| {
-                    this.settings.color_mode = value;
-                    this.apply_color_mode(window, cx);
-                    this.sync_live_settings(cx);
-                },
-            ),
-        ))
-        .child(setting_row(
-            t,
-            "appearance-trust-in-kettu-look",
-            state,
-            false,
-            t.setting("appearance.trustInKettuLook.name"),
-            Some(t.setting("appearance.trustInKettuLook.description")),
-            switch_btn(
-                t,
-                "sw-trust-in-kettu-look",
-                this.settings.trust_in_kettu_look,
-                false,
-                cx,
-                |this, window, cx| {
-                    this.settings.trust_in_kettu_look = !this.settings.trust_in_kettu_look;
-                    this.settings.sync_theme_mode(this.theme.dark);
-                    this.apply_theme(window, cx);
-                    this.sync_live_settings(cx);
-                },
-            ),
-        ))
+        ),
+    ))
 }
 
 fn motion_card(this: &Workbench, cx: &mut Context<Workbench>) -> Div {

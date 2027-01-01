@@ -657,7 +657,6 @@ impl Workbench {
             && self.toasts.message().is_none()
             && !self.live_settings.failed
             && (!self.live_settings.loaded()
-                || self.loading_native_theme()
                 || (!self.native_host()
                     && self.onboarding.is_none()
                     && !self.live_account_loaded()))

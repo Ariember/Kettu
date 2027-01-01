@@ -94,8 +94,6 @@ fn main() -> io::Result<()> {
         "../../src/shared/locales/zh-CN/settings.json",
         "../../src/shared/locales/en/marketplace.json",
         "../../src/shared/locales/zh-CN/marketplace.json",
-        "../../src/shared/locales/en/report.json",
-        "../../src/shared/locales/zh-CN/report.json",
         "../../src/shared/locales/en/updates.json",
         "../../src/shared/locales/zh-CN/updates.json",
         "../../src/shared/locales/en/usage.json",
@@ -108,10 +106,8 @@ fn main() -> io::Result<()> {
     ];
     if visual {
         inputs.extend([
-            "preview/themes-fixture.mjs",
             "preview/host-import.mjs",
             "preview/live-settings.ts",
-            "../../src/shared/theme-fixtures",
             "../host-kernel/build.mjs",
             "../host-kernel/build.rs",
             "../host-kernel/Cargo.toml",

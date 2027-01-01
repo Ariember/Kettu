@@ -536,9 +536,7 @@ impl Local {
             "settings" if publishing::is_action(Some(action)) => {
                 self.publishing_service(path, resume, id, data, workspace, responses)
             }
-            "rd" => self.rd_service(path, resume, id, data, workspace, responses),
             "roles" => self.roles_service(path, resume, id, data, workspace, responses),
-            "sharing" => self.sharing_service(path, resume, id, data, workspace, responses),
             "sideagents" => self.sideagents_service(path, resume, id, data, workspace, responses),
             "options" | "queueundo" | "rewind" | "turnundo" => {
                 self.turn_edit(path, resume, id, service, data, workspace, responses)
@@ -644,20 +642,6 @@ impl Local {
                     self.system_zh,
                     self.launch_zh,
                 )?;
-                if action == "themeState" {
-                    resume.native_theme_icons = Some(
-                        data["icons"]
-                            .as_array()
-                            .map(|icons| {
-                                icons
-                                    .iter()
-                                    .filter_map(Value::as_str)
-                                    .map(str::to_owned)
-                                    .collect()
-                            })
-                            .unwrap_or_default(),
-                    );
-                }
                 if let Some((raw, snapshot)) = updated {
                     self.webhooks.settings_changed(&self.raw, &raw);
                     self.cloud.settings_changed(&self.raw, &raw);

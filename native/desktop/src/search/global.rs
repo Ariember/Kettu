@@ -247,7 +247,6 @@ pub(super) enum GlobalAction {
     OpenMarketplace,
     OpenWorkflows,
     OpenBots,
-    OpenRemoteDesktop,
     OpenSettings,
     ShowShortcuts,
     ToggleSidebar,
@@ -261,7 +260,7 @@ enum FrontRestartMode {
 }
 
 impl GlobalAction {
-    const ALL: [Self; 21] = [
+    const ALL: [Self; 20] = [
         Self::NewSession,
         Self::RestartSession,
         Self::NewBot,
@@ -278,7 +277,6 @@ impl GlobalAction {
         Self::OpenWorkflows,
         Self::OpenUsage,
         Self::OpenBots,
-        Self::OpenRemoteDesktop,
         Self::OpenSettings,
         Self::ShowShortcuts,
         Self::ToggleSidebar,
@@ -298,7 +296,6 @@ impl GlobalAction {
             Self::OpenUsage => Some(Page::Usage),
             Self::OpenArtifacts => Some(Page::Artifacts),
             Self::OpenRoutines => Some(Page::Routines),
-            Self::OpenRemoteDesktop => Some(Page::RemoteDesktop),
             Self::NewSession
             | Self::RestartSession
             | Self::OpenProject
@@ -315,7 +312,6 @@ impl GlobalAction {
             Self::OpenRoutines => Some(SidebarPage::Routines),
             Self::OpenMarketplace => Some(SidebarPage::Marketplace),
             Self::OpenUsage => Some(SidebarPage::Usage),
-            Self::OpenRemoteDesktop => Some(SidebarPage::RemoteDesktop),
             _ => None,
         }
     }
@@ -325,7 +321,7 @@ impl GlobalAction {
         self.available_in(true, false, false)
     }
 
-    fn available_in(self, live: bool, demo: bool, remote_workspace: bool) -> bool {
+    fn available_in(self, live: bool, _demo: bool, remote_workspace: bool) -> bool {
         if remote_workspace {
             if !live || matches!(self, Self::StarKettu | Self::ImportSessions) {
                 return false;
@@ -336,9 +332,6 @@ impl GlobalAction {
             return self.page_gate().is_none_or(Page::available_in_live);
         }
         if matches!(self, Self::ImportSessions | Self::RestartSession) {
-            return false;
-        }
-        if !demo && matches!(self, Self::OpenRemoteDesktop) {
             return false;
         }
         true
@@ -362,7 +355,6 @@ impl GlobalAction {
             Self::OpenMarketplace => t.tr("Open Marketplace", "打开市场"),
             Self::OpenWorkflows => t.tr("Open Workflows", "打开工作流"),
             Self::OpenBots => t.tr("Open Bots", "打开 Bots"),
-            Self::OpenRemoteDesktop => t.tr("Open Remote Desktop", "打开远程桌面"),
             Self::OpenSettings => t.tr("Open Settings", "打开设置"),
             Self::ShowShortcuts => t.tr("Show keyboard shortcuts", "显示快捷键"),
             Self::ToggleSidebar => t.tr("Toggle sidebar", "显示或隐藏侧边栏"),
@@ -386,7 +378,6 @@ impl GlobalAction {
             Self::OpenRoutines => "TimeScheduleIcon",
             Self::OpenMarketplace => "Store01Icon",
             Self::OpenBots => "BotIcon",
-            Self::OpenRemoteDesktop => "ComputerIcon",
             Self::OpenSettings => "Settings02Icon",
             Self::ShowShortcuts => "KeyboardIcon",
             Self::ToggleSidebar => "SidebarLeftIcon",
@@ -430,9 +421,6 @@ impl GlobalAction {
                 "open workflows workflow library pipeline flow yaml 打开工作流 工作流 工作流库 编排"
             }
             Self::OpenBots => "open bots bot agent assistant automation 打开机器人 机器人 助手",
-            Self::OpenRemoteDesktop => {
-                "open remote desktop computer ssh screen rd 打开远程桌面 远程桌面 远程控制"
-            }
             Self::OpenSettings => {
                 "open settings preferences config options 打开设置 设置 偏好 配置"
             }
@@ -564,7 +552,7 @@ struct GlobalCacheKey {
     front_restart: Option<FrontRestartMode>,
     repo_starred: bool,
     live_projects_hash: u64,
-    sidebar_pages: [bool; 7],
+    sidebar_pages: [bool; 6],
     history_token: Option<u32>,
     resources_stamp: LiveResourcesStamp,
     active_session: usize,
@@ -2026,7 +2014,6 @@ impl Workbench {
                 }
             }
             GlobalAction::OpenBots => self.navigate(Page::Bots, window, cx),
-            GlobalAction::OpenRemoteDesktop => self.navigate(Page::RemoteDesktop, window, cx),
             GlobalAction::OpenSettings => self.navigate(Page::Settings, window, cx),
             GlobalAction::ShowShortcuts => self.open_shortcuts(window, cx),
             GlobalAction::ToggleSidebar => {
@@ -3146,7 +3133,6 @@ mod tests {
             GlobalAction::OpenWorkflows,
             GlobalAction::OpenUsage,
             GlobalAction::OpenBots,
-            GlobalAction::OpenRemoteDesktop,
             GlobalAction::OpenSettings,
             GlobalAction::StarKettu,
         ] {
@@ -3160,15 +3146,10 @@ mod tests {
             !GlobalAction::RestartSession.available_in(false, true, false),
             "RestartSession requires live host"
         );
-        assert!(GlobalAction::OpenRemoteDesktop.available_in(true, false, false));
-        assert!(GlobalAction::OpenRemoteDesktop.available_in(false, true, false));
-        assert!(!GlobalAction::OpenRemoteDesktop.available_in(false, false, false));
-        assert!(!GlobalAction::OpenRemoteDesktop.available_in(true, false, true));
         assert_eq!(GlobalAction::RestartSession.icon(), "RefreshIcon");
         assert_eq!(GlobalAction::OpenBots.icon(), "BotIcon");
         assert_eq!(GlobalAction::NewBot.icon(), "Add01Icon");
         assert_eq!(GlobalAction::ImportSessions.icon(), "InboxDownloadIcon");
-        assert_eq!(GlobalAction::OpenRemoteDesktop.icon(), "ComputerIcon");
 
         for zh in [false, true] {
             let t = Theme {
@@ -3217,9 +3198,6 @@ mod tests {
                 (GlobalAction::NewBot, "new bot"),
                 (GlobalAction::NewBot, "新建 bot"),
                 (GlobalAction::NewBot, "创建机器人"),
-                (GlobalAction::OpenRemoteDesktop, "remote desktop"),
-                (GlobalAction::OpenRemoteDesktop, "远程桌面"),
-                (GlobalAction::OpenRemoteDesktop, "远程控制"),
             ] {
                 let hay = fold_str(&format!("{} {}", act.label(t), act.keywords()));
                 let words = query_words(query);
@@ -3309,7 +3287,6 @@ mod tests {
             GlobalAction::ManageRoles,
             GlobalAction::NewRole,
             GlobalAction::ImportSessions,
-            GlobalAction::OpenRemoteDesktop,
             GlobalAction::OpenSettings,
             GlobalAction::StarKettu,
         ] {

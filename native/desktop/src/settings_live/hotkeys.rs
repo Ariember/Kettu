@@ -242,7 +242,7 @@ impl Workbench {
         let capture_area_global = self.settings.shortcuts.capture_area_global();
         let wanted = desired(
             self.computer_stop_shortcut(),
-            self.has_desktop_viewers(),
+            false,
             toggle,
             capture_area,
             capture_area_global,

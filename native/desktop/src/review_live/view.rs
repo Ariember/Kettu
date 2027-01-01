@@ -52,7 +52,6 @@ fn kind_icon(kind: ReviewKind) -> &'static str {
         ReviewKind::ExtensionChange | ReviewKind::MarketPublish => "PackageIcon",
         ReviewKind::Artifact => "Layers01Icon",
         ReviewKind::ControlAsk | ReviewKind::BrowserOrigin => "BrowserIcon",
-        ReviewKind::ProblemReport => "AlertCircleIcon",
         ReviewKind::Git => "GitBranchIcon",
         ReviewKind::SurfaceAccess
         | ReviewKind::DeviceAccess
@@ -88,7 +87,6 @@ fn kind_label(kind: ReviewKind, t: Theme) -> &'static str {
         ReviewKind::ComputerSetup => t.tr("Computer setup", "权限配置"),
         ReviewKind::BrowserOrigin => t.tr("Browser site", "站点访问"),
         ReviewKind::FileAccess => t.tr("File access", "文件访问"),
-        ReviewKind::ProblemReport => t.tr("Problem report", "问题报告"),
         ReviewKind::ProjectHooks => t.tr("Project hooks", "项目钩子"),
         ReviewKind::BotTargetAccess => t.tr("Bot access", "机器人权限"),
         ReviewKind::BotSshAccess => t.tr("Bot SSH", "机器人 SSH"),
@@ -184,10 +182,7 @@ fn action_label(review: &Review, decision: ReviewDecision, t: Theme) -> &'static
             Some("update") => t.tr("Update", "确认更新"),
             _ => t.tr("Remember", "确认记住"),
         },
-        ReviewDecision::Skip => match review.kind {
-            ReviewKind::ProblemReport => t.tr("Don't send", "暂不发送"),
-            _ => t.tr("Skip", "跳过"),
-        },
+        ReviewDecision::Skip => t.tr("Skip", "跳过"),
         ReviewDecision::Confirm => match (review.kind, review.op.as_deref()) {
             (ReviewKind::ControlAsk, _) => t.tr("Done", "已完成"),
             (ReviewKind::SurfaceAccess, _) => t.tr("Allow", "允许"),
@@ -205,7 +200,6 @@ fn action_label(review: &Review, decision: ReviewDecision, t: Theme) -> &'static
             (ReviewKind::MarketPublish, _) => t.tr("Publish", "发布"),
             (ReviewKind::FileAccess, _) => t.tr("Check access", "检查权限"),
             (ReviewKind::ComputerSetup, _) => t.tr("Turn on Computer use", "开启应用控制"),
-            (ReviewKind::ProblemReport, _) => t.tr("Send or save report", "发送或保存报告"),
             (ReviewKind::RoutineChange, Some("delete"))
             | (ReviewKind::BotChange, Some("delete")) => t.tr("Delete", "确认删除"),
             (ReviewKind::RoutineChange, Some("run")) => t.tr("Run now", "立即运行"),
@@ -313,18 +307,10 @@ fn dynamic_action_label(
     decision: ReviewDecision,
     selected_option: Option<&str>,
     controls: Option<&CardControls>,
-    cloud_report_ready: Option<bool>,
     t: Theme,
 ) -> String {
     if decision == ReviewDecision::Pick {
         return pick_action_label(review, selected_option, t);
-    }
-    if review.kind == ReviewKind::ProblemReport && decision == ReviewDecision::Confirm {
-        return match cloud_report_ready {
-            Some(true) => t.tr("Send to Kettu", "发送给 Kettu").to_owned(),
-            Some(false) => t.tr("Save locally", "保存到本地").to_owned(),
-            None => t.tr("Send or save report", "发送或保存报告").to_owned(),
-        };
     }
     if review.kind == ReviewKind::BotDelivery
         && decision == ReviewDecision::Confirm
@@ -459,10 +445,6 @@ pub(crate) fn error_text(code: &str, t: Theme) -> &'static str {
         "html_result_invalid" => t.tr(
             "Returned card data was invalid and was rejected without sending.",
             "卡片返回的数据格式无效，已拒绝且未发送。",
-        ),
-        "report_save_failed" => t.tr(
-            "Could not save the report. Choose a new .zip file.",
-            "无法保存报告，请选择一个新的 .zip 文件。",
         ),
         _ => t.tr(
             "Request failed. Check connection and retry.",
@@ -1007,7 +989,6 @@ fn render_option_row(
 struct ActionButtonCtx<'a> {
     review: &'a Review,
     controls: Option<&'a CardControls>,
-    cloud_report_ready: Option<bool>,
     selected_option: Option<String>,
 }
 
@@ -1022,18 +1003,10 @@ fn render_action_button(
     let ActionButtonCtx {
         review,
         controls,
-        cloud_report_ready,
         selected_option,
     } = ctx;
     let t = opts.t;
-    let label = dynamic_action_label(
-        review,
-        action.id,
-        selected_option.as_deref(),
-        controls,
-        cloud_report_ready,
-        t,
-    );
+    let label = dynamic_action_label(review, action.id, selected_option.as_deref(), controls, t);
     let pick_missing = action.id == ReviewDecision::Pick && selected_option.is_none();
     let effective_disabled = disabled || pick_missing;
     let (bg, fg, border) = match action.style {
@@ -1258,21 +1231,6 @@ pub(crate) fn render_card(
     let badge_color = t.c(badge_color_token);
 
     let anchor_str = opts.anchor;
-    if review.kind == ReviewKind::ProblemReport
-        && pending
-        && opts.live_ready
-        && state.needs_cloud_report_sync()
-    {
-        let view = cx.weak_entity();
-        cx.defer(move |cx| {
-            let _ = view.update(cx, |this, cx| {
-                this.sync_problem_report_cloud_status(cx);
-            });
-        });
-    }
-    let cloud_report_ready = state.cloud_report_ready();
-    let report_dialog_open =
-        anchor_str.is_some_and(|a| state.is_report_dialog_open(opts.session_ix, a));
     let in_flight =
         anchor_str.is_some_and(|a| state.is_in_flight(opts.session_ix, a, &review.digest));
     let card_error = anchor_str.and_then(|a| state.error_for(opts.session_ix, a, &review.digest));
@@ -4376,39 +4334,8 @@ pub(crate) fn render_card(
         );
     }
 
-    if review.kind == ReviewKind::ProblemReport && pending && state.is_remote_workspace() {
-        card = card.child(
-            row()
-                .w_full()
-                .min_w_0()
-                .gap(px(6.0))
-                .items_center()
-                .text_size(px(t.ui - 1.0))
-                .text_color(t.c("thread-muted"))
-                .child(icon("InformationCircleIcon", 13.0, t.c("thread-muted")))
-                .child(div().flex_1().min_w_0().child(t.tr(
-                    "Problem reports can only be sent or saved from a local workspace. You can choose Don't send.",
-                    "问题报告仅支持在本地工作区发送或保存，可选择暂不发送。",
-                ))),
-        );
-    }
-
     // Footer: loading, awaiting host sync, HTML window lifecycle, or direct action buttons
-    if report_dialog_open {
-        card = card.child(
-            row()
-                .w_full()
-                .gap(px(6.0))
-                .items_center()
-                .text_size(px(t.ui - 1.0))
-                .text_color(t.c("thread-muted"))
-                .child(icon("Clock01Icon", 13.0, t.c("control-on")))
-                .child(t.tr(
-                    "Choose where to save the report locally…",
-                    "请选择本地路径保存问题报告…",
-                )),
-        );
-    } else if in_flight || matches!(html_view, Some(HtmlCardView::Answering(_))) {
+    if in_flight || matches!(html_view, Some(HtmlCardView::Answering(_))) {
         let busy_text = if matches!(html_view, Some(HtmlCardView::Answering(_))) {
             t.tr("Submitting card result…", "正在回传卡片结果…")
         } else {
@@ -4664,7 +4591,6 @@ pub(crate) fn render_card(
                     ActionButtonCtx {
                         review,
                         controls,
-                        cloud_report_ready,
                         selected_option: None,
                     },
                     open_action,
@@ -4763,7 +4689,6 @@ pub(crate) fn render_card(
                     ActionButtonCtx {
                         review,
                         controls,
-                        cloud_report_ready,
                         selected_option: None,
                     },
                     dismiss_action,
@@ -4834,18 +4759,13 @@ pub(crate) fn render_card(
             }
 
             for (idx, action) in review.actions.iter().enumerate() {
-                let remote_report_confirm = review.kind == ReviewKind::ProblemReport
-                    && action.id == ReviewDecision::Confirm
-                    && state.is_remote_workspace();
                 let action_disabled = disabled
-                    || remote_report_confirm
                     || (bot_target_needs_selection
                         && matches!(action.id, ReviewDecision::Use | ReviewDecision::All));
                 bar = bar.child(render_action_button(
                     ActionButtonCtx {
                         review,
                         controls,
-                        cloud_report_ready,
                         selected_option: selected_owned.clone(),
                     },
                     action,
@@ -4963,11 +4883,11 @@ mod tests {
         }))
         .expect("ssh_exec review");
         assert_eq!(
-            dynamic_action_label(&ssh_exec, ReviewDecision::Confirm, None, None, None, en),
+            dynamic_action_label(&ssh_exec, ReviewDecision::Confirm, None, None, en),
             "Run canary on web-01"
         );
         assert_eq!(
-            dynamic_action_label(&ssh_exec, ReviewDecision::Confirm, None, None, None, zh),
+            dynamic_action_label(&ssh_exec, ReviewDecision::Confirm, None, None, zh),
             "先在 web-01 灰度运行"
         );
         let non_canary = CardControls {
@@ -4981,75 +4901,10 @@ mod tests {
                 ReviewDecision::Confirm,
                 None,
                 Some(&non_canary),
-                None,
                 en
             ),
             "Run on all 2 hosts"
         );
-        let prob_report: Review = serde_json::from_value(serde_json::json!({
-            "kind": "problem_report",
-            "status": "pending",
-            "digest": "d".repeat(64)
-        }))
-        .expect("problem_report review");
-        assert_eq!(
-            dynamic_action_label(
-                &prob_report,
-                ReviewDecision::Confirm,
-                None,
-                None,
-                Some(true),
-                en
-            ),
-            "Send to Kettu"
-        );
-        assert_eq!(
-            dynamic_action_label(
-                &prob_report,
-                ReviewDecision::Confirm,
-                None,
-                None,
-                Some(true),
-                zh
-            ),
-            "发送给 Kettu"
-        );
-        assert_eq!(
-            dynamic_action_label(
-                &prob_report,
-                ReviewDecision::Confirm,
-                None,
-                None,
-                Some(false),
-                en
-            ),
-            "Save locally"
-        );
-        assert_eq!(
-            dynamic_action_label(
-                &prob_report,
-                ReviewDecision::Confirm,
-                None,
-                None,
-                Some(false),
-                zh
-            ),
-            "保存到本地"
-        );
-        assert_eq!(
-            dynamic_action_label(&prob_report, ReviewDecision::Confirm, None, None, None, en),
-            "Send or save report"
-        );
-        assert_eq!(
-            dynamic_action_label(&prob_report, ReviewDecision::Skip, None, None, None, en),
-            "Don't send"
-        );
-        assert_eq!(
-            dynamic_action_label(&prob_report, ReviewDecision::Skip, None, None, None, zh),
-            "暂不发送"
-        );
-        assert!(error_text("report_save_failed", en).contains(".zip"));
-        assert!(error_text("report_save_failed", zh).contains(".zip"));
 
         let delivery_wait: Review = serde_json::from_value(serde_json::json!({
             "kind": "bot_delivery",
@@ -5060,40 +4915,19 @@ mod tests {
         }))
         .expect("bot_delivery wait review");
         assert_eq!(
-            dynamic_action_label(
-                &delivery_wait,
-                ReviewDecision::Confirm,
-                None,
-                None,
-                None,
-                en
-            ),
+            dynamic_action_label(&delivery_wait, ReviewDecision::Confirm, None, None, en),
             "Merge into main"
         );
         assert_eq!(
-            dynamic_action_label(
-                &delivery_wait,
-                ReviewDecision::Confirm,
-                None,
-                None,
-                None,
-                zh
-            ),
+            dynamic_action_label(&delivery_wait, ReviewDecision::Confirm, None, None, zh),
             "合并到 main"
         );
         assert_eq!(
-            dynamic_action_label(&delivery_wait, ReviewDecision::Use, None, None, None, en),
+            dynamic_action_label(&delivery_wait, ReviewDecision::Use, None, None, en),
             "Push & PR"
         );
         assert_eq!(
-            dynamic_action_label(
-                &delivery_wait,
-                ReviewDecision::Decline,
-                None,
-                None,
-                None,
-                zh
-            ),
+            dynamic_action_label(&delivery_wait, ReviewDecision::Decline, None, None, zh),
             "丢弃更改"
         );
 
@@ -5106,18 +4940,11 @@ mod tests {
         }))
         .expect("bot_target_access promote review");
         assert_eq!(
-            dynamic_action_label(&folder_promote, ReviewDecision::All, None, None, None, en),
+            dynamic_action_label(&folder_promote, ReviewDecision::All, None, None, en),
             "Allow folder permanently"
         );
         assert_eq!(
-            dynamic_action_label(
-                &folder_promote,
-                ReviewDecision::Confirm,
-                None,
-                None,
-                None,
-                zh
-            ),
+            dynamic_action_label(&folder_promote, ReviewDecision::Confirm, None, None, zh),
             "添加为项目并允许"
         );
         assert_eq!(kind_label(ReviewKind::BotReceipt, zh), "派发任务");

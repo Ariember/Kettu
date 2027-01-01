@@ -223,38 +223,6 @@ impl CloseBehavior {
     }
 }
 
-fn default_remote_desktop_quality() -> String {
-    "auto".to_owned()
-}
-
-fn default_true() -> bool {
-    true
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct RemoteDesktopPrefs {
-    #[serde(default = "default_remote_desktop_quality")]
-    pub(crate) default_quality: String,
-    #[serde(default)]
-    pub(crate) auto_lock_on_disconnect: bool,
-    #[serde(default = "default_true")]
-    pub(crate) smart_modifier_map: bool,
-    #[serde(default = "default_true")]
-    pub(crate) share_clipboard: bool,
-}
-
-impl Default for RemoteDesktopPrefs {
-    fn default() -> Self {
-        Self {
-            default_quality: default_remote_desktop_quality(),
-            auto_lock_on_disconnect: false,
-            smart_modifier_map: true,
-            share_clipboard: true,
-        }
-    }
-}
-
 #[derive(Clone, Debug)]
 pub(crate) struct PreviewAgentProfile {
     pub(crate) id: String,
@@ -394,15 +362,12 @@ pub(crate) struct Settings {
 
     pub(crate) language: LanguagePref,
     pub(crate) color_mode: ColorMode,
-    pub(crate) color_theme: String,
-    pub(crate) theme_mix: serde_json::Value,
     pub(crate) last_theme_dark: Option<bool>,
     pub(crate) last_theme_zh: Option<bool>,
     pub(crate) power_saving: bool,
     pub(crate) new_session_glow: bool,
     pub(crate) always_reduce_motion: bool,
     pub(crate) background_motion: bool,
-    pub(crate) trust_in_kettu_look: bool,
     pub(crate) launch_at_login: bool,
     pub(crate) restore_last_session: bool,
     pub(crate) auto_resume_after_update: bool,
@@ -432,7 +397,7 @@ pub(crate) struct Settings {
     pub(crate) tray_widgets: Vec<serde_json::Value>,
     pub(crate) project_sort: crate::sidebar::ProjectSortMode,
     pub(crate) toolbar: Toolbar,
-    pub(crate) sidebar_order: [SidebarPage; 6],
+    pub(crate) sidebar_order: [SidebarPage; 5],
     appearance: appearance::State,
     pub(crate) activity_sidebar: bool,
     pub(crate) hover_open_sidebar: bool,
@@ -440,7 +405,7 @@ pub(crate) struct Settings {
     pub(crate) sidebar_activity_time: bool,
     pub(crate) collapse_empty_panel: bool,
     pub(crate) flat_sidebar: bool,
-    pub(crate) sidebar_pages: [bool; 7],
+    pub(crate) sidebar_pages: [bool; 6],
 
     pub(crate) send_with_enter: bool,
     pub(crate) queue_while_running: bool,
@@ -493,7 +458,6 @@ pub(crate) struct Settings {
     pub(crate) browser_confirm_links: bool,
 
     pub(crate) remote_access: bool,
-    pub(crate) remote_desktop: RemoteDesktopPrefs,
     pub(crate) this_computer_name: ComputerName,
     pub(crate) custom_host_name: Option<String>,
     pub(crate) default_agent_id: Option<String>,
@@ -602,15 +566,12 @@ impl Default for Settings {
 
             language: LanguagePref::System,
             color_mode: ColorMode::System,
-            color_theme: "kettu".to_owned(),
-            theme_mix: serde_json::json!({}),
             last_theme_dark: None,
             last_theme_zh: None,
             power_saving: false,
             new_session_glow: true,
             always_reduce_motion: false,
             background_motion: false,
-            trust_in_kettu_look: false,
             launch_at_login: false,
             restore_last_session: true,
             auto_resume_after_update: true,
@@ -648,7 +609,7 @@ impl Default for Settings {
             sidebar_activity_time: true,
             collapse_empty_panel: false,
             flat_sidebar: false,
-            sidebar_pages: [true; 7],
+            sidebar_pages: [true; 6],
 
             send_with_enter: true,
             queue_while_running: true,
@@ -701,7 +662,6 @@ impl Default for Settings {
             browser_confirm_links: true,
 
             remote_access: false,
-            remote_desktop: RemoteDesktopPrefs::default(),
             this_computer_name: ComputerName::default(),
             custom_host_name: None,
             default_agent_id: Some("codex".into()),
@@ -1032,9 +992,8 @@ impl Settings {
                 .saturating_sub(1),
         );
         let factor = f32::from(self.zoom_pct) / 100.0;
-        let (ui, prose) = self.theme_text_sizes(theme.dark, base_ui, base_prose);
-        theme.ui = (ui * factor * 2.0).round() / 2.0;
-        theme.prose = (prose * factor * 2.0).round() / 2.0;
+        theme.ui = (base_ui * factor * 2.0).round() / 2.0;
+        theme.prose = (base_prose * factor * 2.0).round() / 2.0;
     }
 
     pub(crate) fn follow_mode(&self) -> gpui::FollowMode {
@@ -1070,7 +1029,7 @@ impl Settings {
     pub(crate) fn code_px(&self) -> f32 {
         let base = f32::from(self.code_size.clamp(CODE_SIZE_MIN, CODE_SIZE_MAX));
         let factor = f32::from(self.zoom_pct) / 100.0;
-        (self.theme_code_size(base) * factor * 2.0).round() / 2.0
+        (base * factor * 2.0).round() / 2.0
     }
 
     pub(crate) fn row_state(&self) -> RowState<'_> {
@@ -1268,10 +1227,6 @@ impl Workbench {
         self.settings
             .harness
             .mount_filter(self.settings.section, self.theme, window, cx);
-        if self.settings.subpage != Some(SubPage::ProblemReport) {
-            self.clear_report_editor(cx);
-        }
-
         let t = self.theme;
         let layout = SettingsLayout::new(width, height, crate::layout::TITLE_ROW, t.ui_scale());
         let right_w = layout.content_width;
@@ -1282,10 +1237,6 @@ impl Workbench {
                 ScrollHandle::new()
             });
         let page_scroll = page_scroll.read(cx).clone();
-        #[cfg(feature = "visual-tests")]
-        if self.settings.section == SectionId::Appearance {
-            self.track_fixture_themes(&page_scroll);
-        }
         if self.settings.flashed_row.is_some() && self.settings.flash_timer.is_none() {
             self.settings
                 .reveal_scroll
@@ -1398,30 +1349,6 @@ impl Workbench {
             let page = self.render_search_results_page(&query_str, &results, &nav, window, cx);
             search_navigation = Some(nav);
             page
-        } else if self.settings.trust_in_kettu_look
-            && themes::custom()
-            && matches!(
-                current,
-                SectionId::Account
-                    | SectionId::Hosts
-                    | SectionId::Remote
-                    | SectionId::SshServers
-                    | SectionId::Providers
-                    | SectionId::Permissions
-                    | SectionId::Updates
-            )
-        {
-            themes::protected(|| {
-                let page = if self.settings.host_scope.is_some() && HOST_SECTIONS.contains(&current)
-                {
-                    self.render_scoped_settings(window, cx)
-                } else {
-                    self.render_active_section_page(&title_input, window, cx)
-                };
-                page.bg(t.c("bg-app"))
-                    .text_color(t.c("shell-ink"))
-                    .font_family("Inter")
-            })
         } else if self.settings.host_scope.is_some() && HOST_SECTIONS.contains(&current) {
             self.render_scoped_settings(window, cx)
         } else {
@@ -1554,8 +1481,7 @@ impl Workbench {
                         return;
                     }
                     select::dismiss_for_tab(this, window, cx);
-                    if this.cycle_report_dialog(key.modifiers.shift, window, cx)
-                        || this.cycle_installed_notes(key.modifiers.shift, window, cx)
+                    if this.cycle_installed_notes(key.modifiers.shift, window, cx)
                         || this.settings.cycle_confirmation(window, cx)
                         || this.cycle_google_login(key.modifiers.shift, window, cx)
                         || this.cycle_agent_key(key.modifiers.shift, window, cx)
@@ -1677,9 +1603,6 @@ impl Workbench {
             }))
             .children(themes::secure_dialog(|| {
                 self.browser_update_dialog(layout.width, layout.height, cx)
-            }))
-            .children(themes::secure_dialog(|| {
-                self.report_dialog(layout.width, layout.height, cx)
             }))
             .into_any_element();
         let dialog = crate::ui::motion::Translate {

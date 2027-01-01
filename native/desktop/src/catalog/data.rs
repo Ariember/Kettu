@@ -74,15 +74,10 @@ pub(crate) struct MarketItem {
     pub(crate) workflow_id: Option<&'static str>,
 }
 
-pub(crate) const REMOTE_DESKTOP_PLUGIN_ID: &str = "sh.kettu.remote-desktop";
-
 impl MarketItem {
     pub(crate) fn is_discoverable(&self, demo: bool) -> bool {
-        match (self.kind, self.id) {
-            (MarketKind::Mcp, _) => true,
-            (MarketKind::Native, REMOTE_DESKTOP_PLUGIN_ID) => {
-                cfg!(any(windows, target_os = "macos"))
-            }
+        match self.kind {
+            MarketKind::Mcp => true,
             _ => demo,
         }
     }
@@ -870,29 +865,6 @@ pub(crate) fn initial_market_items() -> Vec<MarketItem> {
             "An MCP server for Vercel",
             "https://mcp.vercel.com",
         ),
-        // src/host-services/native-plugins/host.ts — createRemoteDesktopManifestEntry.
-        MarketItem {
-            id: REMOTE_DESKTOP_PLUGIN_ID,
-            kind: MarketKind::Native,
-            featured: true,
-            tile: TileBrand::RemoteDesktop,
-            name_en: "Remote Desktop",
-            name_zh: "远程桌面",
-            publisher: "Kettu",
-            verified: true,
-            version: "1.0.0",
-            updated_en: "—",
-            updated_zh: "—",
-            desc_en: "Stream this computer’s screen and control mouse and keyboard from Oinas on another computer or a paired Kettu web or mobile client over end-to-end encryption.",
-            desc_zh: "通过端到端加密通道，从你已配对的桌面、网页或移动设备实时查看并操控此电脑的桌面画面。",
-            runs_en: "Native extension · macOS and Windows",
-            runs_zh: "原生组件 · macOS 与 Windows",
-            endpoint: REMOTE_DESKTOP_PLUGIN_ID,
-            installed: false,
-            enabled: false,
-            agents: Vec::new(),
-            workflow_id: None,
-        },
         MarketItem {
             id: "wf-tdd",
             kind: MarketKind::Workflow,

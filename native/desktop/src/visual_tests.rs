@@ -338,7 +338,6 @@ async fn run(
         ("marketplace", Page::Marketplace),
         ("usage", Page::Usage),
         ("bots", Page::Bots),
-        ("remote-desktop", Page::RemoteDesktop),
         ("chat", Page::Chat),
         ("settings", Page::Settings),
     ] {
