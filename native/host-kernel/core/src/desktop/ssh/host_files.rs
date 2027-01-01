@@ -1175,7 +1175,7 @@ fn checked_name(sep: char, folder: &str, value: Option<&Value>) -> Result<String
     Ok(result)
 }
 
-fn is_sensitive(value: &str) -> bool {
+pub(super) fn is_sensitive(value: &str) -> bool {
     let normalized = value.replace('\\', "/");
     let segments: Vec<&str> = normalized.split('/').filter(|s| !s.is_empty()).collect();
     let Some(&last) = segments.last() else {

@@ -193,6 +193,8 @@ impl SshTarget {
 pub struct WslTarget {
     pub distro: String,
     pub program: Option<ProcessProgram>,
+    /// Existing pins for the previous daemon must use its own bridge.
+    pub legacy_bridge: bool,
 }
 
 impl WslTarget {
@@ -200,6 +202,7 @@ impl WslTarget {
         Self {
             distro: distro.into(),
             program: None,
+            legacy_bridge: false,
         }
     }
 }

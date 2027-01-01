@@ -95,7 +95,7 @@ pnpm install --frozen-lockfile
 pnpm dev
 ```
 
-The [default desktop package](./native/desktop/README.md#package-the-desktop) runs without a Node host. Some SDKs and advanced automation or connection features require the optional compatibility build. The Oinas daemon on SSH and WSL hosts still uses Node. Source builds use Node and pnpm. The Windows development launcher uses PowerShell 7. External MCP servers and agent CLIs have their own runtime requirements.
+The [default desktop package](./native/desktop/README.md#package-the-desktop) runs without a Node host. Some SDKs and advanced automation or connection features require the optional compatibility build. Install the [Rust workspace daemon](./native/desktop/README.md#rust-workspace-daemon) before adding an SSH host or WSL distribution. Source builds use Node and pnpm. The Windows development launcher uses PowerShell 7. External MCP servers and agent CLIs have their own runtime requirements.
 
 ```sh
 pnpm package:gpui
@@ -107,7 +107,7 @@ See [`native/desktop/README.md`](./native/desktop/README.md) for launch flags (`
 
 ## Supported Agents
 
-Native integrations for **Claude Code, Codex, OpenCode, Pi, Cline, DeepSeek Harness, and ZCode**, plus **40+ additional harnesses** over the Agent Client Protocol (ACP).
+The Rust desktop runs **Claude Code** through the [Rust SDK](https://github.com/Ariember/claude-agent-sdk-rs) and your installed Claude CLI. It also supports Codex, OpenCode, Pi, Cline and other ACP clients. **DeepSeek Harness and ZCode have no native SDK support yet.** Their existing integrations remain available in the compatibility build.
 
 <details>
 <summary><b>View supported agents</b></summary>

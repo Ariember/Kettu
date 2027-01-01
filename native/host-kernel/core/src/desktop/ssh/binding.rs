@@ -3,8 +3,9 @@
 //!
 //! Mirrors `src/remote-host/hosts.ts`, `src/shared/remote/hosts.ts`, `src/remote-host/client.ts`,
 //! `native/desktop/preview/live-remote-hub.ts`, and `native/desktop/preview/live-hosts.ts`.
-//! Only explicit binding changes write disk. No process, network or private key access.
+//! Only explicit binding changes write disk. New pairings bootstrap on a worker.
 
+pub mod pair;
 mod rows;
 
 use std::collections::HashSet;
@@ -219,6 +220,7 @@ enum SavedTransport {
 }
 
 struct SavedHostRecord {
+    native_daemon: bool,
     id: String,
     public_key: [u8; KEY_LEN],
     id_mismatch: bool,
@@ -497,6 +499,7 @@ fn is_known_host_key(key: &str) -> bool {
     matches!(
         key,
         "id" | "publicKey"
+            | "nativeDaemon"
             | "name"
             | "systemName"
             | "deviceId"
@@ -646,6 +649,11 @@ fn parse_host_entry(host: &Map<String, Value>) -> Result<SavedHostRecord, &'stat
         _ => return Err(REQUEST_FAILED),
     };
     Ok(SavedHostRecord {
+        native_daemon: match host.get("nativeDaemon") {
+            None => false,
+            Some(Value::Bool(value)) => *value,
+            _ => return Err(REQUEST_FAILED),
+        },
         id: id.to_owned(),
         public_key,
         id_mismatch,
@@ -807,7 +815,10 @@ fn build_config(
                 return Err(UNSUPPORTED_PLATFORM);
             }
             (
-                ChannelTarget::Wsl(WslTarget::new(wsl.distro.clone())),
+                ChannelTarget::Wsl(WslTarget {
+                    legacy_bridge: !record.native_daemon,
+                    ..WslTarget::new(wsl.distro.clone())
+                }),
                 wsl.port,
                 wsl.startup.auto_reconnect(),
             )
@@ -831,8 +842,15 @@ fn build_config(
     // Side browser is out of scope for GPUI desktop; native SSH/WSL never uses relays.
     session.browser_feature = false;
     session.regions_channel = false;
-    let mut config =
-        SshHostHubConfig::direct(target, loopback, identity, record.public_key, session);
+    // A fresh connection can wake a native daemon after a reboot. A reconnect
+    // must never re-register a revoked device. Managed routes only allow -W.
+    let mut config = if record.native_daemon
+        && !matches!(&target, ChannelTarget::Ssh(s) if matches!(&s.auth, SshAuthMode::Managed(_)))
+    {
+        SshHostHubConfig::bootstrap(target, identity, session, None, Some(record.public_key))
+    } else {
+        SshHostHubConfig::direct(target, loopback, identity, record.public_key, session)
+    };
     config.reconnect = ReconnectPolicy {
         auto_reconnect,
         handshake_timeout: SSH_HANDSHAKE_TIMEOUT,
@@ -1298,7 +1316,10 @@ mod tests {
         );
         assert_eq!(
             cfg.target,
-            ChannelTarget::Wsl(WslTarget::new("Ubuntu-24.04"))
+            ChannelTarget::Wsl(WslTarget {
+                legacy_bridge: true,
+                ..WslTarget::new("Ubuntu-24.04")
+            })
         );
         assert_eq!(cfg.session.device_name, "DeskPC");
         assert_eq!(cfg.session.client.platform, "Windows");
@@ -1319,6 +1340,27 @@ mod tests {
         assert_eq!(
             saved_config_with_env(dir.path(), &wsl_id, test_identity(3), false, None).unwrap_err(),
             UNSUPPORTED_PLATFORM
+        );
+        write_hosts_json(
+            dir.path(),
+            &json!({"version":1,"hosts":[{
+                "id":wsl_id,"publicKey":wsl_b64,"nativeDaemon":true,
+                "wsl":{"distro":"Ubuntu-24.04","port":49123,"startup":"manual","managedRun":true}
+            }]}),
+        );
+        let native =
+            saved_config_with_env(dir.path(), &wsl_id, test_identity(3), true, None).unwrap();
+        assert_eq!(native.expected_host_public_key, Some(wsl_pub));
+        assert_eq!(
+            native.target,
+            ChannelTarget::Wsl(WslTarget::new("Ubuntu-24.04"))
+        );
+        assert_eq!(
+            native.mode,
+            ConnectMode::Bootstrap {
+                device: None,
+                expected_public_key: Some(wsl_b64)
+            }
         );
     }
 

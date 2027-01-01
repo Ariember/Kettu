@@ -109,7 +109,83 @@ pub(super) fn notify(responses: &Sender<Event>, service: &str, events: Vec<Value
     Ok(())
 }
 
+pub(super) enum McpCompletion {
+    Login(mcp_oauth::Completion),
+    Check(Value),
+}
+
 impl Local {
+    pub(super) fn start_mcp_worker(
+        &mut self,
+        path: &Path,
+        id: usize,
+        token: u32,
+        data: &Value,
+        session: Option<&str>,
+    ) -> ResultOf<()> {
+        if self.mcp_workers >= 8 {
+            return Err("session_busy");
+        }
+        let work: Box<dyn FnOnce() -> ResultOf<McpCompletion> + Send> =
+            if data["action"].as_str().is_some_and(market::is_mcp_check) {
+                let profile = path.to_owned();
+                let data = data.clone();
+                let link = session
+                    .and_then(|session| self.turns.mcp_link(session, data["serverId"].as_str()?));
+                Box::new(move || market::check_mcp(&profile, &data, link).map(McpCompletion::Check))
+            } else {
+                let work = self.mcp_login.worker(path, &self.raw, data)?;
+                Box::new(move || work().map(McpCompletion::Login))
+            };
+        let wake = self.turns.wake.clone();
+        thread::Builder::new()
+            .name("mcp-probe".into())
+            .spawn(move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+                    .unwrap_or(Err("request_failed"));
+                let _ = wake.send_blocking(Next::McpWorker(id, token, Box::new(result)));
+            })
+            .map_err(|_| "request_failed")?;
+        self.mcp_workers += 1;
+        Ok(())
+    }
+
+    pub(super) fn finish_mcp_worker(
+        &mut self,
+        path: &Path,
+        id: usize,
+        token: u32,
+        result: ResultOf<McpCompletion>,
+        responses: &Sender<Event>,
+    ) -> ResultOf<()> {
+        self.mcp_workers = self.mcp_workers.saturating_sub(1);
+        let wake = self.turns.wake.clone();
+        let frame = crate::host::services::Frame::local(id, "market", token, || {
+            let completion = match result? {
+                McpCompletion::Login(completion) => completion,
+                McpCompletion::Check(mut reply) => {
+                    self.mcp_login.decorate(&mut reply);
+                    return Ok(reply);
+                }
+            };
+            let reply = self
+                .mcp_login
+                .finish(path, &self.raw, completion, move |progress| {
+                    let _ = wake.send_blocking(Next::McpLogin(Box::new(progress)));
+                });
+            self.reload_settings(path);
+            reply
+        })
+        .ok_or("invalid_request")?;
+        emit(
+            responses,
+            Response {
+                v: VERSION,
+                update: Update::Service(frame),
+            },
+        )
+    }
+
     pub(super) fn detach_services(&mut self, id: usize) {
         self.panels.remove(id);
         self.returned_drafts.detach(id);
@@ -628,10 +704,29 @@ impl Local {
                 }
                 Ok(reply)
             }
+            "market" if mcp_oauth::handles(action) => {
+                let wake = self.turns.wake.clone();
+                self.mcp_login
+                    .request(path, &self.raw, data, move |progress| {
+                        let _ = wake.send_blocking(Next::McpLogin(Box::new(progress)));
+                    })
+            }
             "market" => {
-                let (reply, updated) = market::service_with_context(path, &self.raw, data, || {
-                    self.listener_status.clone()
-                })?;
+                let (mut reply, updated) =
+                    market::service_with_context(path, &self.raw, data, || {
+                        self.listener_status.clone()
+                    })?;
+                if matches!(
+                    action,
+                    "servers.oauthDisconnect"
+                        | "disconnectMcpOAuth"
+                        | "servers.uninstall"
+                        | "servers.setEndpoint"
+                ) && let Some(id) = data["serverId"].as_str()
+                {
+                    self.mcp_login.invalidate(id);
+                }
+                self.mcp_login.decorate(&mut reply);
                 if updated.is_some() {
                     self.reload_settings(path);
                 }

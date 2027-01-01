@@ -87,6 +87,7 @@ pub(crate) struct ValidatedSshTarget {
 pub(crate) struct ValidatedWslTarget {
     pub(crate) distro: String,
     pub(crate) program: ProcessProgram,
+    pub(crate) legacy_bridge: bool,
 }
 
 /// Validates executable paths before spawning, refusing Windows batch shims and device paths.
@@ -139,7 +140,10 @@ pub(crate) fn parse_ssh_target(value: &str) -> Option<String> {
     {
         return None;
     }
-    if target.len() >= 6 && target[..6].eq_ignore_ascii_case("ssh://") {
+    if target
+        .get(..6)
+        .is_some_and(|s| s.eq_ignore_ascii_case("ssh://"))
+    {
         let rest = &target[6..];
         let address = rest.strip_suffix('/').unwrap_or(rest);
         let at = address.rfind('@');
@@ -489,6 +493,7 @@ pub(crate) fn validate_wsl_target(
     Ok(ValidatedWslTarget {
         distro: parsed_distro,
         program,
+        legacy_bridge: target.legacy_bridge,
     })
 }
 
@@ -526,9 +531,14 @@ pub(crate) fn build_wsl_exec_args(
 
 /// Builds the POSIX shell command that resolves Kettu's installed binary inside WSL without
 /// falling back to `exec ""`.
-pub(crate) fn wsl_kettu_command(subcommand: &str) -> String {
+fn wsl_kettu_command(legacy_bridge: bool, port: u16) -> String {
+    let bin = if legacy_bridge {
+        "kettu"
+    } else {
+        "kettu-remote"
+    };
     format!(
-        "k=\"$HOME/.local/bin/kettu\"; [ -x \"$k\" ] || k=$(command -v kettu 2>/dev/null || true); [ -n \"$k\" ] || {{ echo \"kettu: command not found\" >&2; exit 127; }}; exec \"$k\" {subcommand}"
+        "k=\"$HOME/.local/bin/{bin}\"; [ -x \"$k\" ] || k=$(command -v {bin} 2>/dev/null || true); [ -n \"$k\" ] || {{ echo \"{bin}: command not found\" >&2; exit 127; }}; exec \"$k\" bridge {port}"
     )
 }
 
@@ -553,7 +563,7 @@ pub(crate) fn build_wsl_forward_spec(
         return Err(ChannelError::InvalidRequest("invalid_loopback_port"));
     }
     // `port` is a validated u16 in 1..=65535; formatted as decimal digits with no interpolation.
-    let bridge_cmd = wsl_kettu_command(&format!("bridge {}", loopback.port));
+    let bridge_cmd = wsl_kettu_command(validated.legacy_bridge, loopback.port);
     let exec_cmd = vec!["sh".to_owned(), "-c".to_owned(), bridge_cmd];
     let full_args = build_wsl_exec_args(&validated.program.args, &validated.distro, &exec_cmd)?;
     let (env, env_overrides) = prepare_wsl_env(validated);
@@ -664,8 +674,8 @@ pub(crate) fn setup_script(device: Option<&SshDevice>) -> Result<String, Channel
         format!(
             "printf '{SSH_MARK} system %s %s\\n' \"$(uname -s 2>/dev/null)\" \"$(uname -m 2>/dev/null)\""
         ),
-        "kettu=$HOME/.local/bin/kettu".to_owned(),
-        "[ -x \"$kettu\" ] || kettu=$(command -v kettu 2>/dev/null) || kettu=''".to_owned(),
+        "kettu=$HOME/.local/bin/kettu-remote".to_owned(),
+        "[ -x \"$kettu\" ] || kettu=$(command -v kettu-remote 2>/dev/null) || kettu=''".to_owned(),
         "if [ -n \"$kettu\" ]; then".to_owned(),
         format!(
             "  printf '{SSH_MARK} version %s\\n' \"$(\"$kettu\" --version 2>/dev/null | head -n 1)\""

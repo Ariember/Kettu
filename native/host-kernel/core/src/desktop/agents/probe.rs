@@ -145,6 +145,7 @@ pub(super) fn refresh(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ProbeKind {
+    Claude,
     Codex,
     Antigravity,
     Pi,
@@ -154,6 +155,7 @@ enum ProbeKind {
 
 fn probe_kind(harness_id: &str) -> Option<ProbeKind> {
     match harness_id {
+        "claude-code" => Some(ProbeKind::Claude),
         "codex" => Some(ProbeKind::Codex),
         "antigravity" => Some(ProbeKind::Antigravity),
         "pi" => Some(ProbeKind::Pi),
@@ -173,7 +175,7 @@ fn probe_kind(harness_id: &str) -> Option<ProbeKind> {
         "grok" => Some(ProbeKind::Acp(&["agent", "stdio"])),
         "junie" => Some(ProbeKind::Acp(&["--acp=true"])),
         "kimchi" => Some(ProbeKind::Acp(&["--mode", "acp"])),
-        // SDK/custom-protocol harnesses (`claude-code`, `deepseek`, `zcode`) have no native CLI probe.
+        // DeepSeek and ZCode have no supported native SDK yet.
         _ => None,
     }
 }
@@ -445,6 +447,9 @@ pub(super) fn refresh_with_env(
     let deadline = Instant::now() + timeout;
 
     let outcome = match kind {
+        ProbeKind::Claude => {
+            probe_claude(&resolved_program, neutral_dir.path(), &launch_env, deadline)
+        }
         ProbeKind::Codex => {
             let mut cmd_spec = match spec_override {
                 Some(over) => over.clone(),
@@ -541,6 +546,130 @@ pub(super) fn refresh_with_env(
         projected_providers,
         explicit_provider_default,
     )
+}
+
+fn probe_claude(
+    program: &Path,
+    cwd: &Path,
+    env: &crate::desktop::runtime::Environment,
+    deadline: Instant,
+) -> ProbeOutcome {
+    use claude_agent_sdk::ClaudeClient;
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return ProbeOutcome::TransientFailure;
+    };
+    let options = crate::desktop::runtime::claude::options(program, cwd, env)
+        .no_session_persistence(true)
+        .tools(Vec::<String>::new())
+        .build();
+    let result = rt.block_on(async {
+        tokio::time::timeout_at(deadline.into(), async {
+            let client = ClaudeClient::connect(options).await?;
+            let models = client.supported_models();
+            let account = client.account_info();
+            client.close().await?;
+            claude_agent_sdk::Result::Ok((models?, account?))
+        })
+        .await
+    });
+    let Ok(Ok((models, account))) = result else {
+        return ProbeOutcome::TransientFailure;
+    };
+    let mut choices = Vec::new();
+    let mut seen = HashSet::new();
+    let mut levels = Map::new();
+    let mut auto = false;
+    for model in models {
+        let id = model.value;
+        if !valid_id(&id)
+            || id.starts_with('-')
+            || id.starts_with("kettu-provider:")
+            || id.chars().any(char::is_whitespace)
+            || !seen.insert(id.clone())
+        {
+            continue;
+        }
+        auto |= model.supports_auto_mode == Some(true);
+        let offered: Vec<_> = model
+            .supported_effort_levels
+            .into_iter()
+            .flatten()
+            .filter(|level| !matches!(level, claude_agent_sdk::Effort::Numeric(_)))
+            .map(|level| json!({"value":level, "name":level.as_str()}))
+            .collect();
+        if !offered.is_empty() {
+            levels.insert(id.clone(), json!({"choices":offered}));
+        }
+        choices.push(OptionChoice {
+            name: safe_text(&model.display_name, 128).unwrap_or_else(|| id.clone()),
+            value: id,
+            shown_as: None,
+        });
+    }
+    let Some(first) = choices.first() else {
+        return ProbeOutcome::TransientFailure;
+    };
+    let default = if seen.contains("default") {
+        "default".to_owned()
+    } else {
+        first.value.clone()
+    };
+    let mut modes = claude_modes();
+    if auto {
+        modes.choices.insert(
+            2,
+            OptionChoice {
+                value: "auto".into(),
+                name: "Auto".into(),
+                shown_as: None,
+            },
+        );
+    }
+    ProbeOutcome::Ok(ProbedDiscovery {
+        auth_confirmed: account.is_some_and(|a| {
+            a.email.is_some()
+                || [a.token_source, a.api_key_source]
+                    .into_iter()
+                    .flatten()
+                    .any(|s| !s.is_empty() && s != "none")
+        }),
+        config: vec![
+            modes,
+            ConfigOption {
+                id: "model".into(),
+                category: "model".into(),
+                value: default,
+                choices,
+            },
+        ],
+        levels,
+        version: None,
+        account: None,
+    })
+}
+
+pub(super) fn claude_modes() -> ConfigOption {
+    ConfigOption {
+        id: "mode".into(),
+        category: "mode".into(),
+        value: "default".into(),
+        choices: [
+            ("default", "Ask"),
+            ("acceptEdits", "Accept edits"),
+            ("plan", "Plan"),
+            ("bypassPermissions", "Full access"),
+        ]
+        .into_iter()
+        .map(|(id, name)| OptionChoice {
+            value: id.into(),
+            name: name.into(),
+            shown_as: None,
+        })
+        .collect(),
+    }
 }
 
 fn validate_project_dir(path: &Path, is_windows: bool) -> Result<PathBuf, &'static str> {
@@ -4565,16 +4694,16 @@ mod tests {
         let tmp = TestDir::new("reject-boundaries");
         let env = synthetic_env(tmp.path());
 
-        let claude_settings = json!({
+        let deepseek_settings = json!({
             "version": 1,
             "agentRegistrationVersion": 1,
-            "agents": { "claude-code": { "enabled": true } }
+            "agents": { "deepseek": { "enabled": true } }
         });
         assert_eq!(
             refresh_with_env(
                 tmp.path(),
-                &claude_settings,
-                "claude-code",
+                &deepseek_settings,
+                "deepseek",
                 None,
                 &env,
                 Duration::from_secs(1),

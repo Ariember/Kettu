@@ -749,6 +749,15 @@ pub(crate) fn handle_servers_action(
                                     .collect()
                             })
                             .unwrap_or_default();
+                        // Endpoint edits must never redirect an existing secret.
+                        if spec.get("url").and_then(Value::as_str) != Some(raw_url)
+                            && !merged_headers.is_empty()
+                            && load_market_keys_summary(profile)?
+                                .keys_set
+                                .contains_key(server_id)
+                        {
+                            return Err("operation_restricted");
+                        }
                         merged_headers.extend(static_headers);
                         spec.insert("url".to_owned(), Value::String(raw_url.to_owned()));
                         spec.insert("headers".to_owned(), Value::Array(merged_headers));
@@ -843,7 +852,7 @@ pub(crate) fn handle_servers_action(
         }
         "servers.stop" => {
             exact_keys(data, &["action", "serverId", "instanceHandle"])?;
-            validate_server_id_arg(data.get("serverId"))?;
+            let server_id = validate_server_id_arg(data.get("serverId"))?;
             let handle = data
                 .get("instanceHandle")
                 .and_then(Value::as_str)
@@ -851,7 +860,17 @@ pub(crate) fn handle_servers_action(
             if !is_hex_prefixed_handle(handle, "srvinst_") {
                 return Err("invalid_request");
             }
-            Err("not_found")
+            if settings.hosting_enabled {
+                return Err("operation_restricted");
+            }
+            if !settings.mcp_server_ids.contains_key(server_id) {
+                return Err("not_found");
+            }
+            super::instances::stop(profile, server_id, handle)?;
+            Ok((
+                handle_servers_detail(profile, settings, server_id, false)?,
+                None,
+            ))
         }
         "servers.bundleCommit" => {
             exact_keys(data, &["action", "handle", "agents", "values", "confirm"])?;
@@ -997,13 +1016,7 @@ pub(crate) fn handle_servers_action(
             }
             Err("not_found")
         }
-        "servers.checkUpdate"
-        | "servers.check"
-        | "servers.reconnect"
-        | "servers.oauthConnect"
-        | "servers.oauthReopen"
-        | "servers.oauthCancel"
-        | "servers.logs" => {
+        "servers.checkUpdate" | "servers.logs" => {
             exact_keys(data, &["action", "serverId"])?;
             let server_id = validate_server_id_arg(data.get("serverId"))?;
             if !settings.mcp_server_ids.contains_key(server_id) {
@@ -1011,12 +1024,12 @@ pub(crate) fn handle_servers_action(
             }
             Err("request_failed")
         }
-        "servers.detectSignIn" | "servers.bundlePrepare" => Err("request_failed"),
+        "servers.bundlePrepare" => Err("request_failed"),
         _ => Err("unsupported_op"),
     }
 }
 
-fn mutate_installed_server<F>(
+pub(super) fn mutate_installed_server<F>(
     profile: &Path,
     settings: &MarketSettings,
     server_id: &str,
@@ -1671,6 +1684,12 @@ fn extract_paste_text_from_server_json(raw: &Value) -> Option<String> {
                 && (url.starts_with("https://") || url.starts_with("http://"))
                 && !url.contains('@')
             {
+                if remote["type"] == "sse" || remote["transport"] == "sse" {
+                    let name = obj.get("name").and_then(Value::as_str).unwrap_or("server");
+                    return Some(
+                        json!({"mcpServers":{(name):{"type":"sse","url":url}}}).to_string(),
+                    );
+                }
                 return Some(url.to_owned());
             }
         }

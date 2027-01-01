@@ -32,6 +32,7 @@ const MAX_PATH_CHARS: usize = 32_767;
 
 #[derive(Clone, Copy, Debug)]
 enum LaunchTarget {
+    Claude,
     CodexAppServer,
     AntigravityAcp,
     PiRpc,
@@ -161,6 +162,9 @@ pub(super) fn resolve_program(
         return Err("unsupported_shim");
     }
 
+    if harness_id == "claude-code" {
+        return Err("agent_unavailable");
+    }
     if let Some(package_entry) = det.package_entry.as_deref() {
         let (program, script_arg) =
             shim::resolve_managed_package_entry(harness_id, package_entry, detect_env)?;
@@ -232,6 +236,7 @@ fn check_known_version_floor(
 
 fn launch_target(harness_id: &str) -> Option<LaunchTarget> {
     match harness_id {
+        "claude-code" => Some(LaunchTarget::Claude),
         "codex" => Some(LaunchTarget::CodexAppServer),
         "antigravity" => Some(LaunchTarget::AntigravityAcp),
         "pi" => Some(LaunchTarget::PiRpc),
@@ -292,7 +297,7 @@ fn launch_target(harness_id: &str) -> Option<LaunchTarget> {
             args: &["--mode", "acp"],
             requires_explicit_binary: false,
         }),
-        // Non-native SDK/custom protocols (claude-code, deepseek, zcode) are unsupported here.
+        // DeepSeek and ZCode have no supported native SDK yet.
         _ => None,
     }
 }
@@ -309,6 +314,10 @@ fn build_launch_args(
     pi_permission_modes: bool,
 ) -> Result<Vec<String>, &'static str> {
     match target {
+        LaunchTarget::Claude => {
+            crate::desktop::runtime::claude::validate_selection(mode, resume)?;
+            Ok(Vec::new())
+        }
         LaunchTarget::CodexAppServer => {
             if let Some(raw_mode) = mode {
                 validate_token_str(raw_mode, false)?;
@@ -1070,7 +1079,7 @@ mod tests {
             "// stub",
         );
 
-        let env = synthetic_env(tmp.path(), vec![bin], is_win);
+        let env = synthetic_env(tmp.path(), vec![bin.clone()], is_win);
 
         // Disabled, hidden, uninstalled, unregistered agents return agent_unavailable.
         let disabled = json!({
@@ -1154,7 +1163,10 @@ mod tests {
         });
         let (_, cline_args) = launch_with_env(&multi, "cline", None, None, &env).unwrap();
         assert_eq!(cline_args, ["--acp"]);
-        for id in ["claude-code", "deepseek", "zcode"] {
+        let (cli, args) = launch_with_env(&multi, "claude-code", Some("plan"), None, &env).unwrap();
+        assert_eq!(cli, bin.join(format!("claude{ext}")));
+        assert!(args.is_empty());
+        for id in ["deepseek", "zcode"] {
             assert_eq!(
                 launch_with_env(&multi, id, None, None, &env),
                 Err("unsupported_protocol"),

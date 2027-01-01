@@ -161,10 +161,14 @@ fn reads_disk_settings_and_emits_valid_turn_schema_for_codex_acp_and_opencode() 
     );
 
     // Caller passes empty raw; disk settings.json must win and preserve serverOrder.
-    let plan = servers(&profile, &json!({}), "codex", &project).expect("resolved plan");
+    let mut plan = servers(&profile, &json!({}), "codex", &project).expect("resolved plan");
     assert_eq!(plan.len(), 2);
+    let mut upstream = plan.clone();
+    for entry in &mut upstream {
+        assert!(entry.as_object_mut().unwrap().remove("_route").is_some());
+    }
     assert_eq!(
-        plan[0],
+        upstream[0],
         json!({
             "type": "stdio",
             "name": "git-tool",
@@ -174,7 +178,7 @@ fn reads_disk_settings_and_emits_valid_turn_schema_for_codex_acp_and_opencode() 
         })
     );
     assert_eq!(
-        plan[1],
+        upstream[1],
         json!({
             "type": "http",
             "name": "docs-api",
@@ -184,6 +188,9 @@ fn reads_disk_settings_and_emits_valid_turn_schema_for_codex_acp_and_opencode() 
     );
 
     // Verify compatibility with real Turn::supports() across Codex, Antigravity (ACP), and OpenCode.
+    let pool = router::Pool::default();
+    let _codex = pool.bind(&profile, "codex", &project, &mut plan).unwrap();
+    assert!(plan.iter().all(|entry| entry.get("_route").is_none()));
     let codex_turn = Turn {
         environment: Default::default(),
         agent: "codex".to_owned(),
@@ -205,7 +212,10 @@ fn reads_disk_settings_and_emits_valid_turn_schema_for_codex_acp_and_opencode() 
         "codex Turn::supports must accept plan"
     );
 
-    let agy_plan = servers(&profile, &json!({}), "antigravity", &project).expect("agy plan");
+    let mut agy_plan = servers(&profile, &json!({}), "antigravity", &project).expect("agy plan");
+    let _agy = pool
+        .bind(&profile, "antigravity", &project, &mut agy_plan)
+        .unwrap();
     let agy_turn = Turn {
         environment: Default::default(),
         agent: "antigravity".to_owned(),
@@ -224,7 +234,10 @@ fn reads_disk_settings_and_emits_valid_turn_schema_for_codex_acp_and_opencode() 
     };
     assert!(agy_turn.supports(), "acp Turn::supports must accept plan");
 
-    let oc_plan = servers(&profile, &json!({}), "opencode", &project).expect("opencode plan");
+    let mut oc_plan = servers(&profile, &json!({}), "opencode", &project).expect("opencode plan");
+    let _oc = pool
+        .bind(&profile, "opencode", &project, &mut oc_plan)
+        .unwrap();
     let oc_turn = Turn {
         environment: Default::default(),
         agent: "opencode".to_owned(),
@@ -376,9 +389,11 @@ fn filters_by_enabled_harness_project_scope_and_skips_inactive_unsupported_serve
     assert_eq!(servers(&profile, &settings, "pi", &repo_a).unwrap(), agy_a);
     assert_eq!(servers(&profile, &settings, "pi", &repo_b), Ok(Vec::new()));
 
-    // Non-native SDK harness with active MCP servers returns unsupported_agent.
+    let claude = servers(&profile, &settings, "claude-code", &repo_a).unwrap();
+    assert_eq!(claude.len(), 2);
+    assert_eq!(claude[1]["name"], "claude-reg");
     assert_eq!(
-        servers(&profile, &settings, "claude-code", &repo_a),
+        servers(&profile, &settings, "deepseek", &repo_a),
         Err("unsupported_agent")
     );
 }
@@ -678,21 +693,24 @@ fn enforces_router_features_tool_holds_terminal_takeover_and_project_mcp_consent
     fs::create_dir_all(&profile).unwrap();
     fs::create_dir_all(&project).unwrap();
 
-    // 1. SSE transport is unsupported natively.
+    // 1. Legacy SSE is translated by the broker.
     let mut sse = manual_http(
         "manual:11111111-1111-4111-8111-111111111111",
         "sse-srv",
         "https://sse.example.com/sse",
     );
     sse["spec"]["transport"] = json!("sse");
+    let plan = servers(
+        &profile,
+        &json!({ "version": 1, "manualMcp": [sse] }),
+        "codex",
+        &project,
+    )
+    .unwrap();
+    assert_eq!(plan[0]["type"], "sse");
     assert_eq!(
-        servers(
-            &profile,
-            &json!({ "version": 1, "manualMcp": [sse] }),
-            "codex",
-            &project
-        ),
-        Err("unsupported_mcp_transport")
+        plan[0]["_route"]["id"],
+        "manual:11111111-1111-4111-8111-111111111111"
     );
 
     // 2. OAuth requires host token management.
@@ -702,14 +720,21 @@ fn enforces_router_features_tool_holds_terminal_takeover_and_project_mcp_consent
         "https://oauth.example.com/mcp",
     );
     oauth_srv["spec"]["oauth"] = json!({ "flow": "browser" });
+    let signed_out = json!({ "version": 1, "manualMcp": [oauth_srv] });
+    assert!(
+        servers(&profile, &signed_out, "codex", &project)
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(
-        servers(
+        required_servers(
             &profile,
-            &json!({ "version": 1, "manualMcp": [oauth_srv] }),
+            &signed_out,
             "codex",
-            &project
+            &project,
+            &["oauth-srv".into()],
         ),
-        Err("unsupported_mcp_feature")
+        Err("mcp_credentials_required")
     );
 
     // 3. toolsOff requires router enforcement.
@@ -719,17 +744,16 @@ fn enforces_router_features_tool_holds_terminal_takeover_and_project_mcp_consent
         "https://api.example.com/mcp",
     );
     tools_off["toolsOff"] = json!(["delete_file"]);
-    assert_eq!(
-        servers(
-            &profile,
-            &json!({ "version": 1, "marketplace": { "mcp": [tools_off] } }),
-            "codex",
-            &project
-        ),
-        Err("unsupported_mcp_feature")
-    );
+    let plan = servers(
+        &profile,
+        &json!({ "version": 1, "marketplace": { "mcp": [tools_off] } }),
+        "codex",
+        &project,
+    )
+    .unwrap();
+    assert_eq!(plan[0]["_route"]["toolsOff"], json!(["delete_file"]));
 
-    // 4. Shared run.mode ("folder" / "all") and relative runtime: "node" scripts fail accurately.
+    // 4. Sharing is scoped to its folder. Relative runtime scripts are rejected.
     let mut shared = manual_stdio(
         "manual:11111111-1111-4111-8111-111111111111",
         "shared-srv",
@@ -738,15 +762,14 @@ fn enforces_router_features_tool_holds_terminal_takeover_and_project_mcp_consent
         json!([]),
     );
     shared["run"] = json!({ "mode": "folder" });
-    assert_eq!(
-        servers(
-            &profile,
-            &json!({ "version": 1, "marketplace": { "mcp": [shared] } }),
-            "codex",
-            &project
-        ),
-        Err("unsupported_mcp_feature")
-    );
+    let plan = servers(
+        &profile,
+        &json!({ "version": 1, "marketplace": { "mcp": [shared] } }),
+        "codex",
+        &project,
+    )
+    .unwrap();
+    assert_eq!(plan[0]["_route"]["mode"], "folder");
 
     let mut node_rt = manual_stdio(
         "manual:11111111-1111-4111-8111-111111111111",
@@ -1318,8 +1341,15 @@ fn required_servers_do_not_inherit_unrelated_launchers() {
     let raw = json!({"version":1,"manualMcp":[other,external]});
     let wanted = [id.to_owned(), "external".to_owned()];
     let got = required_servers(&profile, &raw, "codex", &project, &wanted).unwrap();
+    let mut upstream = got.clone();
+    let route = upstream[0]
+        .as_object_mut()
+        .unwrap()
+        .remove("_route")
+        .unwrap();
+    assert_eq!(route["id"], id);
     assert_eq!(
-        got,
+        upstream,
         vec![json!({"type":"stdio","name":"external","command":"node","args":[js],"env":[]})]
     );
     assert_eq!(

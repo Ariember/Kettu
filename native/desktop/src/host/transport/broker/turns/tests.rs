@@ -279,6 +279,7 @@ fn builtin_tool_round_trip_observes_live_grants_and_persists_the_plan() {
             send_now: None,
             approvals: Default::default(),
             builtin: Some(builtin),
+            routes: Default::default(),
             job: None,
         },
     );

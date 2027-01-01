@@ -95,7 +95,7 @@ pnpm install --frozen-lockfile
 pnpm dev --zh
 ```
 
-[默认桌面包](./native/desktop/README.md#package-the-desktop) 无需 Node 宿主即可运行。部分 SDK、高级自动化和连接功能仍需可选的兼容构建。SSH 和 WSL 主机上的 Oinas 守护进程仍使用 Node。源码构建使用 Node 和 pnpm，Windows 开发启动器使用 PowerShell 7。外部 MCP 服务和智能体 CLI 有各自的运行环境要求。
+[默认桌面包](./native/desktop/README.md#package-the-desktop) 无需 Node 宿主即可运行。部分 SDK、高级自动化和连接功能仍需可选的兼容构建。添加 SSH 主机或 WSL 发行版前，请先在目标环境安装 [Rust 工作区守护进程](./native/desktop/README.md#rust-workspace-daemon)。源码构建使用 Node 和 pnpm，Windows 开发启动器使用 PowerShell 7。外部 MCP 服务和智能体 CLI 有各自的运行环境要求。
 
 ```sh
 pnpm package:gpui
@@ -107,7 +107,7 @@ pnpm package:gpui
 
 ## 支持的 Agent
 
-原生驱动 **Claude Code、Codex、OpenCode、Pi、Cline、DeepSeek Harness 与 ZCode**，并通过 Agent Client Protocol (ACP) 支持其余 **40 余款**编码 Agent。
+Rust 桌面端通过 [Rust SDK](https://github.com/Ariember/claude-agent-sdk-rs) 调用你安装的 **Claude Code** CLI，也支持 Codex、OpenCode、Pi、Cline 和其他 ACP 客户端。**DeepSeek Harness 与 ZCode 在原生运行时暂无 SDK 支持**，兼容版保留现有集成。
 
 <details>
 <summary><b>查看支持的 Agent 列表</b></summary>

@@ -7,10 +7,16 @@ license = "AGPL-3.0-only AND GPL-3.0-only"
 publish = false
 description = "Shared pure-Rust services for Kettu host and desktop crates"
 
+[[bin]]
+name = "kettu-remote"
+path = "src/bin/kettu-remote.rs"
+required-features = ["desktop"]
+
 [features]
 tokio-process = ["dep:tokio"]
 remote = ["dep:base64", "dep:flate2", "dep:sha2"]
 desktop = [
+    "dep:claude-agent-sdk",
     "dep:form_urlencoded", "dep:futures-util", "dep:hmac", "dep:subtle",
     "dep:tokio", "tokio/rt", "tokio/time", "tokio/macros", "tokio/net", "tokio/sync", "tokio/io-util",
     "dep:tokio-tungstenite", "dep:rustls", "dep:webpki-roots",
@@ -20,6 +26,7 @@ desktop = [
 ]
 
 [dependencies]
+claude-agent-sdk = { package = "claude-agent-sdk-stdio", version = "=0.1.2", optional = true }
 base64 = { version = "0.22", optional = true }
 encoding_rs = { version = "0.8", optional = true }
 flate2 = { version = "1", optional = true }

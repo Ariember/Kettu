@@ -1724,7 +1724,10 @@ fn mcp_detail_servers_detail_and_fail_closed_boundaries() {
             "encrypted": false,
             "contents": {
                 "values": {},
-                "oauth": { "io.github.github/github-mcp-server": "{\"token\":\"ok\"}" },
+                "oauth": { "io.github.github/github-mcp-server": json!({
+                    "v": 1, "kind": "device", "savedAt": 1, "url": "https://api.githubcopilot.com/mcp/",
+                    "tokens": {"access":"test-access","type":"Bearer"}
+                }).to_string() },
                 "agentEnv": {}
             }
         }),

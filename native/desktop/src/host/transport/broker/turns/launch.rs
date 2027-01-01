@@ -103,6 +103,10 @@ impl Local {
             }
             None => runtime::mcp::servers(profile, &self.raw, agent, &cwd)?,
         };
+        let routes = self
+            .turns
+            .router
+            .bind(profile, agent, &cwd, &mut mcp_servers)?;
         let builtin = if background.is_some() {
             None
         } else {
@@ -136,6 +140,7 @@ impl Local {
         turn.validate()?;
         Ok(PlannedTurn {
             turn,
+            routes,
             skill_context: None,
             submission,
             media,

@@ -4525,6 +4525,35 @@ impl Workspace {
                 }
                 Vec::new()
             }
+            "files.changed" => {
+                let Some(project) = obj.get("projectPath").and_then(Value::as_str) else {
+                    return Vec::new();
+                };
+                if !self.watched_file_projects.contains(project)
+                    || self
+                        .projects
+                        .resolve_active(project, self.host_platform)
+                        .is_err()
+                {
+                    return Vec::new();
+                }
+                let owner = self
+                    .rows
+                    .iter()
+                    .find_map(|(&row, binding)| {
+                        let session = self.sessions.get(binding.replica.session_id())?;
+                        (session.host_project_path == project).then_some(row)
+                    })
+                    .or_else(|| {
+                        self.drafts.iter().find_map(|(&row, draft)| {
+                            (draft.project.as_deref() == Some(project)).then_some(row)
+                        })
+                    });
+                vec![self.frame_notification(json!({
+                    "v":1,"op":"service","service":"files","id":owner.unwrap_or(0),"token":0,
+                    "data":{"event":"changed","project":project}
+                }))]
+            }
             "projects.changed" => {
                 if let Some(arr) = obj.get("projects").and_then(Value::as_array) {
                     self.projects.revoke_archived(arr, self.host_platform);
@@ -6635,6 +6664,25 @@ mod tests {
                 json!({"action":"saveCopy","path":"src/demo.txt","editor":true,"text":"hi"})
             )["data"]["path"],
             "src/demo copy.txt"
+        );
+        let _ = files(1, json!({"action":"list"}));
+        let mut changes = |generation, project: &str| {
+            ws.on_hub_event(&HubEvent::HostEvent {
+                generation,
+                host_id: "host-linux".to_owned(),
+                event: json!({"type":"files.changed","projectPath":project}),
+            })
+            .notifications
+        };
+        assert!(changes(1, "/not/watched").is_empty());
+        assert!(changes(2, "/home/alice/repo").is_empty());
+        let events = changes(1, "/home/alice/repo");
+        assert_eq!(events.len(), 1);
+        let message = events[0].to_wire_value();
+        assert_eq!(message["frame"]["id"], 1);
+        assert_eq!(
+            message["frame"]["data"],
+            json!({"event":"changed","project":"/home/alice/repo"})
         );
     }
 

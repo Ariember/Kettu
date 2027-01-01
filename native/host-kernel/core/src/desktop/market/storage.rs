@@ -2131,11 +2131,86 @@ pub(crate) fn random_hex_handle(prefix: &str) -> Result<String, &'static str> {
 
 const MAX_KEYS_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MARKET_KEYS_VERSION: i64 = 3;
+// Token renewal runs outside the broker thread. Serialize all
+// read-modify-write operations, including concurrent edits to unrelated keys.
+static KEY_WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub(crate) fn mcp_header_input(
+    profile: &Path,
+    id: &str,
+    name: &str,
+) -> Result<Option<String>, &'static str> {
+    let Some(keys) = open_market_keys_file(profile).map_err(|_| "mcp_credentials_required")? else {
+        return Ok(None);
+    };
+    let value = keys
+        .contents
+        .get("values")
+        .and_then(|values| values.get(id))
+        .and_then(|server| server.get(name));
+    match value {
+        None => Ok(None),
+        Some(Value::String(text)) if text.is_empty() => Ok(None),
+        Some(Value::String(text))
+            if text.len() <= 16 * 1024 && !text.chars().any(char::is_control) =>
+        {
+            Ok(Some(text.clone()))
+        }
+        Some(_) => Err("mcp_credentials_required"),
+    }
+}
+
+pub(super) fn read_grant(profile: &Path, id: &str) -> Result<Option<Value>, &'static str> {
+    let Some(keys) = open_market_keys_file(profile)? else {
+        return Ok(None);
+    };
+    keys.contents
+        .get("oauth")
+        .and_then(|o| o.get(id))
+        .map(|state| {
+            let text = state
+                .as_str()
+                .filter(|s| s.len() <= 64 * 1024)
+                .ok_or(REQUEST_FAILED)?;
+            serde_json::from_str(text).map_err(|_| REQUEST_FAILED)
+        })
+        .transpose()
+}
+
+pub(super) fn save_grant(
+    profile: &Path,
+    id: &str,
+    grant: &Value,
+    expected: Option<&Value>,
+) -> Result<(), &'static str> {
+    let _writer = KEY_WRITER.lock().map_err(|_| REQUEST_FAILED)?;
+    if let Some(previous) = expected
+        && read_grant(profile, id)?.as_ref() != Some(previous)
+    {
+        return Err("conflict");
+    }
+    let mut contents = open_market_keys_file(profile)?
+        .map(|v| v.contents)
+        .unwrap_or_else(|| {
+            Map::from_iter([("values".into(), json!({})), ("agentEnv".into(), json!({}))])
+        });
+    let grants = contents
+        .entry("oauth")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .ok_or(REQUEST_FAILED)?;
+    let text = serde_json::to_string(grant).map_err(|_| REQUEST_FAILED)?;
+    if text.len() > 64 * 1024 {
+        return Err(REQUEST_FAILED);
+    }
+    grants.insert(id.to_owned(), Value::String(text));
+    save_market_keys_file(profile, &contents, true)
+}
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct MarketKeysSummary {
     pub(crate) keys_set: HashMap<String, Vec<String>>,
-    pub(crate) oauth_servers: HashSet<String>,
+    pub(crate) oauth_servers: HashMap<String, String>,
 }
 
 struct OpenedMarketKeys {
@@ -2254,8 +2329,14 @@ pub(crate) fn load_market_keys_summary(profile: &Path) -> Result<MarketKeysSumma
     }
     if let Some(oauth) = opened.contents.get("oauth").and_then(Value::as_object) {
         for (server_id, state) in oauth {
-            if state.as_str().is_some_and(|s| !s.is_empty()) {
-                summary.oauth_servers.insert(server_id.clone());
+            if let Some(state) = state.as_str().filter(|s| s.len() <= 64 * 1024)
+                && let Ok(grant) = serde_json::from_str::<Value>(state)
+                && let Some(url) = grant["url"].as_str()
+                && super::oauth::validate_grant(&grant, url).is_ok()
+            {
+                summary
+                    .oauth_servers
+                    .insert(server_id.clone(), url.to_owned());
             }
         }
     }
@@ -2268,6 +2349,7 @@ pub(crate) fn update_market_keys_for_server(
     server_id: &str,
     updates: &[(String, Option<String>)],
 ) -> Result<(), &'static str> {
+    let _writer = KEY_WRITER.lock().map_err(|_| REQUEST_FAILED)?;
     let existing = open_market_keys_file(profile)?;
     let prefer_encrypted = existing
         .as_ref()
@@ -2313,6 +2395,7 @@ pub(crate) fn remove_market_keys_for_server(
     profile: &Path,
     server_id: &str,
 ) -> Result<(), &'static str> {
+    let _writer = KEY_WRITER.lock().map_err(|_| REQUEST_FAILED)?;
     let Some(mut opened) = open_market_keys_file(profile)? else {
         return Ok(());
     };
@@ -2344,6 +2427,20 @@ pub(crate) fn clear_market_oauth_for_server(
     profile: &Path,
     server_id: &str,
 ) -> Result<(), &'static str> {
+    clear_market_oauth(profile, server_id, None)
+}
+
+fn clear_market_oauth(
+    profile: &Path,
+    server_id: &str,
+    expected: Option<&Value>,
+) -> Result<(), &'static str> {
+    let _writer = KEY_WRITER.lock().map_err(|_| REQUEST_FAILED)?;
+    if let Some(value) = expected
+        && read_grant(profile, server_id)?.as_ref() != Some(value)
+    {
+        return Err("conflict");
+    }
     let Some(mut opened) = open_market_keys_file(profile)? else {
         return Ok(());
     };
@@ -2356,6 +2453,14 @@ pub(crate) fn clear_market_oauth_for_server(
         return Ok(());
     }
     save_market_keys_file(profile, &opened.contents, opened.encrypted)
+}
+
+pub(super) fn clear_market_oauth_if_current(
+    profile: &Path,
+    server_id: &str,
+    expected: &Value,
+) -> Result<(), &'static str> {
+    clear_market_oauth(profile, server_id, Some(expected))
 }
 
 // ---------------------------------------------------------------------------

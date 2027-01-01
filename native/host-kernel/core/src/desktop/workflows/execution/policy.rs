@@ -167,7 +167,7 @@ fn is_plan_mode(harness: &str, mode: &str) -> bool {
     mode == "plan" || (harness == "droid" && mode == "spec")
 }
 
-fn permission_mode_rank(harness: &str, mode: &str) -> Option<u8> {
+pub(crate) fn permission_mode_rank(harness: &str, mode: &str) -> Option<u8> {
     match harness {
         "claude-code" => match mode {
             "plan" | "default" | "dontAsk" => Some(1),

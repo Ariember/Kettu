@@ -1155,6 +1155,7 @@ struct ComputedToolDiff {
 }
 
 struct ComputedServerView {
+    instances: Vec<Value>,
     wire_status: Value,
     wire_tools: Option<Vec<Value>>,
     diff: Option<ComputedToolDiff>,
@@ -1245,7 +1246,13 @@ pub(crate) fn accept_staged_mcp_tools(
 
     let tools_state = load_mcp_tools_state(profile)?;
     let keys_summary = load_market_keys_summary(profile)?;
-    let view = compute_server_view(server, tools_state.get(server_id), &keys_summary, settings);
+    let view = compute_server_view(
+        profile,
+        server,
+        tools_state.get(server_id),
+        &keys_summary,
+        settings,
+    );
     let Some(live_diff) = view.diff else {
         return Err("conflict");
     };
@@ -1272,8 +1279,13 @@ pub(crate) fn project_mcp_server_statuses(
         if !is_safe_mcp_id(&server.id) {
             continue;
         }
-        let view =
-            compute_server_view(server, tools_state.get(&server.id), &keys_summary, settings);
+        let view = compute_server_view(
+            profile,
+            server,
+            tools_state.get(&server.id),
+            &keys_summary,
+            settings,
+        );
         out.push(view.wire_status);
     }
     Ok(out)
@@ -1290,7 +1302,13 @@ pub(crate) fn project_single_mcp_server_status(
     };
     let keys_summary = load_market_keys_summary(profile)?;
     let tools_state = load_mcp_tools_state(profile)?;
-    let view = compute_server_view(server, tools_state.get(server_id), &keys_summary, settings);
+    let view = compute_server_view(
+        profile,
+        server,
+        tools_state.get(server_id),
+        &keys_summary,
+        settings,
+    );
     Ok(Some(view.wire_status))
 }
 
@@ -1358,7 +1376,13 @@ pub(crate) fn handle_top_mcp_detail(
     };
     let keys_summary = load_market_keys_summary(profile)?;
     let tools_state = load_mcp_tools_state(profile)?;
-    let view = compute_server_view(server, tools_state.get(server_id), &keys_summary, settings);
+    let view = compute_server_view(
+        profile,
+        server,
+        tools_state.get(server_id),
+        &keys_summary,
+        settings,
+    );
 
     let (
         tool_guard,
@@ -1413,7 +1437,7 @@ pub(crate) fn handle_top_mcp_detail(
             "toolDiffs": tool_diffs,
             "toolDiffTruncated": truncated,
             "diffReviewHandle": review_handle,
-            "instances": [],
+            "instances": view.instances,
             "instancesError": false,
             "sessionState": Value::Null,
             "oauth": Value::Null,
@@ -1523,7 +1547,13 @@ pub(crate) fn handle_servers_detail(
 
     let keys_summary = load_market_keys_summary(profile)?;
     let tools_state = load_mcp_tools_state(profile)?;
-    let view = compute_server_view(inst, tools_state.get(server_id), &keys_summary, settings);
+    let view = compute_server_view(
+        profile,
+        inst,
+        tools_state.get(server_id),
+        &keys_summary,
+        settings,
+    );
 
     let tool_changes_val = match view.diff {
         Some(ref d) => {
@@ -1678,7 +1708,7 @@ pub(crate) fn handle_servers_detail(
         },
         "status": {
             "runState": view.wire_status["runState"],
-            "instances": 0,
+            "instances": view.wire_status["instances"],
             "toolsCount": view.wire_status["toolsCount"],
             "activeToolsCount": view.wire_status["activeToolsCount"],
             "connectionState": view.wire_status["connectionState"],
@@ -1691,7 +1721,7 @@ pub(crate) fn handle_servers_detail(
         },
         "tools": view.wire_tools,
         "toolChanges": tool_changes_val,
-        "instances": [],
+        "instances": view.instances,
         "sessionState": Value::Null,
         "oauth": Value::Null,
         "availableAgents": available_agents,
@@ -1781,6 +1811,7 @@ fn project_spec_summary(
 }
 
 fn compute_server_view(
+    profile: &Path,
     server: &StoredMcpServer,
     tools_entry: Option<&McpToolsServerEntry>,
     keys_summary: &MarketKeysSummary,
@@ -1864,8 +1895,9 @@ fn compute_server_view(
         };
 
     let by_agent = matches!(server.spec, McpServerSpec::Stdio { .. }) && server.run.mode == "agent";
-    let oauth_connected =
-        server.spec.has_oauth() && keys_summary.oauth_servers.contains(&server.id);
+    let oauth_connected = matches!(&server.spec,
+        McpServerSpec::Http { url, oauth_flow: Some(_), .. }
+        if keys_summary.oauth_servers.get(&server.id) == Some(url));
     let (run_state, connection_state) = if server.spec.has_oauth() {
         if oauth_connected {
             ("idle", Value::String("connected".to_owned()))
@@ -1923,12 +1955,13 @@ fn compute_server_view(
         })
         .collect();
 
+    let instances = super::instances::list(profile, &server.id);
     let wire_status = json!({
         "serverId": server.id,
         "name": sanitize_market_text(&server.name, 80),
         "title": sanitize_market_text(&server.title, MAX_TITLE_CHARS),
-        "runState": run_state,
-        "instances": 0,
+        "runState": if instances.is_empty() { run_state } else { "running" },
+        "instances": instances.len(),
         "toolsCount": tools_count,
         "activeToolsCount": active_tools_count,
         "connectionState": connection_state,
@@ -1940,6 +1973,7 @@ fn compute_server_view(
     });
 
     ComputedServerView {
+        instances,
         wire_status,
         wire_tools,
         diff,

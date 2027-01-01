@@ -27,6 +27,7 @@
 pub mod binding;
 pub mod channel;
 mod config;
+pub mod daemon;
 pub mod host_files;
 pub mod hub;
 pub mod identity;

@@ -10,7 +10,6 @@ use sha2::{Digest, Sha256};
 
 pub(super) const INVALID_REQUEST: &str = "invalid_request";
 pub(super) const INVALID_MCP_CONFIG: &str = "invalid_mcp_config";
-pub(super) const UNSUPPORTED_MCP_TRANSPORT: &str = "unsupported_mcp_transport";
 pub(super) const UNSUPPORTED_MCP_FEATURE: &str = "unsupported_mcp_feature";
 pub(super) const MCP_CREDENTIALS_REQUIRED: &str = "mcp_credentials_required";
 pub(super) const PROJECT_MCP_UNAPPROVED: &str = "project_mcp_unapproved";

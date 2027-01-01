@@ -19,6 +19,7 @@ mod wire;
 mod tests;
 
 pub use self::policy::ResolvedStepPermission;
+pub(crate) use self::policy::permission_mode_rank;
 pub use self::wire::{
     ExecutionDirectiveKind, ExecutionPreflight, active_task_ids, allows_auto_fallback,
     has_open_task_of, is_active_step_session, is_execution_action, mode_option_id,

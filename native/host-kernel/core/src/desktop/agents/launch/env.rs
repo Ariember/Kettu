@@ -280,6 +280,25 @@ fn apply_isolation_env(
     process_env: Option<&BTreeMap<String, String>>,
 ) {
     match harness_id {
+        "claude-code" => {
+            remove_env_var(map, "CLAUDECODE", is_windows);
+            if let Some(dir) = config_dir {
+                set_env_var(map, "CLAUDE_CONFIG_DIR", dir.to_string(), is_windows);
+                for key in [
+                    "ANTHROPIC_API_KEY",
+                    "ANTHROPIC_AUTH_TOKEN",
+                    "ANTHROPIC_BASE_URL",
+                    "ANTHROPIC_CUSTOM_HEADERS",
+                    "CLAUDE_CODE_OAUTH_TOKEN",
+                    "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+                    "CLAUDE_CODE_USE_BEDROCK",
+                    "CLAUDE_CODE_USE_VERTEX",
+                    "CLAUDE_CODE_USE_FOUNDRY",
+                ] {
+                    remove_env_var(map, key, is_windows);
+                }
+            }
+        }
         "codex" => {
             if let Some(dir) = config_dir {
                 set_env_var(map, "CODEX_HOME", dir.to_string(), is_windows);
@@ -415,11 +434,14 @@ fn resolve_and_validate_config_dir(
     let supports_config_dir = if is_added {
         matches!(
             harness_id,
-            "codex" | "antigravity" | "codebuddy" | "kiro" | "trae"
+            "claude-code" | "codex" | "antigravity" | "codebuddy" | "kiro" | "trae"
         )
     } else {
         // Default Antigravity has no configVariable; only added instances use --gemini-dir.
-        matches!(harness_id, "codex" | "codebuddy" | "kiro" | "trae")
+        matches!(
+            harness_id,
+            "claude-code" | "codex" | "codebuddy" | "kiro" | "trae"
+        )
     };
     if !supports_config_dir {
         return Err("unsupported_config_dir");
@@ -914,6 +936,26 @@ mod tests {
     impl Drop for TempDir {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn claude_config_isolated_from_the_inherited_account() {
+        let dir = TempDir::new("claude");
+        let raw = json!({"version":1,"agentRegistrationVersion":1,
+            "agents":{"claude-code":{"enabled":true,"configDir":dir.path}}});
+        let ctx = resolve_launch_context(&raw, "claude-code", cfg!(windows), None).unwrap();
+        assert_eq!(
+            ctx.env_map["CLAUDE_CONFIG_DIR"].as_deref(),
+            dir.path.to_str()
+        );
+        for name in [
+            "CLAUDECODE",
+            "ANTHROPIC_AUTH_TOKEN",
+            "ANTHROPIC_BASE_URL",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+        ] {
+            assert_eq!(ctx.env_map[name], None);
         }
     }
 

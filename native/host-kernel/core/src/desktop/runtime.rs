@@ -4,6 +4,7 @@ mod acp;
 pub mod attachments;
 pub mod branches;
 pub mod builtin;
+pub(crate) mod claude;
 mod codex;
 pub mod mcp;
 mod opencode;
@@ -130,6 +131,7 @@ impl Turn {
             return Err("provider_mismatch");
         }
         match crate::desktop::agents::catalog::harness_of(&self.agent) {
+            "claude-code" => claude::validate(self),
             "codex" => codex::validate(self),
             "pi" => pi::validate(self),
             "opencode" if !acp::supports(self) => opencode::validate(self),
@@ -141,7 +143,7 @@ impl Turn {
     pub fn supports(&self) -> bool {
         self.program.is_absolute()
             && self.cwd.is_absolute()
-            && (opencode::supports(self) || self.driver().is_some())
+            && (claude::supports(self) || opencode::supports(self) || self.driver().is_some())
     }
 
     pub fn drive(
@@ -175,6 +177,8 @@ impl Turn {
             stdio::drive(self, controls, &mut events, |turn, channel| {
                 codex::run_after(turn, channel, Some(reference))
             })
+        } else if claude::supports(self) {
+            claude::drive(self, controls, &mut events)
         } else if opencode::supports(self) {
             opencode::drive(self, controls, &mut events)
         } else {

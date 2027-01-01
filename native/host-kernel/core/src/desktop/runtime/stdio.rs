@@ -18,7 +18,8 @@ use serde_json::Value;
 use crate::protocol::AgentDecoder;
 
 use super::{Channel, DriverResult, Event, Input, Outcome, Turn};
-use process::{ChildGuard, validate_turn};
+use process::ChildGuard;
+pub(super) use process::validate_turn;
 
 const DEFAULT_MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_BUFFERED_MESSAGES: usize = 256;

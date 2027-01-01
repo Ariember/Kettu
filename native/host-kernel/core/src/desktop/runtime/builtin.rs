@@ -258,6 +258,12 @@ impl BuiltinMcpConfig {
 }
 
 type ToolForwardFn = dyn Fn(ToolCallRequest) -> Result<Value, ToolCallError> + Send + Sync;
+type RouteFn = dyn Fn(&str, &Value, CancelToken) -> Result<Value, (i64, String)> + Send + Sync;
+
+enum Handler {
+    Tools(Arc<ToolForwardFn>),
+    Route(Box<RouteFn>),
+}
 
 /// Running private loopback built-in MCP HTTP server owned by main for one session.
 /// Dropping this handle cancels in-flight calls and shuts down the listener cleanly.
@@ -311,7 +317,13 @@ impl ExternalStdio {
         }
         Ok(Self {
             gemini: config.gemini_schema,
-            server: BuiltinMcpServer::build(config, forward, 0, String::new(), None)?,
+            server: BuiltinMcpServer::build(
+                config,
+                Handler::Tools(Arc::new(forward)),
+                0,
+                String::new(),
+                None,
+            )?,
             session_id: None,
         })
     }
@@ -363,6 +375,20 @@ impl BuiltinMcpServer {
     where
         F: Fn(ToolCallRequest) -> Result<Value, ToolCallError> + Send + Sync + 'static,
     {
+        Self::listen(config, Handler::Tools(Arc::new(forward)))
+    }
+
+    pub(super) fn route(
+        config: BuiltinMcpConfig,
+        forward: impl Fn(&str, &Value, CancelToken) -> Result<Value, (i64, String)>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Result<Self, &'static str> {
+        Self::listen(config, Handler::Route(Box::new(forward)))
+    }
+
+    fn listen(config: BuiltinMcpConfig, forward: Handler) -> Result<Self, &'static str> {
         let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
             .map_err(|_| "builtin_mcp_bind_failed")?;
         let port = listener
@@ -396,19 +422,22 @@ impl BuiltinMcpServer {
         {
             return Err("invalid_config");
         }
-        Self::build(config, forward, port, bearer.to_owned(), None)
+        Self::build(
+            config,
+            Handler::Tools(Arc::new(forward)),
+            port,
+            bearer.to_owned(),
+            None,
+        )
     }
 
-    fn build<F>(
+    fn build(
         config: BuiltinMcpConfig,
-        forward: F,
+        forward: Handler,
         port: u16,
         token: String,
         listener: Option<TcpListener>,
-    ) -> Result<Self, &'static str>
-    where
-        F: Fn(ToolCallRequest) -> Result<Value, ToolCallError> + Send + Sync + 'static,
-    {
+    ) -> Result<Self, &'static str> {
         let validated = validate_config(config)?;
         let token_digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
 
@@ -433,7 +462,7 @@ impl BuiltinMcpServer {
             allowed_names: validated.allowed_names,
             canonical_tools: validated.tools,
             gemini_tools,
-            forward: Arc::new(forward),
+            forward,
             shutdown: Arc::new(AtomicBool::new(false)),
             sessions: Mutex::new(SessionTable::default()),
             in_flight: Mutex::new(InFlightTable::default()),
@@ -670,10 +699,7 @@ fn validate_native_mcp_agent(agent: &str) -> Result<&'static str, &'static str> 
         return Err("agent_unavailable");
     }
     let spec = find_harness(harness).ok_or("agent_unavailable")?;
-    if matches!(
-        spec.id,
-        "claude-code" | "deepseek" | "zcode" | "external" | "fake-agent"
-    ) {
+    if matches!(spec.id, "deepseek" | "zcode" | "external" | "fake-agent") {
         return Err("unsupported_agent");
     }
     Ok(spec.id)
@@ -805,7 +831,7 @@ struct ServerState {
     allowed_names: HashSet<String>,
     canonical_tools: Vec<Value>,
     gemini_tools: Vec<Value>,
-    forward: Arc<ToolForwardFn>,
+    forward: Handler,
     shutdown: Arc<AtomicBool>,
     sessions: Mutex<SessionTable>,
     in_flight: Mutex<InFlightTable>,
@@ -2017,11 +2043,30 @@ fn handle_single_message(
     }
 
     let id = request_id.expect("checked Some above");
-    let result = match method {
-        "initialize" => handle_initialize(params, active_session_id, active_gemini, state),
-        "ping" => handle_ping(params),
-        "tools/list" => handle_tools_list(params, *active_gemini, state),
-        "tools/call" => handle_tools_call(&id, params, state),
+    let result = match (method, &state.forward) {
+        ("ping", _) => handle_ping(params),
+        (_, Handler::Route(route)) => {
+            let (cancel, _guard) = track_request(&id, state);
+            let result = route(method, params.unwrap_or(&Value::Null), cancel);
+            result.and_then(|mut result| {
+                if method == "initialize" {
+                    let negotiation =
+                        handle_initialize(params, active_session_id, active_gemini, state)?;
+                    result["protocolVersion"] = negotiation["protocolVersion"].clone();
+                } else if method == "tools/list"
+                    && *active_gemini
+                    && let Some(tools) = result["tools"].as_array_mut()
+                {
+                    for tool in tools {
+                        *tool = project_tool_for_gemini(tool);
+                    }
+                }
+                Ok(result)
+            })
+        }
+        ("initialize", _) => handle_initialize(params, active_session_id, active_gemini, state),
+        ("tools/list", _) => handle_tools_list(params, *active_gemini, state),
+        ("tools/call", Handler::Tools(forward)) => handle_tools_call(&id, params, state, forward),
         _ => Err((ERR_METHOD_NOT_FOUND, format!("Method not found: {method}"))),
     };
 
@@ -2237,6 +2282,7 @@ fn handle_tools_call(
     id: &Value,
     params: Option<&Value>,
     state: &Arc<ServerState>,
+    forward: &Arc<ToolForwardFn>,
 ) -> Result<Value, (i64, String)> {
     let Some(obj) = params.and_then(Value::as_object) else {
         return Err((
@@ -2286,21 +2332,7 @@ fn handle_tools_call(
         return Err((ERR_REQUEST_CANCELLED, "Request cancelled".to_owned()));
     }
 
-    let cancel = CancelToken::new(Arc::clone(&state.shutdown));
-    let seq = state.next_call_seq.fetch_add(1, Ordering::Relaxed);
-    let _in_flight_guard = if let Some(req_key) = request_id_key(id) {
-        state
-            .in_flight
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .register(seq, req_key, cancel.clone());
-        Some(InFlightGuard {
-            state: Arc::clone(state),
-            seq,
-        })
-    } else {
-        None
-    };
+    let (cancel, _in_flight_guard) = track_request(id, state);
 
     let request = ToolCallRequest {
         name: name.to_owned(),
@@ -2309,7 +2341,7 @@ fn handle_tools_call(
         cancel,
     };
 
-    let forward = Arc::clone(&state.forward);
+    let forward = Arc::clone(forward);
     let outcome = catch_unwind(AssertUnwindSafe(move || forward(request)));
 
     match outcome {
@@ -2354,6 +2386,23 @@ fn handle_tools_call(
             Ok(Value::Object(result))
         }
     }
+}
+
+fn track_request(id: &Value, state: &Arc<ServerState>) -> (CancelToken, Option<InFlightGuard>) {
+    let cancel = CancelToken::new(Arc::clone(&state.shutdown));
+    let seq = state.next_call_seq.fetch_add(1, Ordering::Relaxed);
+    let guard = request_id_key(id).map(|req_key| {
+        state
+            .in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .register(seq, req_key, cancel.clone());
+        InFlightGuard {
+            state: Arc::clone(state),
+            seq,
+        }
+    });
+    (cancel, guard)
 }
 
 fn validate_call_tool_result(value: &Value) -> Result<(), &'static str> {

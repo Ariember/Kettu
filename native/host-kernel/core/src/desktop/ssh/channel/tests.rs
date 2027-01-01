@@ -509,6 +509,7 @@ fn wsl_argv_uses_exec_not_double_dash_and_guards_distro_and_platform() {
     let validated = validate_wsl_target(
         &WslTarget {
             distro: "Ubuntu-24.04".to_owned(),
+            legacy_bridge: false,
             program: Some(ProcessProgram {
                 command: r"C:\Windows\System32\wsl.exe".to_owned(),
                 args: Vec::new(),
@@ -528,6 +529,13 @@ fn wsl_argv_uses_exec_not_double_dash_and_guards_distro_and_platform() {
     assert_eq!(fwd.args[5], "sh");
     assert_eq!(fwd.args[6], "-c");
     assert!(fwd.args[7].contains("exec \"$k\" bridge 41234"));
+    assert!(fwd.args[7].contains("command -v kettu-remote "));
+    let mut legacy = validated.clone();
+    legacy.legacy_bridge = true;
+    let old = build_wsl_forward_spec(&legacy, LoopbackTarget::ipv4(41234).unwrap()).unwrap();
+    assert!(old.args[7].contains("command -v kettu "));
+    assert!(!old.args[7].contains("kettu-remote"));
+    assert!(old.args[7].contains("exec \"$k\" bridge 41234"));
     assert!(
         fwd.env_overrides
             .iter()
@@ -847,6 +855,7 @@ fn wsl_bootstrap_bridge_duplex_and_utf16le_error_classification() {
 
     let target = WslTarget {
         distro: "Ubuntu-24.04".to_owned(),
+        legacy_bridge: false,
         program: Some(helper_program(
             "helper_wsl_bootstrap_and_bridge",
             &[
@@ -883,6 +892,7 @@ fn wsl_bootstrap_bridge_duplex_and_utf16le_error_classification() {
     let err_log = dir.path().join("wsl-err.log");
     let missing_target = WslTarget {
         distro: "GhostDistro".to_owned(),
+        legacy_bridge: false,
         program: Some(helper_program(
             "helper_wsl_bootstrap_and_bridge",
             &[

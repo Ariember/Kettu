@@ -22,6 +22,99 @@ pub use switches::switch_servers;
 mod turn_skills;
 pub use turn_skills::{agent_skill, required_skills};
 mod catalog;
+pub(super) mod instances;
+pub mod oauth;
+
+pub fn is_mcp_check(action: &str) -> bool {
+    matches!(
+        action,
+        "checkMcpServer" | "reconnectSessionMcp" | "servers.check" | "servers.reconnect"
+    )
+}
+
+/// Called only by a bounded broker worker. The caller resolves a session
+/// link from the active row, never from a client-provided session id.
+pub fn check_mcp(
+    profile: &Path,
+    data: &Value,
+    link: Option<super::runtime::mcp::router::Link>,
+) -> Result<Value, &'static str> {
+    let body = data.as_object().ok_or("invalid_request")?;
+    exact_keys(body, &["action", "serverId"])?;
+    let action = data["action"]
+        .as_str()
+        .filter(|s| is_mcp_check(s))
+        .ok_or("invalid_request")?;
+    let id = data["serverId"]
+        .as_str()
+        .filter(|s| is_safe_mcp_id(s))
+        .ok_or("invalid_request")?;
+    let current = || {
+        let settings = load_effective_settings(profile, &json!({}))?;
+        if settings.hosting_enabled
+            || settings
+                .mcp_server_ids
+                .get(id)
+                .is_some_and(|s| s == "plugin")
+        {
+            return Err("operation_restricted");
+        }
+        if !settings.mcp_server_ids.contains_key(id) {
+            return Err("not_found");
+        }
+        Ok(settings)
+    };
+    let original = current()?;
+    let reconnect = matches!(action, "reconnectSessionMcp" | "servers.reconnect");
+    let result = if let Some(link) = link.filter(|_| reconnect) {
+        link.reconnect(profile, id)
+    } else {
+        if action == "reconnectSessionMcp" {
+            return Err("not_found");
+        }
+        if reconnect {
+            for instance in instances::list(profile, id) {
+                let handle = instance["handle"].as_str().ok_or("request_failed")?;
+                instances::stop(profile, id, handle)?;
+            }
+        }
+        super::runtime::mcp::router::probe(profile, id)
+    };
+    let settings = current()?;
+    if settings.raw_obj.get("marketplace") != original.raw_obj.get("marketplace") {
+        return Err("conflict");
+    }
+    let mut reply = if action.starts_with("servers.") {
+        catalog::handle_servers_detail(profile, &settings, id, false)?
+    } else {
+        let status =
+            project_single_mcp_server_status(profile, &settings, id)?.ok_or("not_found")?;
+        json!({"action":action, "serverId":id, "status":status})
+    };
+    match result {
+        Ok(count) => {
+            reply["status"]["checkState"] = json!("connected");
+            reply["status"]["toolsCount"] = json!(count);
+            if action == "reconnectSessionMcp" {
+                reply["sessionState"] = json!({"runState":"running","instances":1,"tools":count,"off":false,"routed":true,"project":false});
+            }
+        }
+        Err("project_only") => reply["status"]["checkState"] = json!("project-only"),
+        Err("mcp_credentials_required")
+            if settings
+                .mcp_servers
+                .iter()
+                .any(|s| s.id == id && s.spec.has_oauth()) =>
+        {
+            reply["status"]["checkState"] = json!("needs-sign-in");
+        }
+        Err(reason) => {
+            reply["status"]["checkState"] = json!("error");
+            reply["status"]["checkReason"] = json!(reason);
+        }
+    }
+    Ok(reply)
+}
 
 /// Tool exposure uses the same effective settings as the Marketplace, including
 /// per-agent switches, feature flags, disabled groups and locked protocol tools.
@@ -156,6 +249,7 @@ pub fn native_skill(
 mod servers;
 mod skills;
 mod storage;
+pub(crate) use storage::mcp_header_input;
 pub(super) mod text;
 
 #[cfg(test)]
@@ -515,25 +609,6 @@ where
             let settings = load_effective_settings(profile, raw)?;
             if !settings.cloud_enabled {
                 return Err("operation_restricted");
-            }
-            Err("request_failed")
-        }
-        "checkMcpServer"
-        | "reconnectSessionMcp"
-        | "connectMcpOAuth"
-        | "reopenMcpOAuth"
-        | "cancelMcpOAuth" => {
-            exact_keys(data, &["action", "serverId"])?;
-            let server_id = data
-                .get("serverId")
-                .and_then(Value::as_str)
-                .ok_or("invalid_request")?;
-            if !is_safe_mcp_id(server_id) {
-                return Err("invalid_request");
-            }
-            let settings = load_effective_settings(profile, raw)?;
-            if !settings.mcp_server_ids.contains_key(server_id) {
-                return Err("not_found");
             }
             Err("request_failed")
         }
@@ -1080,7 +1155,9 @@ fn handle_manual_mcp(profile: &Path, settings: &MarketSettings) -> Result<Value,
         }
         let handle = random_hex_handle("mcpimp")?;
         let (transport, target) = match &server.spec {
-            storage::McpServerSpec::Http { url, .. } => ("http", scrub_url_credentials(url)),
+            storage::McpServerSpec::Http { url, .. } => {
+                (server.spec.wire_transport(), scrub_url_credentials(url))
+            }
             storage::McpServerSpec::Stdio { command, args, .. } => {
                 let mut cmd = command.clone();
                 if !args.is_empty() {
@@ -1154,15 +1231,31 @@ fn handle_preview_mcp(
             if let Some(url) = entry.get("url").and_then(Value::as_str).map(str::trim)
                 && (url.starts_with("https://") || url.starts_with("http://"))
             {
-                let sensitive = url.contains('@');
+                let sse = entry.get("type").is_some_and(|v| v == "sse")
+                    || entry.get("transport").is_some_and(|v| v == "sse");
+                let transport = if sse { "sse" } else { "http" };
+                let headers = super::runtime::mcp::import_http_headers(entry.get("headers"));
+                let sensitive =
+                    super::runtime::mcp::validate_safe_http_url(url).is_err() || headers.is_err();
                 let target = scrub_url_credentials(url);
-                let spec = json!({
+                let mut spec = json!({
                     "type": "http",
-                    "transport": "streamable-http",
+                    "transport": if sse { "sse" } else { "streamable-http" },
                     "url": url,
-                    "headers": [],
+                    "headers": headers.ok(),
                 });
-                candidates.push((name, spec, "http", target, sensitive));
+                if let Some(flow) = entry
+                    .get("oauth")
+                    .and_then(|v| v.get("flow"))
+                    .and_then(Value::as_str)
+                {
+                    if !matches!(flow, "browser" | "device") {
+                        errors += 1;
+                        continue;
+                    }
+                    spec["oauth"] = json!({"flow":flow});
+                }
+                candidates.push((name, spec, transport, target, sensitive));
             } else if let Some(command) =
                 entry.get("command").and_then(Value::as_str).map(str::trim)
                 && !command.is_empty()
@@ -1195,7 +1288,7 @@ fn handle_preview_mcp(
             }
         }
     } else if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
-        let sensitive = trimmed.contains('@');
+        let sensitive = super::runtime::mcp::validate_safe_http_url(trimmed).is_err();
         let target = scrub_url_credentials(trimmed);
         let host = target
             .strip_prefix("https://")
@@ -1241,6 +1334,21 @@ fn handle_preview_mcp(
     let mut rows = Vec::new();
     let mut staged = Vec::new();
     for (name, spec, transport, target, sensitive) in candidates {
+        let name = if matches!(transport, "http" | "sse") {
+            name.to_ascii_lowercase()
+                .replace(
+                    |c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_'),
+                    "-",
+                )
+                .trim_matches(['-', '_'])
+                .to_owned()
+        } else {
+            name
+        };
+        if name.is_empty() || name == "kettu" {
+            errors += 1;
+            continue;
+        }
         let handle = random_hex_handle("mcpimp")?;
         let blocked_reason = if sensitive {
             Some("sensitive")
@@ -1345,6 +1453,9 @@ fn handle_add_mcp(
             slug_clean
         }
     );
+    if mcp_arr.iter().any(|s| s["id"] == server_id) {
+        return Err("conflict");
+    }
     mcp_arr.push(json!({
         "id": server_id,
         "name": name,

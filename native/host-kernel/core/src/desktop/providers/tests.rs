@@ -195,6 +195,58 @@ fn pi_default_keeps_provider_config_out_of_argv_and_the_extension_file() {
 }
 
 #[test]
+fn claude_provider_keeps_auth_out_of_argv_and_clears_conflicting_credentials() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path();
+    let mut state = State::default();
+    let s = json!({"agents":{"claude-code":{"enabled":true}}});
+    let result = state
+        .service(
+            path,
+            &s,
+            &json!({
+                "action":"createProvider","name":"Claude gateway",
+                "endpoints":{"anthropic":"https://gateway.example/proxy"},
+                "authKind":"none","models":[{"id":"sonnet"}]
+            }),
+        )
+        .unwrap();
+    let id = result["providers"][0]["id"].as_str().unwrap();
+    state
+        .service(
+            path,
+            &s,
+            &json!({"action":"bind","agentId":"claude-code","providerId":id}),
+        )
+        .unwrap();
+    let encoded = format!("kettu-provider:{id}/sonnet");
+    let provider = resolve_launch(path, "claude-code", Some(&encoded))
+        .unwrap()
+        .unwrap();
+    let mut cmd = std::process::Command::new("claude");
+    let config = provider
+        .configure_process("claude-code", Some("sonnet"), &mut cmd)
+        .unwrap();
+    assert!(config.args.is_empty());
+    let env: HashMap<_, _> = cmd
+        .get_envs()
+        .map(|(k, v)| (k.to_str().unwrap(), v.and_then(|v| v.to_str())))
+        .collect();
+    assert_eq!(
+        env["ANTHROPIC_BASE_URL"],
+        Some("https://gateway.example/proxy")
+    );
+    assert_eq!(env["ANTHROPIC_MODEL"], Some("sonnet"));
+    assert_eq!(env["CLAUDE_CODE_OAUTH_TOKEN"], None);
+    assert_eq!(env["ANTHROPIC_AUTH_TOKEN"], None);
+    assert!(
+        provider
+            .configure_process("claude-code", Some("opus"), &mut cmd)
+            .is_err()
+    );
+}
+
+#[test]
 fn process_adapters_keep_the_selected_protocol_and_remove_private_configs() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path();

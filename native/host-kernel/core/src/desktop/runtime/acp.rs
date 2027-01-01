@@ -38,6 +38,18 @@ const MAX_MESSAGES_PER_TURN: usize = 65_536;
 const MAX_CONCURRENT_PERMISSIONS: usize = 64;
 const MAX_CANCEL_DRAIN_STEPS: usize = 128;
 
+pub(super) fn checked_servers(servers: &[Value]) -> DriverResult<Vec<Value>> {
+    normalize_mcp_servers(
+        servers,
+        1,
+        preflight::McpSupport {
+            stdio: true,
+            http: true,
+            sse: true,
+        },
+    )
+}
+
 #[derive(Clone, Debug)]
 struct PendingPermission {
     rpc_id: Value,

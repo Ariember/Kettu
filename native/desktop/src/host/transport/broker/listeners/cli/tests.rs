@@ -115,6 +115,7 @@ impl TestEnv {
             (
                 Some(CliDriver {
                     generation,
+                    routes: Default::default(),
                     controls: tx,
                     worker: None,
                     transcript: None,

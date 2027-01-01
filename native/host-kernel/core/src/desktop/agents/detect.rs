@@ -253,9 +253,11 @@ impl<'a> Detector<'a> {
         }
 
         out.installed = match spec.launch {
+            LaunchKind::Package { .. } if spec.id == "claude-code" => {
+                // The Rust SDK is linked into the host. Only the user's CLI is required.
+                out.resolved_program.is_some()
+            }
             LaunchKind::Package { sdk: true, .. } => {
-                // SDK harnesses (Claude Code) require both the user's CLI and the SDK package
-                // to be runnable without a first-use install.
                 out.package_installed
                     && (override_valid || (!out.missing_custom_program && found_cli))
             }

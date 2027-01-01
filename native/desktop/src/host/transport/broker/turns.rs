@@ -24,6 +24,7 @@ use std::sync::mpsc;
 
 struct PlannedTurn {
     turn: Turn,
+    routes: runtime::mcp::router::Routes,
     skill_context: Option<String>,
     submission: Option<TurnContent>,
     media: runtime::attachments::Attachments,
@@ -94,6 +95,7 @@ impl Drop for Driver {
 
 struct Active {
     session: String,
+    routes: runtime::mcp::router::Routes,
     id: usize,
     epoch: u32,
     writer: Writer,
@@ -119,6 +121,7 @@ impl Active {
             return;
         }
         self.stopped = true;
+        self.routes.cancel();
         if let Some(server) = &self.builtin {
             server.cancel();
         }
@@ -161,6 +164,7 @@ impl Active {
         resume: &Resume,
         responses: &Sender<Event>,
     ) -> ResultOf<()> {
+        revoke_routes(&mut self.routes);
         if let Some(server) = self.builtin.take() {
             // Revoke the turn synchronously. A client still reading its
             // response must not delay approvals in other sessions.
@@ -213,7 +217,16 @@ impl Active {
     }
 }
 
+pub(super) fn revoke_routes(routes: &mut runtime::mcp::router::Routes) {
+    if !routes.is_empty() {
+        routes.cancel();
+        let routes = std::mem::take(routes);
+        smol::spawn(smol::unblock(move || drop(routes))).detach();
+    }
+}
+
 pub(super) struct Turns {
+    pub(super) router: runtime::mcp::router::Pool,
     next: u64,
     running: HashMap<u64, Active>,
     pub(super) wake: Sender<Next>,
@@ -224,6 +237,7 @@ impl Default for Turns {
     fn default() -> Self {
         let (wake, pending) = async_channel::unbounded();
         Self {
+            router: Default::default(),
             next: 0,
             running: HashMap::new(),
             wake,
@@ -291,12 +305,14 @@ impl Turns {
         let live_start = writer.next_position();
         let PlannedTurn {
             mut turn,
+            routes,
             skill_context,
             submission,
             media,
             builtin,
             job,
         } = plan;
+        routes.activate(session, &turn.cwd)?;
         let now = now_ms() as u64;
         let mut changed = match submission {
             Some(content) => writer.start_with_content(&turn.text, now, content),
@@ -311,6 +327,7 @@ impl Turns {
         changed.retain(|item| matches!(item["kind"].as_str(), Some("user" | "takeover")));
         let mut active = Active {
             session: session.to_owned(),
+            routes,
             id,
             epoch,
             writer,
@@ -406,6 +423,18 @@ impl Turns {
         self.running
             .values()
             .filter_map(|a| a.builtin.as_ref().map(|s| s.port()))
+    }
+
+    pub(super) fn routed_ports(&self) -> impl Iterator<Item = u16> + '_ {
+        self.running.values().flat_map(|a| a.routes.ports())
+    }
+
+    pub(super) fn mcp_link(&self, session: &str, id: &str) -> Option<runtime::mcp::router::Link> {
+        self.running
+            .values()
+            .find(|a| a.session == session && !a.stopped && a.driver.is_some())?
+            .routes
+            .link(id)
     }
 
     pub(super) fn busy(&self) -> bool {

@@ -999,7 +999,7 @@ mod tests {
     }
 
     #[test]
-    fn sdk_package_validation_rejects_partial_and_path_traversal() {
+    fn claude_cli_uses_linked_sdk_and_rejects_unsafe_compat_packages() {
         let tmp = TempDir::new("sdk");
         let bin = tmp.path().join("bin");
         let is_win = cfg!(windows);
@@ -1030,9 +1030,15 @@ mod tests {
             "agents": { "claude-code": { "enabled": true } }
         });
         let frame = agents_with_env(tmp.path(), &settings, &env).expect("agents ok");
-        assert_eq!(frame["agents"][0]["state"], "missing");
+        assert_eq!(frame["agents"][0]["state"], "unchecked");
+        let spec = catalog::find_harness("claude-code").unwrap();
+        assert!(
+            !Detector::new(&env)
+                .detect(spec, None, false)
+                .package_installed
+        );
 
-        // Valid contained SDK entry makes Claude Code installed (`unchecked`).
+        // Compatibility package detection is independent of native CLI availability.
         let good_ver = tmp.path().join("harnesses/claude-code/0.3.315");
         write_file(
             &good_ver.join("installed.json"),
@@ -1049,6 +1055,13 @@ mod tests {
 
         let frame2 = agents_with_env(tmp.path(), &settings, &env).expect("agents ok");
         assert_eq!(frame2["agents"][0]["state"], "unchecked");
+        assert!(
+            Detector::new(&env)
+                .detect(spec, None, false)
+                .package_installed
+        );
+        let no_cli = synthetic_env(tmp.path(), vec![], is_win);
+        assert!(!Detector::new(&no_cli).detect(spec, None, false).installed);
     }
 
     #[test]

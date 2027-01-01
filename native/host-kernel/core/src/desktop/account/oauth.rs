@@ -796,6 +796,14 @@ pub(crate) fn open_official_page(path: &str, zh: bool) -> Result<(), &'static st
 
 pub(crate) fn open_validated_official_url(url: &Url) -> Result<(), &'static str> {
     let checked = validate_official_page_url(url.as_str())?;
+    open_browser(&checked)
+}
+
+pub(crate) fn open_browser(checked: &Url) -> Result<(), &'static str> {
+    if checked.scheme() != "https" || !checked.username().is_empty() || checked.password().is_some()
+    {
+        return Err(OPERATION_RESTRICTED);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -914,7 +922,7 @@ fn encode_code_exchange_form(
     SecretBytes::new(body.into_bytes())
 }
 
-fn new_pkce() -> Result<(SecretBytes, String), &'static str> {
+pub(crate) fn new_pkce() -> Result<(SecretBytes, String), &'static str> {
     let mut raw = [0u8; 32];
     getrandom::fill(&mut raw).map_err(|_| REQUEST_FAILED)?;
     let verifier = URL_SAFE_NO_PAD.encode(raw);
@@ -923,7 +931,7 @@ fn new_pkce() -> Result<(SecretBytes, String), &'static str> {
     Ok((SecretBytes::new(verifier.into_bytes()), challenge))
 }
 
-fn new_state() -> Result<String, &'static str> {
+pub(crate) fn new_state() -> Result<String, &'static str> {
     let mut raw = [0u8; 24];
     getrandom::fill(&mut raw).map_err(|_| REQUEST_FAILED)?;
     Ok(URL_SAFE_NO_PAD.encode(raw))
@@ -1034,7 +1042,7 @@ pub(crate) fn parse_loopback_callback(request: &[u8], expected_state: &str) -> L
     }
 }
 
-fn send_loopback_text(stream: &mut TcpStream, status: u16, reason: &str, body: &str) {
+pub(crate) fn send_loopback_text(stream: &mut TcpStream, status: u16, reason: &str, body: &str) {
     let response = format!(
         "HTTP/1.1 {status} {reason}\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
@@ -1051,7 +1059,7 @@ fn send_loopback_redirect(stream: &mut TcpStream, location: &str) {
     let _ = stream.flush();
 }
 
-fn read_loopback_request(stream: &mut TcpStream) -> Vec<u8> {
+pub(crate) fn read_loopback_request(stream: &mut TcpStream) -> Vec<u8> {
     let _ = stream.set_read_timeout(Some(LOOPBACK_READ_TIMEOUT));
     let mut buf = Vec::new();
     let mut chunk = [0u8; 1024];

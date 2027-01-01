@@ -48,7 +48,13 @@ Oinas 桌面版的开发进度和后续计划。部分功能沿用上游 Kettu�
 
 #### 对照[上游 0519d4c9b](https://github.com/KettuAI/Kettu/commit/0519d4c9b) 的桌面集成进度
 
-更新于 2026-12-25。桌面端构建与验证专注 Windows（`win32-x64` / `win32-arm64`），同时保留 iOS 设备、WSL 与 SSH 远端支持。
+更新于 2027-01-01。桌面端构建与验证专注 Windows（`win32-x64` / `win32-arm64`），同时保留 iOS 设备、WSL 与 SSH 远端支持。
+
+**P0 原生宿主迁移**
+
+- Claude Code 通过 Rust SDK 调用用户安装的 CLI。DeepSeek Harness 与 ZCode 在原生运行时暂无 SDK 支持。
+- 新增的 SSH 和 WSL 连接使用 [Rust 工作区守护进程](./native/desktop/README.md#rust-workspace-daemon)，已有主机保留原身份绑定。
+- 宿主处理 MCP OAuth、SSE 和流式 HTTP。命令型服务器可按会话、文件夹或整个配置档案共享实例。
 
 宿主已接入会话提醒、项目目录变更、机器人分组、工作流提问、逐请求速度统计、Bot 专属技能与 MCP、外部 Bot 账号、模型公开元数据刷新、全局侧边栏置顶、子会话静默通知，以及完整的 Git/Diff 宿主操作（局部提交、Amend、多提交 cherry-pick/revert 与续跑中止、PR 讨论读写、单条 Diff 改动撤销与还原、提交历史筛选和工作树双向指针安全校验）。Windows 客户端沿用原生工作树、用量统计、搜索和 ZIP64 实现。
 

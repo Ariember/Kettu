@@ -11,7 +11,8 @@ const PREFIX: &str = "kettu-provider:";
 fn supported(harness: &str) -> bool {
     matches!(
         harness,
-        "codex"
+        "claude-code"
+            | "codex"
             | "opencode"
             | "pi"
             | "antigravity"

@@ -521,6 +521,7 @@ struct PendingSteer {
 }
 
 struct CliDriver {
+    routes: runtime::mcp::router::Routes,
     generation: u64,
     controls: mpsc::Sender<RuntimeInput>,
     worker: Option<thread::JoinHandle<()>>,
@@ -532,10 +533,12 @@ impl CliDriver {
     fn spawn(
         path: &Path,
         turn: Turn,
+        routes: runtime::mcp::router::Routes,
         session_id: String,
         generation: u64,
         wake: Sender<Next>,
     ) -> Result<Self, &'static str> {
+        routes.activate(&session_id, &turn.cwd)?;
         let transcript = transcript::Transcript::start(path, &session_id, &turn.text)?;
         let (controls, input) = mpsc::channel();
         let worker = thread::Builder::new()
@@ -568,6 +571,7 @@ impl CliDriver {
             .map_err(|_| "agent_unavailable")?;
         Ok(Self {
             generation,
+            routes,
             controls,
             worker: Some(worker),
             transcript: Some(transcript),
@@ -601,12 +605,14 @@ impl CliDriver {
     }
 
     fn stop(&mut self) {
+        self.routes.cancel();
         let _ = self.controls.send(RuntimeInput::Cancel);
     }
 }
 
 impl Drop for CliDriver {
     fn drop(&mut self) {
+        super::super::turns::revoke_routes(&mut self.routes);
         self.pending_steer.take();
         let _ = self.controls.send(RuntimeInput::Cancel);
         if let Some(worker) = self.worker.take() {
@@ -764,6 +770,13 @@ pub(in super::super) struct State {
 }
 
 impl State {
+    pub(in super::super) fn routed_ports(&self) -> impl Iterator<Item = u16> + '_ {
+        self.sessions
+            .values()
+            .filter_map(|s| s.driver.as_ref())
+            .flat_map(|d| d.routes.ports())
+    }
+
     pub(in super::super) fn busy(&self) -> bool {
         self.sessions.values().any(CliSession::is_running)
     }
@@ -1831,7 +1844,7 @@ fn prepare_cli_turn(
     mode: Option<String>,
     effort: Option<String>,
     prompt: &str,
-) -> Result<Turn, CliError> {
+) -> Result<(Turn, runtime::mcp::router::Routes), CliError> {
     let registered = local.registered_agents();
     let launch = agents::launch_turn(
         path,
@@ -1843,7 +1856,12 @@ fn prepare_cli_turn(
         resume_acp.is_none(),
     )
     .map_err(|code| map_launch_error(code, agent))?;
-    let mcp_servers = runtime::mcp::servers(path, &local.raw, agent, &cwd)
+    let mut mcp_servers = runtime::mcp::servers(path, &local.raw, agent, &cwd)
+        .map_err(|code| map_launch_error(code, agent))?;
+    let routes = local
+        .turns
+        .router
+        .bind(path, agent, &cwd, &mut mcp_servers)
         .map_err(|code| map_launch_error(code, agent))?;
     let turn = Turn {
         environment: launch.environment,
@@ -1868,7 +1886,7 @@ fn prepare_cli_turn(
     }
     turn.validate()
         .map_err(|code| map_launch_error(code, agent))?;
-    Ok(turn)
+    Ok((turn, routes))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1939,7 +1957,7 @@ fn local_run(
     let effective_effort = effort_arg.map(str::to_owned);
 
     // Preflight turn launch before persisting any session record.
-    let turn = prepare_cli_turn(
+    let (turn, routes) = prepare_cli_turn(
         local,
         path,
         agent,
@@ -2004,6 +2022,7 @@ fn local_run(
     let driver = CliDriver::spawn(
         path,
         turn,
+        routes,
         session_id.clone(),
         generation,
         local.turns.wake.clone(),
@@ -2232,7 +2251,7 @@ fn local_send(
     let safe_mode = match mode_val.as_ref().map(|m| m.id.as_str()) {
         mode => modes::resolve_cli_start_mode(&agent_id, None, mode, &[])?.0,
     };
-    let turn = prepare_cli_turn(
+    let (turn, routes) = prepare_cli_turn(
         local,
         path,
         &agent_id,
@@ -2248,6 +2267,7 @@ fn local_send(
     let driver = CliDriver::spawn(
         path,
         turn,
+        routes,
         session_id.clone(),
         generation,
         local.turns.wake.clone(),
@@ -2744,13 +2764,14 @@ fn start_queued_cli_turn(
             live.turns.last().map_or(1, |t| t.number + 1),
         )
     };
-    let turn = prepare_cli_turn(
+    let (turn, routes) = prepare_cli_turn(
         local, path, &agent_id, cwd, resume_acp, model, mode, effort, prompt,
     )?;
     let generation = local.cli.next_gen()?;
     let driver = CliDriver::spawn(
         path,
         turn,
+        routes,
         session_id.to_owned(),
         generation,
         local.turns.wake.clone(),

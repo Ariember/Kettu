@@ -9,7 +9,7 @@ use std::{thread, time::Duration};
 use super::super::pi::{self, PiMcpLaunch};
 use super::super::{DriverResult, Turn};
 
-pub(super) fn validate_turn(turn: &Turn) -> DriverResult<()> {
+pub(in crate::desktop::runtime) fn validate_turn(turn: &Turn) -> DriverResult<()> {
     validate_turn_for_platform(turn, cfg!(windows))
 }
 

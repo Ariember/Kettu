@@ -938,6 +938,16 @@ pub(crate) fn project_live_modes(
     pi_permission_modes: bool,
 ) -> ProjectedSelection {
     let Some(entry) = entry else {
+        if harness_of(agent_id) == "claude-code" {
+            return project_modes_from_config(
+                agent_id,
+                &[super::probe::claude_modes()],
+                None,
+                false,
+                start_mode,
+                pi_permission_modes,
+            );
+        }
         return ProjectedSelection {
             choices: Vec::new(),
             value: None,

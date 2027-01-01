@@ -103,6 +103,47 @@ impl Launch {
             }
         };
         match harness {
+            "claude-code" => {
+                if proto != "anthropic" {
+                    return Err("unsupported_provider_protocol");
+                }
+                for name in [
+                    "CLAUDE_CODE_OAUTH_TOKEN",
+                    "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+                    "CLAUDE_CODE_USE_BEDROCK",
+                    "CLAUDE_CODE_USE_VERTEX",
+                    "CLAUDE_CODE_USE_FOUNDRY",
+                    "ANTHROPIC_CUSTOM_HEADERS",
+                    "ANTHROPIC_AUTH_TOKEN",
+                    "ANTHROPIC_API_KEY",
+                ] {
+                    cmd.env_remove(name);
+                }
+                let base = if self.conversion.is_some() {
+                    address.trim_end_matches("/v1")
+                } else {
+                    address
+                };
+                cmd.env("ANTHROPIC_BASE_URL", base)
+                    .env("ANTHROPIC_MODEL", model)
+                    .env(
+                        if auth == "bearer" {
+                            "ANTHROPIC_AUTH_TOKEN"
+                        } else {
+                            "ANTHROPIC_API_KEY"
+                        },
+                        key,
+                    );
+                if !headers.is_empty() {
+                    let lines = headers
+                        .iter()
+                        .map(|(name, value)| {
+                            Ok(format!("{name}: {}", value.as_str().ok_or(RESTRICTED)?))
+                        })
+                        .collect::<ResultOf<Vec<_>>>()?;
+                    cmd.env("ANTHROPIC_CUSTOM_HEADERS", lines.join("\n"));
+                }
+            }
             "pi" => {
                 let api = match proto {
                     "chat" => "openai-completions",

@@ -2,18 +2,20 @@
 //!
 //! Reads existing profile settings (`manualMcp`, unsealed `marketServers`,
 //! `serverOrder`, and `marketplace.mcp`) as well as user-approved project-local
-//! MCP configs (`state/project-mcp.json`) for locally supported stdio and
+//! MCP configs (`state/project-mcp.json`) for stdio, SSE and
 //! streamable-HTTP MCP servers matching `src/agent-host/marketplace/servers.ts`
 //! and `src/agent-host/project-settings.ts`. Represents EXTERNAL configured
 //! entries only (Oinas builtin service/grants are handled separately by the
 //! caller). Fails closed with specific error codes before any side effects for
-//! sealed stores, credential-bearing specs, OAuth, SSE, router-managed features,
+//! sealed stores, inline credentials,
 //! tool-change holds, terminal takeovers, unapproved project MCP configs, or
 //! malformed configurations.
 
 mod project;
+pub mod router;
 #[cfg(test)]
 mod tests;
+mod upstream;
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -25,10 +27,10 @@ use crate::desktop::agents::catalog::{find_harness, harness_of, is_agent_id, is_
 use project::{
     ApprovedProjectServer, INVALID_MCP_CONFIG, INVALID_REQUEST, MAX_SETTINGS_BYTES,
     MCP_CREDENTIALS_REQUIRED, McpProjects, OPERATION_RESTRICTED, ProjectServerSpec,
-    UNSUPPORTED_AGENT, UNSUPPORTED_MCP_FEATURE, UNSUPPORTED_MCP_TRANSPORT,
-    has_active_terminal_takeover, is_symlink_or_reparse, load_held_tool_servers,
-    market_keys_exists, parse_mcp_projects, read_checked_json, resolve_project_mcp,
-    served_in_project, validate_profile_dir, validate_project_path,
+    UNSUPPORTED_AGENT, UNSUPPORTED_MCP_FEATURE, has_active_terminal_takeover,
+    is_symlink_or_reparse, load_held_tool_servers, market_keys_exists, parse_mcp_projects,
+    read_checked_json, resolve_project_mcp, served_in_project, validate_profile_dir,
+    validate_project_path,
 };
 
 const MAX_MARKET_SERVERS: usize = 200;
@@ -236,8 +238,15 @@ enum ServedAgents {
 
 #[derive(Clone, Debug)]
 enum McpValueEntry {
-    Literal { name: String, value: String },
-    Input { name: String, required: bool },
+    Literal {
+        name: String,
+        value: String,
+    },
+    Input {
+        name: String,
+        required: bool,
+        prefix: String,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -265,19 +274,16 @@ struct ConfiguredServer {
     agents: ServedAgents,
     on: bool,
     run_mode: Option<String>,
+    idle_minutes: Option<u64>,
+    start_seconds: Option<u64>,
     tools_off: Vec<String>,
     projects: Option<McpProjects>,
 }
 
 /// Resolves the explicit external MCP server launch plan for a native Rust `runtime::Turn`.
 ///
-/// Returns `Turn.mcp_servers` JSON entries for locally supported stdio and
-/// streamable-HTTP servers enabled for `(agent, project)`, including project-local
-/// MCP servers explicitly approved in `<profile>/state/project-mcp.json`. Never
-/// emits Oinas's builtin `kettu` server, never reads secrets or user home profiles,
-/// and fails closed with specific error codes before any side effects when credentials,
-/// OAuth, SSE, router filtering/sharing, tool-change holds, terminal takeovers, or
-/// unapproved project-declared MCP configs are encountered.
+/// Plans may describe host-managed routes. Only a resolved agent endpoint can
+/// leave the broker. OAuth credentials stay in the upstream transport.
 pub fn servers(
     profile: &Path,
     raw: &Value,
@@ -362,6 +368,7 @@ fn select_servers(
         active.push(server);
     }
 
+    let project_start = active.len();
     if let Some(required) = required {
         let mut ids = HashSet::new();
         for key in required {
@@ -395,14 +402,29 @@ fn select_servers(
     }
 
     let mut out = Vec::with_capacity(active.len());
-    for server in &active {
-        out.push(build_turn_entry(
+    for (index, server) in active.iter().enumerate() {
+        let entry = build_turn_entry(
+            profile,
             server,
             harness,
             has_market_keys,
             &held_servers,
             is_windows,
-        )?);
+        )?;
+        if let McpSpec::Http {
+            url,
+            has_oauth: true,
+            ..
+        } = &server.spec
+        {
+            match crate::desktop::market::oauth::require_grant(profile, &server.id, url) {
+                // The disconnected server stays visible as "needs-sign-in".
+                // Explicit workflow dependencies must never be omitted.
+                Err(MCP_CREDENTIALS_REQUIRED) if required.is_none() => continue,
+                other => other?,
+            }
+        }
+        out.push(router::plan(entry, server, index >= project_start));
     }
     Ok(out)
 }
@@ -455,6 +477,8 @@ fn append_approved_project_servers(
             agents: ServedAgents::All,
             on: true,
             run_mode: None,
+            idle_minutes: None,
+            start_seconds: None,
             tools_off: Vec::new(),
             projects: None,
         });
@@ -608,11 +632,8 @@ fn validate_agent(agent: &str) -> Result<&'static str, &'static str> {
 }
 
 fn harness_supports_native_mcp(harness: &str) -> bool {
-    // SDK/custom harnesses have no native Rust driver.
-    !matches!(
-        harness,
-        "claude-code" | "deepseek" | "zcode" | "external" | "fake-agent"
-    )
+    // These harnesses have no native Rust driver.
+    !matches!(harness, "deepseek" | "zcode" | "external" | "fake-agent")
 }
 
 fn load_effective_settings(
@@ -831,6 +852,17 @@ fn parse_market_server(
     let agents = parse_served_agents(obj.get("agents").ok_or(INVALID_MCP_CONFIG)?)?;
     let spec = parse_mcp_spec(obj.get("spec").ok_or(INVALID_MCP_CONFIG)?)?;
     let run_mode = parse_run_mode(obj.get("run"))?;
+    let option = |key: &str, range: std::ops::RangeInclusive<u64>| {
+        obj.get("run")
+            .and_then(|run| run.get(key))
+            .filter(|v| !v.is_null())
+            .map(|v| {
+                v.as_u64()
+                    .filter(|n| range.contains(n))
+                    .ok_or(INVALID_MCP_CONFIG)
+            })
+            .transpose()
+    };
     let tools_off = parse_tools_off(obj.get("toolsOff"))?;
     let projects = parse_mcp_projects(obj.get("projects"), is_windows)?;
 
@@ -842,6 +874,8 @@ fn parse_market_server(
         agents,
         on,
         run_mode,
+        idle_minutes: option("idleMinutes", 1..=1440)?,
+        start_seconds: option("startSeconds", 5..=600)?,
         tools_off,
         projects,
     }))
@@ -1037,9 +1071,19 @@ fn parse_mcp_values(raw: &Value, is_header: bool) -> Result<Vec<McpValueEntry>, 
                 .get("required")
                 .and_then(Value::as_bool)
                 .ok_or(INVALID_MCP_CONFIG)?;
+            let prefix = match obj.get("prefix").filter(|v| !v.is_null()) {
+                None => String::new(),
+                Some(Value::String(s))
+                    if s.len() <= MAX_SPEC_TEXT_CHARS && !s.chars().any(char::is_control) =>
+                {
+                    s.clone()
+                }
+                Some(_) => return Err(INVALID_MCP_CONFIG),
+            };
             out.push(McpValueEntry::Input {
                 name: name.to_owned(),
                 required,
+                prefix,
             });
             continue;
         }
@@ -1070,21 +1114,16 @@ fn matches_agent(agents: &ServedAgents, agent: &str) -> bool {
 }
 
 fn build_turn_entry(
+    profile: &Path,
     server: &ConfiguredServer,
     harness: &str,
     has_market_keys: bool,
     held_servers: &HashSet<String>,
     is_windows: bool,
 ) -> Result<Value, &'static str> {
-    if !server.tools_off.is_empty() {
-        return Err(UNSUPPORTED_MCP_FEATURE);
-    }
-    if matches!(server.run_mode.as_deref(), Some("folder" | "all")) {
-        return Err(UNSUPPORTED_MCP_FEATURE);
-    }
-
-    let is_by_agent_stdio =
-        matches!(server.spec, McpSpec::Stdio { .. }) && server.run_mode.as_deref() == Some("agent");
+    let is_by_agent_stdio = matches!(server.spec, McpSpec::Stdio { .. })
+        && server.run_mode.as_deref() == Some("agent")
+        && server.tools_off.is_empty();
     if !is_by_agent_stdio && held_servers.contains(&server.id) {
         return Err(OPERATION_RESTRICTED);
     }
@@ -1096,20 +1135,19 @@ fn build_turn_entry(
             headers,
             has_oauth,
         } => {
-            if *has_oauth {
-                return Err(UNSUPPORTED_MCP_FEATURE);
-            }
-            if transport != "streamable-http" {
-                return Err(UNSUPPORTED_MCP_TRANSPORT);
-            }
             validate_safe_http_url(url)?;
-            let resolved_headers = resolve_http_headers(headers, has_market_keys)?;
-            Ok(json!({
-                "type": "http",
+            let resolved_headers =
+                resolve_http_headers(Some((profile, &server.id)), headers, *has_oauth)?;
+            let mut entry = json!({
+                "type": if transport == "sse" { "sse" } else { "http" },
                 "name": server.name,
                 "url": url,
                 "headers": resolved_headers,
-            }))
+            });
+            if *has_oauth {
+                entry["oauth"] = json!(true);
+            }
+            Ok(entry)
         }
         McpSpec::Stdio {
             command,
@@ -1156,14 +1194,29 @@ fn build_turn_entry(
 }
 
 fn resolve_http_headers(
+    source: Option<(&Path, &str)>,
     headers: &[McpValueEntry],
-    has_market_keys: bool,
+    oauth: bool,
 ) -> Result<Vec<Value>, &'static str> {
     let mut out = Vec::with_capacity(headers.len());
     for entry in headers {
         match entry {
-            McpValueEntry::Input { required, .. } => {
-                if *required || has_market_keys {
+            McpValueEntry::Input {
+                name,
+                required,
+                prefix,
+            } => {
+                let lower = name.to_ascii_lowercase();
+                if FORBIDDEN_HTTP_HEADERS.contains(&lower.as_str())
+                    || (oauth && lower == "authorization")
+                {
+                    return Err(OPERATION_RESTRICTED);
+                }
+                let (profile, id) = source.ok_or(MCP_CREDENTIALS_REQUIRED)?;
+                if crate::desktop::market::mcp_header_input(profile, id, name)?.is_some() {
+                    // Placeholders only. The host re-reads the key at send time.
+                    out.push(json!({"name":name,"input":true,"prefix":prefix}));
+                } else if *required {
                     return Err(MCP_CREDENTIALS_REQUIRED);
                 }
             }
@@ -1192,6 +1245,24 @@ fn resolve_http_headers(
     Ok(out)
 }
 
+/// Accept the two common header shapes in pasted HTTP/SSE entries without
+/// importing secrets or environment substitutions into settings.json.
+pub(crate) fn import_http_headers(raw: Option<&Value>) -> Result<Vec<Value>, &'static str> {
+    let headers = match raw {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Array(entries)) => Value::Array(entries.clone()),
+        Some(Value::Object(entries)) => Value::Array(
+            entries
+                .iter()
+                .map(|(name, value)| json!({"name":name,"value":value}))
+                .collect(),
+        ),
+        _ => return Err(INVALID_MCP_CONFIG),
+    };
+    let entries = parse_mcp_values(&headers, true)?;
+    resolve_http_headers(None, &entries, false)
+}
+
 fn resolve_stdio_env(
     env: &[McpValueEntry],
     has_market_keys: bool,
@@ -1199,7 +1270,7 @@ fn resolve_stdio_env(
     let mut out = Vec::with_capacity(env.len());
     for entry in env {
         match entry {
-            McpValueEntry::Input { name, required } => {
+            McpValueEntry::Input { name, required, .. } => {
                 if is_dangerous_env_name(name) {
                     return Err(OPERATION_RESTRICTED);
                 }
@@ -1319,7 +1390,7 @@ fn has_cmd_metachar_or_space(text: &str) -> bool {
     })
 }
 
-fn validate_safe_http_url(raw: &str) -> Result<(), &'static str> {
+pub(crate) fn validate_safe_http_url(raw: &str) -> Result<(), &'static str> {
     if raw.is_empty()
         || raw.len() > MAX_URL_CHARS
         || raw

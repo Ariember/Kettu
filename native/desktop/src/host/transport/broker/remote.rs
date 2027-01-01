@@ -11,11 +11,15 @@ use kettu_host_core::desktop::ssh::{
 };
 use std::{collections::BTreeSet, sync::RwLock};
 mod checks;
+mod pairing;
 mod reports;
 pub(super) use checks::Check;
 pub(super) use reports::Report;
 
-pub(super) type Message = Box<HubEvent>;
+pub(super) enum Message {
+    Hub(Box<HubEvent>),
+    Paired(u64, ResultOf<Box<binding::pair::Pairing>>),
+}
 
 pub(super) async fn next(hosts: Option<&Hosts>) -> ResultOf<Message> {
     match hosts {
@@ -103,7 +107,7 @@ impl Link {
                                 | HubEvent::HostEvent { .. }
                                 | HubEvent::TerminalEvent { .. }
                                 | HubEvent::Resync { .. }
-                        ) && wake.send_blocking(Box::new(event)).is_err()
+                        ) && wake.send_blocking(Message::Hub(Box::new(event))).is_err()
                         {
                             break;
                         }
@@ -133,6 +137,7 @@ impl Drop for Link {
 }
 
 pub(super) struct Hosts {
+    pairing: pairing::Pairings,
     rd_watched: bool,
     ledger: Arc<workspace::dispatch::Ledger>,
     pub(super) checking: bool,
@@ -312,6 +317,7 @@ impl Hosts {
             .disconnected
             .retain(|id| links.iter().any(|link| link.row.id == *id));
         Ok(Self {
+            pairing: pairing::Pairings::new(path, ports),
             ledger,
             rd_watched: false,
             checking: false,
@@ -341,7 +347,8 @@ impl Hosts {
             rows.push(link.row.project(&snapshot)?);
         }
         let mut body = json!({
-            "selfDeviceId":self.device, "hosts":rows, "pairing":null,
+            "selfDeviceId":self.device, "hosts":rows, "pairing":self.pairing.ssh(),
+            "wslAdds":self.pairing.wsl(),
             "identity":{"plainTextKey":false,"keyFailed":false,"degraded":false},
             "relay":{"enabled":false,"state":"off","candidates":[]}
         });
@@ -360,6 +367,16 @@ impl Hosts {
     }
 
     pub fn changed(&mut self, event: Message, responses: &Sender<Event>) -> ResultOf<()> {
+        let event = match event {
+            Message::Hub(event) => event,
+            Message::Paired(id, result) => {
+                self.finish_pairing(id, result);
+                if let Some(body) = self.snapshot(false)? {
+                    services::notify(responses, "hosts", vec![body])?;
+                }
+                return Ok(());
+            }
+        };
         self.files.on_hub_event(&event);
         let outcome = self.workspaces.on_hub_event(&event);
         for error in &outcome.cleanup_errors {
@@ -396,7 +413,8 @@ impl Hosts {
     }
 
     pub fn active(&self) -> bool {
-        self.ledger.active()
+        self.pairing.active()
+            || self.ledger.active()
             || self.files.active()
             || self.workspaces.workspace_count() != 0
             || self
@@ -560,7 +578,7 @@ impl Local {
             if service == "remote" {
                 return Workspaces::new().handle_cold(data);
             }
-            let lookup = matches!(action, "list" | "refresh");
+            let lookup = matches!(action, "list" | "refresh" | "addSsh" | "addWsl");
             if !lookup && resume.hosts.is_none() {
                 if action == "hostFiles" {
                     return Err("operation_restricted");
@@ -589,7 +607,20 @@ fn owns(service: &str, action: &str) -> bool {
     match service {
         "hosts" => matches!(
             action,
-            "list" | "refresh" | "reconnect" | "disconnect" | "hostFiles" | "bindSshServer"
+            "list"
+                | "refresh"
+                | "reconnect"
+                | "disconnect"
+                | "hostFiles"
+                | "bindSshServer"
+                | "addSsh"
+                | "addWsl"
+                | "cancelPairing"
+                | "dismissPairing"
+                | "cancelWslAdd"
+                | "dismissWslAdd"
+                | "wakeWsl"
+                | "disconnectWsl"
         ),
         "tunnels" => matches!(action, "hostTunnels" | "tunnels"),
         "remote" => true,
@@ -605,8 +636,17 @@ fn validate(id: usize, service: &str, action: &str, data: &Value) -> ResultOf<()
         return Ok(());
     }
     let host = data["hostId"].as_str().unwrap_or_default();
-    if !matches!(action, "list" | "refresh")
-        && (host.trim().is_empty() || host.len() > 160 || host.chars().any(char::is_control))
+    if !matches!(
+        action,
+        "list"
+            | "refresh"
+            | "addSsh"
+            | "addWsl"
+            | "cancelPairing"
+            | "dismissPairing"
+            | "cancelWslAdd"
+            | "dismissWslAdd"
+    ) && (host.trim().is_empty() || host.len() > 160 || host.chars().any(char::is_control))
     {
         return Err("invalid_request");
     }
@@ -621,7 +661,16 @@ fn validate(id: usize, service: &str, action: &str, data: &Value) -> ResultOf<()
                 "confirmed",
             ][..],
             "disconnect" => &["action", "hostId", "expectedRevision", "confirmed"][..],
-            "reconnect" => &["action", "hostId"][..],
+            "reconnect" | "wakeWsl" | "disconnectWsl" => &["action", "hostId"][..],
+            "addSsh" => &[
+                "action",
+                "target",
+                "sshPort",
+                "identityFile",
+                "confirmedDeploy",
+            ][..],
+            "addWsl" => &["action", "distro", "startup"][..],
+            "cancelWslAdd" | "cancelPairing" => &["action", "pairId"][..],
             _ => &["action"][..],
         };
         if data
@@ -629,6 +678,9 @@ fn validate(id: usize, service: &str, action: &str, data: &Value) -> ResultOf<()
             .is_none_or(|obj| obj.keys().any(|key| !fields.contains(&key.as_str())))
         {
             return Err("unexpected_field");
+        }
+        if action == "addSsh" && data["confirmedDeploy"] != true {
+            return Err("invalid_request");
         }
         if action == "bindSshServer"
             && (!data
@@ -713,7 +765,31 @@ impl Hosts {
             }
             return hosts.link(host)?.tunnels.handle(id, data);
         }
-        if action == "disconnect" {
+        if matches!(
+            action,
+            "addSsh"
+                | "addWsl"
+                | "cancelPairing"
+                | "dismissPairing"
+                | "cancelWslAdd"
+                | "dismissWslAdd"
+        ) {
+            hosts.pairing.request(action, data, &hosts.wake)?;
+        } else if matches!(action, "wakeWsl" | "disconnectWsl") {
+            let wake = hosts.wake.clone();
+            let link = hosts.link(host)?;
+            if link.row.is_ssh {
+                return Err("operation_restricted");
+            }
+            if action == "wakeWsl" {
+                link.start(&wake)?;
+                hosts.state.disconnected.remove(host);
+            } else {
+                link.tunnels.close_host(host);
+                link.hub.disconnect();
+                hosts.state.disconnected.insert(host.to_owned());
+            }
+        } else if action == "disconnect" {
             if data["expectedRevision"].as_u64() != Some(hosts.state.revision) {
                 return Err("conflict");
             }

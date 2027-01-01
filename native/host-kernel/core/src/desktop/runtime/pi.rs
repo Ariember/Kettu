@@ -29,6 +29,14 @@ use super::{Channel, DriverResult, Event, Input, Outcome, Turn};
 use serde_json::Value;
 use std::time::{Duration, Instant};
 
+pub(super) fn prompt_with_media(turn: &Turn) -> DriverResult<(String, Vec<Value>)> {
+    if turn.images.len() > preflight::MAX_IMAGES || turn.files.len() > preflight::MAX_FILES {
+        return Err("attachment_too_large");
+    }
+    let payload = build_prompt_payload(turn)?;
+    Ok((payload.message, payload.images))
+}
+
 pub(super) fn supports(turn: &Turn) -> bool {
     preflight::supports(turn)
 }

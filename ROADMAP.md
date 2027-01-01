@@ -48,7 +48,13 @@ The [GPUI desktop](./native/desktop/README.md) is developed and released directl
 
 #### Desktop integration with [upstream 0519d4c9b](https://github.com/KettuAI/Kettu/commit/0519d4c9b)
 
-Updated 2026-12-25. Desktop builds and checks target Windows (`win32-x64` / `win32-arm64`), while keeping iOS device, WSL and SSH remote support.
+Updated 2027-01-01. Desktop builds and checks target Windows (`win32-x64` / `win32-arm64`), while keeping iOS device, WSL and SSH remote support.
+
+**P0 native host migration**
+
+- Claude Code runs through the linked Rust SDK and the user's CLI. DeepSeek Harness and ZCode have no native SDK support yet.
+- New SSH and WSL connections use the [Rust workspace daemon](./native/desktop/README.md#rust-workspace-daemon). Existing host identities remain pinned.
+- The broker handles MCP OAuth, SSE and Streamable HTTP. Command servers can share an instance within a session, a folder or the profile.
 
 The host includes session reminders, project folder changes, bot groups, workflow questions, per-request speed measurements, Bot-owned skills/MCP, external bot accounts, daily model maker-facts, global sidebar pins, quiet sub-session notifications, and the expanded Git/Diff host operations (partial commits, amend, cherry-pick/revert with sequencer recovery, PR discussions, single-change revert/undo, graph search filtering, and mutual worktree link verification). The Windows client uses the native worktree, usage, search and ZIP64 implementations.
 

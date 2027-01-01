@@ -37,6 +37,7 @@ use super::*;
 use kettu_host_core::desktop::{
     account, agents, background, catalog, files, history,
     management::{Management, prepared},
+    market::oauth as mcp_oauth,
     profile::{BrokerLock, ProfileLock, resolve_profile},
     schedules,
     search::Search,
@@ -244,6 +245,8 @@ struct Local {
     hosting: kettu_host_core::desktop::hosting::Hosting,
     direct: Option<Direct>,
     listener_status: Option<kettu_host_core::desktop::market::MarketListenerStatus>,
+    mcp_login: mcp_oauth::Manager,
+    mcp_workers: usize,
     ssh: Ssh,
     ssh_check: Option<remote::Check>,
     hosts: Option<remote::Hosts>,
@@ -338,6 +341,8 @@ impl Local {
             hosting,
             direct,
             listener_status: None,
+            mcp_login: Default::default(),
+            mcp_workers: 0,
             ssh: Ssh::default(),
             ssh_check: None,
             hosts: None,
@@ -433,6 +438,14 @@ impl Local {
                     return Ok(vec![]);
                 }
                 let started = match *service {
+                    "market"
+                        if data["action"].as_str().is_some_and(|a| {
+                            mcp_oauth::needs_worker(a)
+                                || kettu_host_core::desktop::market::is_mcp_check(a)
+                        }) =>
+                    {
+                        Some(self.start_mcp_worker(path, id, *token, data, resume.bound(id)))
+                    }
                     "migration" if data["action"] == "migration.scan" => {
                         Some(self.start_scan(path, id, *token, data, inbox.responses))
                     }
@@ -643,6 +656,8 @@ enum Next {
     Turn(u64),
     QueueExpiry(usize, String),
     Preview(linkpreview::Completion),
+    McpLogin(Box<mcp_oauth::Progress>),
+    McpWorker(usize, u32, Box<ResultOf<services::McpCompletion>>),
     Scan(usize, u32, ResultOf<Value>),
     Tool(tools::Call),
     Cli(listeners::cli::Call),
@@ -904,7 +919,9 @@ fn serve_profile(
                         services.direct.as_ref().map_or(0, Direct::bound_port),
                     ]
                     .into_iter()
-                    .chain(services.turns.tool_ports()),
+                    .chain(services.turns.tool_ports())
+                    .chain(services.turns.routed_ports())
+                    .chain(services.cli.routed_ports()),
                 );
                 if publish_agents {
                     let response = services.agents.clone().ok_or("agent_unavailable")?;
@@ -1057,6 +1074,16 @@ fn serve_profile(
                         }
                         Next::Preview(done) => {
                             services.finish_preview(done, &resume, responses)?;
+                            continue;
+                        }
+                        Next::McpLogin(progress) => {
+                            let events =
+                                services.mcp_login.progress(path, &services.raw, *progress);
+                            services::notify(responses, "market", events)?;
+                            continue;
+                        }
+                        Next::McpWorker(id, token, result) => {
+                            services.finish_mcp_worker(path, id, token, *result, responses)?;
                             continue;
                         }
                         Next::QueueExpiry(id, handle) => {
