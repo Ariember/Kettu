@@ -11,13 +11,31 @@ const secret = (s: unknown): s is string => typeof s === 'string' && /^[A-Za-z0-
 export interface DirectResume {
   port: number
   connections: { port: number; nonce: string; peer: string; local: string }[]
+  sharing?: { revision: number; sha256: string }
 }
 
 export function validateDirect(value: DirectResume): void {
-  if (!value || !port(value.port) || value.port < 1024 ||
-      !Array.isArray(value.connections) || value.connections.length > 64 ||
-      value.connections.some((entry) => !entry || !port(entry.port) || !secret(entry.nonce)
-        || !isIP(entry.peer) || !isIP(entry.local))) {
+  if (
+    !value ||
+    !port(value.port) ||
+    value.port < 1024 ||
+    (value.sharing !== undefined &&
+      (!value.sharing ||
+        !Number.isSafeInteger(value.sharing.revision) ||
+        value.sharing.revision <= 0 ||
+        typeof value.sharing.sha256 !== 'string' ||
+        !/^[a-f0-9]{64}$/.test(value.sharing.sha256))) ||
+    !Array.isArray(value.connections) ||
+    value.connections.length > 64 ||
+    value.connections.some(
+      (entry) =>
+        !entry ||
+        !port(entry.port) ||
+        !secret(entry.nonce) ||
+        !isIP(entry.peer) ||
+        !isIP(entry.local),
+    )
+  ) {
     throw new Error('Invalid desktop remote handoff')
   }
 }
@@ -28,7 +46,9 @@ export function acceptDirect(
 ): void {
   validateDirect(state)
   for (const entry of state.connections) {
-    rendezvous(entry.port, entry.nonce, (socket) => accept(socket, entry.peer, entry.local, state.port))
+    rendezvous(entry.port, entry.nonce, (socket) =>
+      accept(socket, entry.peer, entry.local, state.port),
+    )
   }
 }
 

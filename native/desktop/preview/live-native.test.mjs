@@ -1283,6 +1283,26 @@ export async function verifyLiveNative(deps) {
         { signedManifest: winManifest },
       )
       const failBridge = createMockBridge({ version: '1.0.0', failStop: true })
+      // A broker confirmation is scoped to the exact verified component and router.
+      const resumed = new LiveNative(profile, createFakeSettings(deps), {
+        platform: 'win32',
+        arch: 'x64',
+        keys: [trustedKey],
+        bridge: createMockBridge({ version: '1.0.0' }).bridge,
+        writeLog: () => {},
+      })
+      const detach = resumed.attach(new DataLaneRouter())
+      resumed.resumeSharing(8, sha256Hex(Buffer.from('different component')))
+      await assert.rejects(() => resumed.start(8), { name: 'PreviewError', code: 'conflict' })
+      await assert.rejects(() => resumed.start(8), { name: 'PreviewError', code: 'conflict' })
+      assert.equal((await resumed.status()).enabled, false)
+      resumed.resumeSharing(12, sha256Hex(winBytes))
+      await assert.rejects(() => resumed.start(11), { name: 'PreviewError', code: 'conflict' })
+      assert.equal((await resumed.start(12)).state, 'ready')
+      detach()
+      assert.equal((await resumed.status()).enabled, false)
+      await resumed.close()
+
       const native = new LiveNative(profile, createFakeSettings(deps), {
         platform: 'win32',
         arch: 'x64',

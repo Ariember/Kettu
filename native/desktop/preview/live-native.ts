@@ -684,6 +684,7 @@ export class LiveNative {
   private teardownQueue: Promise<void> = Promise.resolve()
 
   private revision = 0
+  private resumedSharing?: { revision: number; sha256: string; attachment: number }
   private lastBody: SnapshotBody | null = null
   private suppressEmit = false
   private readonly subscribers = new Set<(snapshot: WireSharingSnapshot) => void>()
@@ -2644,6 +2645,15 @@ export class LiveNative {
     if (emit) this.emitIfChanged()
   }
 
+  // Private broker handoff only. No helper or data stream may start until the
+  // original confirmed request is replayed on this exact listening router.
+  resumeSharing(revision: number, sha256: string): void {
+    if (this.closed || !this.attachedRouter || this.sharingEnabled || this.revision > revision)
+      return
+    this.revision = revision
+    this.resumedSharing = { revision, sha256, attachment: this.attachmentToken }
+  }
+
   /** Read-only status inspection: strictly zero network requests and zero helper startup. */
   async status(): Promise<WireSharingSnapshot> {
     if (this.closed) throw new PreviewError('operation_restricted')
@@ -3403,8 +3413,23 @@ export class LiveNative {
       return this.commitSnapshot(true)!
     }
 
+    const resumed = this.resumedSharing
     await this.refreshInstalledStateFromDisk()
     if (this.closed) throw new PreviewError('operation_restricted')
+    if (this.attachedRouter !== router || revision !== this.revision) {
+      throw new PreviewError('conflict')
+    }
+    if (
+      resumed?.revision === revision &&
+      (resumed.attachment !== this.attachmentToken ||
+        resumed.sha256 !== this.verifiedRemoteDesktop?.sha256)
+    ) {
+      this.phase = 'failed'
+      this.failureReason = 'verification_failed'
+      this.emitIfChanged()
+      throw new PreviewError('conflict')
+    }
+    this.resumedSharing = undefined
     if (!this.verifiedRemoteDesktop) {
       this.phase = 'failed'
       this.failureReason = this.diskReason ?? 'not_installed'

@@ -424,6 +424,9 @@ export class LiveServices {
         }
         if (instance instanceof HostingService) {
           await instance.resume(direct?.port)
+          if (direct?.sharing && !this.closing) {
+            runtime.native?.resumeSharing(direct.sharing.revision, direct.sharing.sha256)
+          }
           if (direct && !this.closing)
             acceptDirect(direct, instance.acceptDesktopSocket.bind(instance))
         }
@@ -431,8 +434,10 @@ export class LiveServices {
       .catch(() => undefined)
       .finally(() => {
         if (this.pending.get(key) === task) this.pending.delete(key)
+        if (this.pending.get('sharing') === task) this.pending.delete('sharing')
       })
     this.pending.set(key, task)
+    if (direct?.sharing) this.pending.set('sharing', task)
   }
 
   private syncStore<T extends 'settings' | 'hosting'>(
