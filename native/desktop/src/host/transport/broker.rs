@@ -928,6 +928,7 @@ fn serve_profile(
                 services.poll_providers(path, responses)?;
                 services.poll_board(path, &resume, responses)?;
                 services.poll_insights(path, &resume, responses)?;
+                services.poll_hosting(path, responses)?;
                 if services
                     .board_live
                     .next_deadline_ms()

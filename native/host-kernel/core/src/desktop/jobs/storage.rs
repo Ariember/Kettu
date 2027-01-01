@@ -686,17 +686,11 @@ pub(crate) struct SessionRecord {
     pub(crate) id: String,
     pub(crate) agent_id: String,
     pub(crate) title: Option<String>,
-    pub(crate) parent_id: Option<String>,
-    pub(crate) origin: Option<String>,
     pub(crate) updated_at: i64,
     pub(crate) archived_at: Option<i64>,
-    pub(crate) unread: bool,
-    pub(crate) manual_unread: bool,
     pub(crate) task_id: Option<String>,
     pub(crate) step_id: Option<String>,
     pub(crate) round_id: Option<String>,
-    pub(crate) bot_id: Option<String>,
-    pub(crate) routine_id: Option<String>,
     pub(crate) last_turn_reason: Option<String>,
     pub(crate) last_turn_ended_at: Option<i64>,
     pub(crate) pull_requests: Vec<String>,
@@ -705,23 +699,6 @@ pub(crate) struct SessionRecord {
 impl SessionRecord {
     pub(crate) fn is_archived(&self) -> bool {
         self.archived_at.is_some()
-    }
-
-    pub(crate) fn is_subagent(&self) -> bool {
-        self.parent_id.is_some() || self.origin.as_deref() == Some("subagent")
-    }
-
-    pub(crate) fn sender_key(&self) -> (&'static str, &str) {
-        if let Some(routine_id) = self.routine_id.as_deref().filter(|s| !s.is_empty()) {
-            return ("routine", routine_id);
-        }
-        if let Some(task_id) = self.task_id.as_deref().filter(|s| !s.is_empty()) {
-            return ("task", task_id);
-        }
-        if let Some(bot_id) = self.bot_id.as_deref().filter(|s| !s.is_empty()) {
-            return ("bot", bot_id);
-        }
-        ("session", self.id.as_str())
     }
 }
 
@@ -795,27 +772,12 @@ impl SessionsSnapshot {
                 continue;
             };
             let title = rec.get("title").and_then(Value::as_str).map(str::to_owned);
-            let parent_id = rec
-                .get("parentId")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-            let origin = rec
-                .get("origin")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
             let updated_at = rec
                 .get("updatedAt")
                 .and_then(json_safe_non_neg_i64)
                 .or_else(|| rec.get("createdAt").and_then(json_safe_non_neg_i64))
                 .unwrap_or(0);
             let archived_at = rec.get("archivedAt").and_then(json_safe_non_neg_i64);
-            let unread = rec.get("unread").and_then(Value::as_bool).unwrap_or(false);
-            let manual_unread = rec
-                .get("manualUnread")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
             let task_obj = rec.get("task").and_then(Value::as_object);
             let task_id = task_obj
                 .and_then(|t| t.get("taskId"))
@@ -832,32 +794,6 @@ impl SessionsSnapshot {
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
-            let bot_id = rec
-                .get("botId")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .or_else(|| {
-                    rec.get("bot")
-                        .and_then(Value::as_object)
-                        .and_then(|b| b.get("botId"))
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned)
-                });
-            let routine_id = rec
-                .get("routineId")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .or_else(|| {
-                    rec.get("routine")
-                        .and_then(Value::as_object)
-                        .and_then(|r| r.get("routineId"))
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned)
-                });
             let last_turn = rec.get("lastTurn").and_then(Value::as_object);
             let last_turn_reason = last_turn
                 .and_then(|t| t.get("reason"))
@@ -885,17 +821,11 @@ impl SessionsSnapshot {
                     id: id.to_owned(),
                     agent_id: agent_id.to_owned(),
                     title,
-                    parent_id,
-                    origin,
                     updated_at,
                     archived_at,
-                    unread,
-                    manual_unread,
                     task_id,
                     step_id,
                     round_id,
-                    bot_id,
-                    routine_id,
                     last_turn_reason,
                     last_turn_ended_at,
                     pull_requests,

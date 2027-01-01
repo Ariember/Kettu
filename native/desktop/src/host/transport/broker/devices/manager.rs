@@ -1737,6 +1737,7 @@ impl DeviceManager {
         matched_raw_ids
     }
 
+    #[cfg(test)]
     pub(super) fn sync_context(
         &self,
         profile: &Path,
@@ -3955,6 +3956,7 @@ impl DeviceManager {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn emit_agent_act(&self, raw_id: &str, at: Option<(f64, f64)>) {
         let (tx, events) = {
             let Ok(core) = self.inner.lock() else {

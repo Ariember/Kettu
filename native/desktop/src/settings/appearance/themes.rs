@@ -50,10 +50,6 @@ pub(crate) fn protected<R>(build: impl FnOnce() -> R) -> R {
     build()
 }
 
-pub(crate) fn always_protected<R>(build: impl FnOnce() -> R) -> R {
-    build()
-}
-
 pub(crate) fn secure_dialog(build: impl FnOnce() -> Option<Div>) -> Option<Div> {
     build()
 }

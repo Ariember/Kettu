@@ -91,16 +91,6 @@ pub struct Peer {
 }
 
 impl Peer {
-    /// Returns the peer's client kind (`ios`, `android`, `web`, `desktop`, ...).
-    pub fn kind(&self) -> &str {
-        &self.kind
-    }
-
-    /// Returns the peer's human-readable platform string.
-    pub fn platform(&self) -> &str {
-        &self.platform
-    }
-
     /// Returns the negotiated remote channel protocol version.
     pub const fn protocol(&self) -> u32 {
         self.protocol
@@ -112,6 +102,7 @@ impl Peer {
     }
 
     /// Returns validated capability feature flags advertised in `hello.features`.
+    #[cfg(test)]
     pub fn features(&self) -> &[String] {
         &self.features
     }
@@ -224,6 +215,7 @@ impl Pairing {
     }
 
     /// Returns the host's 32-byte X25519 static public key.
+    #[cfg(test)]
     pub fn public_key(&self) -> [u8; 32] {
         *self.inner.static_key.public_key()
     }

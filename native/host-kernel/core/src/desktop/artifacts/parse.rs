@@ -165,7 +165,6 @@ pub(crate) enum ParsedRequest {
     CanvasOps {
         id: String,
         ops: Vec<Value>,
-        client: String,
         client_seq: i64,
     },
     CanvasConvert {
@@ -174,7 +173,6 @@ pub(crate) enum ParsedRequest {
     Runtime {
         artifact_id: String,
         message: Value,
-        stream: Option<String>,
     },
     WriteContent {
         id: String,
@@ -1440,7 +1438,6 @@ pub(crate) fn parse_request(
             Ok(ParsedRequest::CanvasOps {
                 id,
                 ops: ops.clone(),
-                client: client.to_owned(),
                 client_seq,
             })
         }
@@ -1457,20 +1454,18 @@ pub(crate) fn parse_request(
             if !validate_runtime_message(Some(message)) {
                 return Err("invalid_request");
             }
-            let stream = match obj.get("stream") {
-                None => None,
-                Some(raw_stream) => {
-                    let s = raw_stream.as_str().ok_or("invalid_request")?;
-                    if s.is_empty() || utf16_len(s) > MAX_ID_CHARS || has_control_chars(s) {
-                        return Err("invalid_request");
-                    }
-                    Some(s.to_owned())
+            if let Some(raw_stream) = obj.get("stream") {
+                let stream = raw_stream.as_str().ok_or("invalid_request")?;
+                if stream.is_empty()
+                    || utf16_len(stream) > MAX_ID_CHARS
+                    || has_control_chars(stream)
+                {
+                    return Err("invalid_request");
                 }
-            };
+            }
             Ok(ParsedRequest::Runtime {
                 artifact_id,
                 message: message.clone(),
-                stream,
             })
         }
         "writeContent" => {

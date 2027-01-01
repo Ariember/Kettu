@@ -268,7 +268,7 @@ fn read_exact_checked(input: &mut impl BufRead, buf: &mut [u8]) -> Result<(), &'
     })
 }
 
-fn read_binary_frame(input: &mut impl BufRead, meta_buf: &mut Vec<u8>) -> Event {
+fn read_binary_frame(input: &mut impl BufRead, buf: &mut Vec<u8>) -> Event {
     let mut header = [0u8; BINARY_HEADER_LEN];
     read_exact_checked(input, &mut header)?;
     if header[..3] != BINARY_MAGIC {
@@ -285,26 +285,35 @@ fn read_binary_frame(input: &mut impl BufRead, meta_buf: &mut Vec<u8>) -> Event 
     {
         return Err("Incomplete or oversized agent host frame");
     }
-    meta_buf.clear();
-    meta_buf.resize(meta_len, 0);
-    read_exact_checked(input, meta_buf)?;
-    let envelope: BinaryEnvelope =
-        serde_json::from_slice(meta_buf).map_err(|_| "Invalid agent host frame")?;
-    if envelope.v != VERSION {
+    buf.clear();
+    buf.resize(meta_len, 0);
+    read_exact_checked(input, buf)?;
+    let BinaryEnvelope {
+        v,
+        op,
+        id,
+        service,
+        token,
+        data: _data,
+    } = serde_json::from_slice(buf).map_err(|_| "Invalid agent host frame")?;
+    if v != VERSION {
         return Err("Incompatible agent host version");
     }
-    if envelope.op != "binary" || envelope.id != 0 || envelope.token != 0 {
+    if op != "binary" || id != 0 || token != 0 {
         return Err("Invalid agent host frame");
     }
-    let mut payload = vec![0u8; payload_len];
-    read_exact_checked(input, &mut payload)?;
+    // Drain legacy desktop frames without queuing their contents on the UI thread.
+    buf.resize(payload_len, 0);
+    read_exact_checked(input, buf)?;
     Ok(Response {
         v: VERSION,
         update: Update::ServiceBinary(services::BinaryFrame {
-            id: envelope.id,
-            service: envelope.service,
-            data: envelope.data,
-            payload,
+            id,
+            service,
+            #[cfg(test)]
+            data: _data,
+            #[cfg(test)]
+            payload: buf.clone(),
         }),
     })
 }

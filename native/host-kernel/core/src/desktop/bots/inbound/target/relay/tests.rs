@@ -15,8 +15,9 @@ fn binds_only_a_scoped_origin_and_checks_capabilities_and_pins() {
     assert_eq!(endpoints.len(), 2);
     assert_eq!(endpoints[0].id, "second");
     assert_eq!(endpoints[0].origin, "https://second.example.invalid");
-    assert!(pin::config(endpoints[0].pin.as_deref().unwrap()).is_some());
-    assert!(pin::config("wrong-length").is_none());
+    assert_eq!(endpoints[0].pin.as_deref(), Some(pin.as_str()));
+    assert!(pin::config(endpoints[0].pin.as_deref()).is_some());
+    assert!(pin::config(Some("wrong-length")).is_none());
     settings["hosting"]["webhookRelayId"] = json!("first");
     let scoped = ordered(&settings).unwrap();
     assert_eq!(scoped.len(), 1);

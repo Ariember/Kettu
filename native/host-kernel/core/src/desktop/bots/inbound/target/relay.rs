@@ -219,14 +219,14 @@ fn probe(endpoint: &Endpoint) -> ResultOf<bool> {
     if !probe_allowed(&url) {
         return Err("operation_restricted");
     }
-    let mut builder = reqwest::blocking::Client::builder()
+    let tls = pin::config(endpoint.pin.as_deref()).ok_or("operation_restricted")?;
+    let http = reqwest::blocking::Client::builder()
+        .use_preconfigured_tls(tls)
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
-        .timeout(Duration::from_secs(3));
-    if let Some(pin) = &endpoint.pin {
-        builder = builder.use_preconfigured_tls(pin::config(pin).ok_or("operation_restricted")?);
-    }
-    let http = builder.build().map_err(|_| "webhook_probe_failed")?;
+        .timeout(Duration::from_secs(3))
+        .build()
+        .map_err(|_| "webhook_probe_failed")?;
     let response = http.get(url).send().map_err(|_| "webhook_probe_failed")?;
     if response.status() != reqwest::StatusCode::OK {
         return Err("webhook_probe_failed");

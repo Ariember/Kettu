@@ -293,7 +293,6 @@ pub(crate) enum ActivityBadgeTone {
     Green,
     Danger,
     Quiet,
-    Ring,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -687,13 +686,12 @@ fn render_corner_badge(badge: &ActivityBarBadge, t: Theme) -> AnyElement {
                 .into_any_element()
         }
         ActivityBarBadge::Dot { tone } => {
-            let (bg, inner_ring) = match tone {
-                ActivityBadgeTone::Blue => (t.c("shell-accent"), false),
-                ActivityBadgeTone::Fox => (t.c("attention-dot"), false),
-                ActivityBadgeTone::Green => (t.c("success"), false),
-                ActivityBadgeTone::Danger => (t.c("danger"), false),
-                ActivityBadgeTone::Quiet => (t.c("shell-muted"), false),
-                ActivityBadgeTone::Ring => (t.c("bg-sidebar"), true),
+            let bg = match tone {
+                ActivityBadgeTone::Blue => t.c("shell-accent"),
+                ActivityBadgeTone::Fox => t.c("attention-dot"),
+                ActivityBadgeTone::Green => t.c("success"),
+                ActivityBadgeTone::Danger => t.c("danger"),
+                ActivityBadgeTone::Quiet => t.c("shell-muted"),
             };
             let inset = px(activity_button_size(t) * 0.5 - 12.);
             div()
@@ -704,9 +702,6 @@ fn render_corner_badge(badge: &ActivityBarBadge, t: Theme) -> AnyElement {
                 .rounded_full()
                 .bg(bg)
                 .shadow(vec![ring])
-                .when(inner_ring, |d| {
-                    d.border(px(1.6)).border_color(t.c("success"))
-                })
                 .into_any_element()
         }
     }

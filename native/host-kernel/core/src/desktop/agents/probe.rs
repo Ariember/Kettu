@@ -534,7 +534,7 @@ pub(super) fn refresh_with_env(
         }
     };
 
-    resolve_live_agent_with_providers(
+    resolve_live_agent(
         agent,
         &display_name,
         cached_opts,
@@ -942,32 +942,7 @@ fn merge_provider_models(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn resolve_live_agent(
-    agent_id: &str,
-    name: &str,
-    cached_opts: Option<&CachedAgentOptions>,
-    custom_models: &[String],
-    start_mode: Option<&str>,
-    pi_permission_modes: bool,
-    project_key: Option<&str>,
-    outcome: ProbeOutcome,
-) -> Result<Value, &'static str> {
-    resolve_live_agent_with_providers(
-        agent_id,
-        name,
-        cached_opts,
-        custom_models,
-        start_mode,
-        pi_permission_modes,
-        project_key,
-        outcome,
-        None,
-        false,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn resolve_live_agent_with_providers(
+fn resolve_live_agent(
     agent_id: &str,
     name: &str,
     cached_opts: Option<&CachedAgentOptions>,

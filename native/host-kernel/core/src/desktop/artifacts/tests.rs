@@ -4082,6 +4082,27 @@ fn open_frame_serves_static_and_safe_interactive_html_and_delegates_browser() {
 }
 
 #[test]
+fn validates_canvas_client_and_runtime_stream_before_dispatch() {
+    let mut canvas = json!({
+        "action": "canvasOps", "id": CANVAS_ID, "ops": [{}], "clientSeq": 1, "client": "local"
+    });
+    let mut runtime = json!({
+        "action": "runtime", "artifactId": WEB_ID, "stream": "local",
+        "message": {"v": 1, "id": "a", "kind": "cancel"}
+    });
+    for (request, key) in [(&mut canvas, "client"), (&mut runtime, "stream")] {
+        assert!(super::parse::parse_request(request, &[]).is_ok());
+        for invalid in [json!(null), json!(""), json!("bad\nkey"), json!(42)] {
+            request[key] = invalid;
+            assert_eq!(
+                super::parse::parse_request(request, &[]).unwrap_err(),
+                "invalid_request"
+            );
+        }
+    }
+}
+
+#[test]
 fn native_canvas_convert_ops_capture_runtime_consent_and_custom_scratch_import() {
     let dir = tempdir().unwrap();
     let profile = dir.path().join("profile");

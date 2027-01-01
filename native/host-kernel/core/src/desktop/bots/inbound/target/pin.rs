@@ -68,13 +68,18 @@ impl ServerCertVerifier for Pinned {
     }
 }
 
-pub(crate) fn config(pin: &str) -> Option<ClientConfig> {
-    let expected = URL_SAFE_NO_PAD.decode(pin).ok()?.try_into().ok()?;
+pub(crate) fn config(pin: Option<&str>) -> Option<ClientConfig> {
+    // Reqwest also enables ring. Select the provider explicitly even without a pin.
     let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let builder =
-        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .ok()?;
+    let builder = ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .ok()?;
+    let Some(pin) = pin else {
+        return Some(builder.with_root_certificates(roots).with_no_client_auth());
+    };
+    let expected = URL_SAFE_NO_PAD.decode(pin).ok()?.try_into().ok()?;
     let verifier = WebPkiServerVerifier::builder_with_provider(
         Arc::new(roots),
         builder.crypto_provider().clone(),

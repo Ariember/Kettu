@@ -890,6 +890,7 @@ pub(super) fn run(
     )
 }
 
+#[cfg(all(test, windows))]
 pub(super) fn connected(
     exe: Adb<'_>,
     name: &str,

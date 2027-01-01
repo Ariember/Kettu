@@ -316,7 +316,6 @@ pub(crate) struct WireNativeExtSettings {
 pub(crate) struct NativeExtOverview {
     pub(crate) local_available: bool,
     pub(crate) host_name: String,
-    pub(crate) platform: String,
     pub(crate) native_plugins: Vec<WireNativePlugin>,
     pub(crate) native_plugins_error: Option<String>,
     pub(crate) settings: Option<WireNativeExtSettings>,
@@ -330,8 +329,8 @@ struct OverviewPayload {
     local_available: bool,
     #[serde(default)]
     host_name: String,
-    #[serde(default)]
-    platform: String,
+    #[serde(default, rename = "platform")]
+    _platform: String,
     #[serde(default)]
     native_plugins: Vec<RawWireNativePlugin>,
     #[serde(default)]
@@ -470,20 +469,6 @@ impl State {
             .unwrap_or("This computer")
     }
 
-    pub(super) fn platform(&self) -> &str {
-        self.overview
-            .as_ref()
-            .map(|ov| ov.platform.as_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or(if cfg!(target_os = "macos") {
-                "darwin"
-            } else if cfg!(target_os = "windows") {
-                "win32"
-            } else {
-                "linux"
-            })
-    }
-
     pub(super) fn local_available(&self) -> bool {
         self.overview.as_ref().is_some_and(|ov| ov.local_available)
     }
@@ -585,7 +570,6 @@ impl State {
                             self.overview = Some(NativeExtOverview {
                                 local_available: payload.local_available,
                                 host_name: payload.host_name,
-                                platform: payload.platform,
                                 native_plugins: plugins,
                                 native_plugins_error: payload.native_plugins_error,
                                 settings: payload.settings,
@@ -1564,7 +1548,6 @@ mod tests {
         state.overview = Some(NativeExtOverview {
             local_available: true,
             host_name: "Dev Box".to_owned(),
-            platform: "win32".to_owned(),
             native_plugins: vec![],
             native_plugins_error: None,
             settings: None,
@@ -1688,7 +1671,6 @@ mod tests {
         state.overview = Some(NativeExtOverview {
             local_available: true,
             host_name: "Dev Box".to_owned(),
-            platform: "win32".to_owned(),
             native_plugins: vec![],
             native_plugins_error: None,
             settings: None,
@@ -1844,7 +1826,6 @@ mod tests {
             overview: Some(NativeExtOverview {
                 local_available: true,
                 host_name: "Studio Mac".to_owned(),
-                platform: "darwin".to_owned(),
                 native_plugins: Vec::new(),
                 native_plugins_error: None,
                 settings: None,

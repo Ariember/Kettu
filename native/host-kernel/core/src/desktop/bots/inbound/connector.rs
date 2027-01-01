@@ -1466,15 +1466,6 @@ fn validate_target_parts<F>(
 where
     F: Fn(&str) -> Option<String>,
 {
-    let tls = target
-        .tls_pin
-        .as_deref()
-        .map(|pin| {
-            super::target::pin::config(pin)
-                .map(Arc::new)
-                .ok_or(ConnectorError::UnsupportedTlsPin)
-        })
-        .transpose()?;
     if target.proxy.as_deref().is_some_and(|p| !p.is_empty()) {
         return Err(ConnectorError::UnsupportedProxy);
     }
@@ -1510,9 +1501,19 @@ where
         .to_owned();
     let is_loopback = is_literal_loopback_host(&host_str);
 
-    let ws_scheme = match parsed.scheme() {
-        "https" | "wss" => "wss",
-        "http" | "ws" if config.allow_insecure_loopback && is_loopback && tls.is_none() => "ws",
+    let pin = target.tls_pin.as_deref();
+    let (ws_scheme, tls) = match parsed.scheme() {
+        "https" | "wss" => {
+            let tls = super::target::pin::config(pin).ok_or(if pin.is_some() {
+                ConnectorError::UnsupportedTlsPin
+            } else {
+                ConnectorError::InvalidConfig
+            })?;
+            ("wss", Some(Arc::new(tls)))
+        }
+        "http" | "ws" if config.allow_insecure_loopback && is_loopback && pin.is_none() => {
+            ("ws", None)
+        }
         _ => return Err(ConnectorError::UnsupportedScheme),
     };
 

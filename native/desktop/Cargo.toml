@@ -64,11 +64,9 @@ sys-locale = "0.3"
 time = { version = "0.3.55", features = ["local-offset"] }
 tempfile = "3.27"
 url = "2.5"
-brotli = "7"
 resvg = { version = "0.49", default-features = false, features = ["text", "system-fonts"] }
 ttf-parser = "=0.25.1"
 unicode-script = "0.5"
-woff2-patched = "0.4"
 global-hotkey = "0.11.0"
 
 [[example]]

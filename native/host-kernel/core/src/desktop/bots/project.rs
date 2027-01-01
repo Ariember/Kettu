@@ -806,7 +806,6 @@ pub(crate) struct StoredBot {
     pub(crate) legacy_grants: bool,
     pub(crate) relocated_leaving: bool,
     pub(crate) has_enabled_channel: bool,
-    pub(crate) has_enabled_webhook: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -950,16 +949,12 @@ pub(crate) fn parse_stored_bot(
         }
     }
 
-    let mut has_enabled_webhook = false;
     let mut webhooks_meta = Vec::new();
     if let Some(hooks) = o.get("webhooks").and_then(Value::as_array) {
         for hook_val in hooks {
             let Some(h) = hook_val.as_object() else {
                 continue;
             };
-            if h.get("enabled").and_then(Value::as_bool) == Some(true) {
-                has_enabled_webhook = true;
-            }
             if let Some(hid) = h.get("id").and_then(Value::as_str)
                 && !hid.is_empty()
             {
@@ -1138,7 +1133,6 @@ pub(crate) fn parse_stored_bot(
         legacy_grants,
         relocated_leaving,
         has_enabled_channel,
-        has_enabled_webhook,
     })
 }
 

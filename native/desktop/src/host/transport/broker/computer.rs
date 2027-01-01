@@ -122,8 +122,10 @@ impl Default for Runtime {
     }
 }
 
+#[cfg(test)]
 pub(super) struct RemoteControl(Arc<Runtime>);
 
+#[cfg(test)]
 impl Drop for RemoteControl {
     fn drop(&mut self) {
         let mut inner = self.0.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -173,6 +175,7 @@ impl Owner {
 }
 
 impl Runtime {
+    #[cfg(test)]
     pub(super) fn remote_control(self: &Arc<Self>) -> ResultOf<RemoteControl> {
         let responses = {
             let mut inner = self.inner.lock().map_err(|_| "request_failed")?;
@@ -538,6 +541,7 @@ impl State {
         self.runtime.wake.notify_all();
     }
 
+    #[cfg(test)]
     pub(super) fn runtime(&self) -> Arc<Runtime> {
         Arc::clone(&self.runtime)
     }

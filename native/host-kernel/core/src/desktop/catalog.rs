@@ -1033,7 +1033,6 @@ struct ParsedProjectsFile {
 struct ProjectRecord {
     path: String,
     name: String,
-    custom_name: bool,
     is_used: bool,
     folders: Vec<String>,
     ignore_repositories: Vec<String>,
@@ -1338,7 +1337,6 @@ fn parse_projects_file(raw: &Value, is_windows: bool) -> Result<ParsedProjectsFi
         projects.push(ProjectRecord {
             path: path_str.to_owned(),
             name: name.to_owned(),
-            custom_name,
             is_used,
             folders,
             ignore_repositories,

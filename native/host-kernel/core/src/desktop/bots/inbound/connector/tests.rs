@@ -149,6 +149,8 @@ fn validation_enforces_wss_rejects_pins_proxies_and_redacts_secrets() {
         cfg.check_env_proxy = false;
         let built = validate_target(&target, &cfg).expect("valid official url");
         assert_eq!(built, expected);
+        let validated = validate_target_parts(&target, &cfg, |_| None).unwrap();
+        assert!(validated.tls.is_some());
     }
 
     // Default production config rejects plaintext ws/http even on literal loopback.

@@ -445,6 +445,32 @@ mod tests {
     }
 
     #[test]
+    fn broker_pushes_pairing_changes_without_another_status_request() {
+        use crate::host::transport::broker::{
+            integration::ask,
+            tests::{cold, finish, receive},
+        };
+        let (temp, port, mut raw) = profile();
+        raw["hosting"]["direct"]["addresses"] = json!([{"host":"127.0.0.1","port":port}]);
+        let path = resolve_profile(Some(temp.path()), false).unwrap();
+        let lock = ProfileLock::acquire(&path).unwrap();
+        std::fs::write(path.join("settings.json"), raw.to_string()).unwrap();
+        lock.release().unwrap();
+        let connection = cold(temp.path());
+        let invite = ask(&connection, "hosting", 3, json!({"action":"invite"}), false).unwrap();
+        assert_eq!(invite["pairing"]["state"], "waiting");
+        let Update::Service(frame) = receive(&connection, 5) else {
+            panic!("expected hosting notification")
+        };
+        let (token, pushed) = frame.service_reply();
+        assert_eq!(token, 0);
+        let pushed = pushed.unwrap();
+        assert_eq!(pushed["pairing"], invite["pairing"]);
+        assert!(pushed["revision"].as_u64().unwrap() > invite["revision"].as_u64().unwrap());
+        finish(connection);
+    }
+
+    #[test]
     fn direct_status_tracks_a_scoped_listener_and_closes_with_the_broker() {
         use crate::host::transport::broker::{
             integration::ask,

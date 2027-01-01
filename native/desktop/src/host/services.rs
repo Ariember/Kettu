@@ -77,7 +77,9 @@ pub(super) enum BinaryService {
 pub(super) struct BinaryFrame {
     pub(super) id: usize,
     pub(super) service: BinaryService,
+    #[cfg(test)]
     pub(super) data: Value,
+    #[cfg(test)]
     pub(super) payload: Vec<u8>,
 }
 
@@ -251,12 +253,7 @@ impl Workbench {
         if self.live.is_none() || !self.host.as_ref().is_some_and(|h| h.ready) {
             return Err("unsupported_version");
         }
-        let BinaryFrame {
-            id,
-            service,
-            data: _,
-            payload: _,
-        } = frame;
+        let BinaryFrame { id, service, .. } = frame;
         if id >= self.sessions.len() {
             return Err("invalid_session_id");
         }

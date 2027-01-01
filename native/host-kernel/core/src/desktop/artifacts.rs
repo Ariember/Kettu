@@ -1068,7 +1068,6 @@ fn dispatch(
         ParsedRequest::CanvasOps {
             id,
             ops,
-            client: _,
             client_seq,
         } => {
             let mut conn = open_write_checked(profile, &ctx.legacy_owners)?;
@@ -1334,7 +1333,6 @@ fn dispatch(
         ParsedRequest::Runtime {
             artifact_id,
             message,
-            stream: _,
         } => {
             let Some(conn) = db::open_read(profile)? else {
                 return Err("not_found");
