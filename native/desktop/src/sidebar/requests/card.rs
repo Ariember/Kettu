@@ -450,7 +450,6 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         self.close_sidebar_popups(cx);
-        self.hide_archives();
         match destination {
             Destination::Session(index) => self.open_session(*index, window, cx),
             Destination::Task(id) => self.open_live_tasks(Some(id.clone()), window, cx),

@@ -44,11 +44,11 @@ impl Workbench {
             ToolbarItem::Pin => self.toggle_pin(window, cx),
             ToolbarItem::Search => self.search(window, cx),
             ToolbarItem::Activity => {
-                let open = self.sidebar.activity_view
-                    && !self.live.as_ref().is_some_and(|live| live.archives.visible);
-                self.hide_archives();
-                self.sidebar.activity_view = !open;
-                if !open && (self.layout.collapsed || self.layout.narrow) && !self.layout.drawer {
+                self.sidebar.activity_view = !self.sidebar.activity_view;
+                if self.sidebar.activity_view
+                    && (self.layout.collapsed || self.layout.narrow)
+                    && !self.layout.drawer
+                {
                     self.toggle_sidebar(cx);
                 }
                 cx.notify();
@@ -78,10 +78,7 @@ impl Workbench {
     ) -> Stateful<Div> {
         let t = self.theme;
         let active = match item {
-            ToolbarItem::Activity => {
-                self.sidebar.activity_view
-                    && !self.live.as_ref().is_some_and(|live| live.archives.visible)
-            }
+            ToolbarItem::Activity => self.sidebar.activity_view,
             ToolbarItem::Pin => self.sidebar.window_pinned,
             ToolbarItem::Overview => self.page == Page::Overview,
             ToolbarItem::Terminal => {

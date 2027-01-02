@@ -25,7 +25,6 @@ enum Action {
     Sort(ProjectSortMode),
     Filter(StatusFilter),
     Clear,
-    Archives,
 }
 
 #[derive(Default)]
@@ -248,10 +247,6 @@ impl Workbench {
                 self.open_create_group_editor(None, window, cx);
             }
             Action::Import => self.open_migration_cli_sessions(None, false, window, cx),
-            Action::Archives => {
-                self.load_archives(0, cx);
-                self.load_live_projects_meta(cx);
-            }
         }
         cx.notify();
     }
@@ -307,8 +302,7 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> gpui::Anchored {
         let t = self.theme;
-        let local = self.live.is_some() && !self.is_remote_workspace();
-        let ready = local && self.services_ready();
+        let ready = !self.is_remote_workspace() && self.services_ready();
         let locate = self.page == Page::Chat
             && self
                 .sessions
@@ -492,15 +486,6 @@ impl Workbench {
                             Action::Clear,
                             "Cancel01Icon",
                             t.tr("Clear filter", "清除筛选"),
-                            true,
-                        ))
-                    })
-                    .when(local, |el| {
-                        el.child(menu_divider(t)).child(item(
-                            "projects-archives",
-                            Action::Archives,
-                            "Archive01Icon",
-                            t.tr("Archived sessions", "已归档会话"),
                             true,
                         ))
                     }),

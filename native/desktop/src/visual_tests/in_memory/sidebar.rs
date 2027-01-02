@@ -89,6 +89,115 @@ fn generated_title_updates_the_background_row_and_animates_once() {
     }
 }
 
+fn connect_archive_fixture(h: &mut Harness) -> async_channel::Receiver<super::host::CommandLine> {
+    use crate::host::{Host, Request};
+    use serde_json::json;
+
+    let (host, requests) = Host::fixture();
+    h.update(|app, window, cx| {
+        app.demo = false;
+        app.host = Some(host);
+        app.live = Some(Default::default());
+        app.settings.usage_local_scan = false;
+        app.fixture_update(
+            json!({"op":"catalog","projects":[],"sessions":[]}),
+            window,
+            cx,
+        );
+        let (id, token) = std::iter::from_fn(|| requests.try_recv().ok())
+            .find_map(|line| match line.request {
+                Request::Service {
+                    service: "settings",
+                    token,
+                    data,
+                } if data["action"] == "get" => Some((line.id, token)),
+                _ => None,
+            })
+            .expect("load settings");
+        let saved = crate::settings_live::capture(&app.settings);
+        app.receive_settings(id, token, Ok(saved), window, cx);
+        assert!(app.live_settings.loaded());
+        if app.layout.narrow && !app.layout.drawer {
+            app.toggle_sidebar(cx);
+        }
+    });
+    h.draw();
+    requests
+}
+
+fn assert_archive_settings(
+    h: &Harness,
+    requests: &async_channel::Receiver<super::host::CommandLine>,
+) {
+    use crate::{
+        host::Request,
+        settings::{SectionId, SubPage},
+    };
+
+    h.read(|app, _| {
+        assert_eq!(app.overlay, Some(Overlay::Settings));
+        assert_eq!(app.settings.section, SectionId::Storage);
+        assert_eq!(app.settings.subpage, Some(SubPage::ArchivedSessions));
+    });
+    let list = std::iter::from_fn(|| requests.try_recv().ok())
+        .find_map(|command| match command.request {
+            Request::Service {
+                service: "sessions",
+                data,
+                ..
+            } if data["action"] == "archives" && data["request"] == "list" => Some(data),
+            _ => None,
+        })
+        .expect("settings archive list");
+    assert!(list.get("projectHandle").is_none());
+}
+
+#[test]
+fn archived_sessions_open_from_storage_without_extra_sidebar_navigation() {
+    use crate::{Page, settings::SectionId};
+
+    for (zh, dark, width, height) in CASES {
+        let mut h = sidebar(zh, dark, width, height);
+        let list_top = h.read(|app, _| app.sidebar.scroll_handle.bounds().top());
+        let requests = connect_archive_fixture(&mut h);
+        h.read(|app, _| assert_eq!(app.sidebar.scroll_handle.bounds().top(), list_top));
+        projects_click(&mut h, "projects-more");
+        projects_click(&mut h, "projects-only");
+        assert!(bounds("projects-unread").is_ok());
+        assert!(bounds("projects-archives").is_err());
+        h.update(|app, window, cx| {
+            app.close_sidebar_popups(cx);
+            app.settings.open_section(SectionId::Storage);
+            app.navigate(Page::Settings, window, cx);
+            app.flash_setting("storage-sessions", cx);
+        });
+        h.draw();
+        projects_click(&mut h, "flashed-storage-sessions");
+        assert_archive_settings(&h, &requests);
+    }
+}
+
+#[test]
+fn archived_projects_link_opens_storage_without_a_project_filter() {
+    use crate::sidebar::projects::ArchivedProject;
+
+    let mut h = sidebar(true, false, 1280., 820.);
+    let requests = connect_archive_fixture(&mut h);
+    h.update(|app, _, cx| {
+        app.sidebar.projects.meta.archived_projects = vec![ArchivedProject {
+            path: "example".into(),
+            name: "Example".into(),
+            missing: false,
+            archived_at: 1,
+            handle: "project".into(),
+        }];
+        cx.notify();
+    });
+    h.draw();
+    projects_click(&mut h, "sidebar-archived-projects-link");
+    assert_archive_settings(&h, &requests);
+}
+
 #[test]
 fn remote_access_shortcut_opens_settings_in_both_sidebar_styles() {
     use crate::settings::SectionId;

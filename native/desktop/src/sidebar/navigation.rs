@@ -272,8 +272,7 @@ impl Workbench {
     }
 
     pub(crate) fn visible_sidebar_sessions(&self) -> Vec<usize> {
-        let archives_open = self.live.as_ref().is_some_and(|live| live.archives.visible);
-        let activity_view = !archives_open && self.sidebar.activity_view;
+        let activity_view = self.sidebar.activity_view;
         let active_is_empty_chat = self.page == Page::Chat
             && self
                 .sessions

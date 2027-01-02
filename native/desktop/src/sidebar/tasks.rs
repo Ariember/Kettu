@@ -446,7 +446,6 @@ impl Workbench {
                     cx.stop_propagation();
                     return;
                 }
-                this.hide_archives();
                 this.open_live_tasks(Some(task_id.clone()), window, cx);
             }))
             .child(

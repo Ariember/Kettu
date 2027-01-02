@@ -1,6 +1,5 @@
 pub(crate) mod activity_bar;
 pub(crate) mod activity_time;
-mod archives;
 mod bots;
 mod children;
 pub(crate) mod completed_archive;
@@ -1526,9 +1525,6 @@ impl Workbench {
         }
         self.record_activity_viewed_target(active_real_chat_idx);
 
-        let archives =
-            !remote_workspace && self.live.as_ref().is_some_and(|live| live.archives.visible);
-
         self.sidebar
             .dust
             .begin(&self.sessions, &mut real_indices, t, cx);
@@ -1557,7 +1553,7 @@ impl Workbench {
             cx,
         );
 
-        if !self.sidebar.activity_view || archives || !self.workspace_includes_local() {
+        if !self.sidebar.activity_view || !self.workspace_includes_local() {
             self.sidebar.completed_selection.borrow_mut().end();
         }
         if self.settings.activity_sidebar {
@@ -1575,7 +1571,6 @@ impl Workbench {
                     &sidebar_data,
                     signals,
                     active_is_empty_chat,
-                    archives,
                     signed_in,
                     demo_signed_in,
                     remote_workspace,
@@ -1602,7 +1597,7 @@ impl Workbench {
         }
 
         let short = window.viewport_size().height <= px(SHORT_WINDOW_HEIGHT);
-        let mut nav = col()
+        let nav = col()
             .id("sidebar-top-menu")
             .w_full()
             .flex_shrink_0()
@@ -1621,11 +1616,8 @@ impl Workbench {
                     .layer(crate::ui::motion::Fill::Sidebar, t),
             );
 
-        nav = self.append_classic_pages(nav, active_is_empty_chat, demo_signed_in, &signals, m, cx);
-
-        if self.live.is_some() && !remote_workspace {
-            nav = nav.child(self.render_archive_toggle(archives, m, cx));
-        }
+        let nav =
+            self.append_classic_pages(nav, active_is_empty_chat, demo_signed_in, &signals, m, cx);
 
         let handle = self.sidebar.scroll_handle.clone();
         let divider = canvas(
@@ -1666,22 +1658,19 @@ impl Workbench {
             Some(menu)
         };
 
-        if !archives
-            && !self.flat_sidebar_with_local()
+        if !self.flat_sidebar_with_local()
             && let Some(remotes) = self.render_workspace_index("sessions", "", cx)
         {
             scroller = scroller.child(remotes);
             child_ix += 1;
         }
-        scroller = if !archives && !self.workspace_includes_local() {
-            scroller
-        } else if archives {
-            self.append_archives(scroller, m, cx)
-        } else if self.sidebar.activity_view {
-            self.append_activity_view(scroller, &sidebar_data, m, &mut child_ix, cx)
-        } else {
-            self.append_projects_view(scroller, &sidebar_data, m, &mut child_ix, window, cx)
-        };
+        if self.workspace_includes_local() {
+            scroller = if self.sidebar.activity_view {
+                self.append_activity_view(scroller, &sidebar_data, m, &mut child_ix, cx)
+            } else {
+                self.append_projects_view(scroller, &sidebar_data, m, &mut child_ix, window, cx)
+            };
+        }
 
         col()
             .id("sidebar-root")
@@ -1832,9 +1821,7 @@ impl Workbench {
             self.close_sidebar_popups(cx);
         }
         if visible && !self.sidebar.selection.is_empty() {
-            if !self.workspace_includes_local()
-                || self.live.as_ref().is_some_and(|live| live.archives.visible)
-            {
+            if !self.workspace_includes_local() {
                 self.sidebar.selection.clear();
             } else {
                 let shown = self.visible_sidebar_sessions();
@@ -1907,11 +1894,7 @@ impl Workbench {
             })
             .hover(|s| s.text_color(t.c("shell-ink")))
             .when(!active && hovered, |el| {
-                if matches!(id.0, "top-nav" | "top-nav-more" | "sidebar-archives") {
-                    el.child(self.sidebar.nav_fill.target())
-                } else {
-                    el.child(self.sidebar.hover_fill.target())
-                }
+                el.child(self.sidebar.nav_fill.target())
             })
             .on_hover(cx.listener(move |this, &over, _, cx| {
                 this.set_hovered(HoveredItem::Nav(id), over, cx)
@@ -5028,7 +5011,6 @@ impl Workbench {
                     == Some(false);
             }
         }
-        self.hide_archives();
         self.sidebar.activity_view = false;
         self.sidebar.collapsed_over = None;
         self.sidebar.activity_projects_collapsed = false;

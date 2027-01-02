@@ -1147,7 +1147,6 @@ impl Workbench {
         data: &SidebarData<'_>,
         signals: ActivityPageSignalsInput,
         active_is_empty_chat: bool,
-        archives: bool,
         signed_in: bool,
         demo_signed_in: bool,
         remote_workspace: bool,
@@ -1192,7 +1191,7 @@ impl Workbench {
                     .bg(t.c("border-subtle"))
                     .flex_shrink_0(),
             )
-            .child(self.render_activity_explorer_panel(data, archives, star_card, m, window, cx))
+            .child(self.render_activity_explorer_panel(data, star_card, m, window, cx))
     }
 
     fn render_activity_bar_column(
@@ -1228,7 +1227,6 @@ impl Workbench {
             })
             .on_click(cx.listener(|this, _, window, cx| {
                 this.close_sidebar_popups(cx);
-                this.hide_archives();
                 let project = this.default_draft_project();
                 this.new_session(project, window, cx);
             }))
@@ -1535,67 +1533,16 @@ impl Workbench {
             )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn render_activity_explorer_panel(
         &self,
         data: &SidebarData<'_>,
-        archives: bool,
         star_card: Option<Div>,
         m: Metrics,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let t = self.theme;
-
-        let body: AnyElement = if archives {
-            let mut scroller = col()
-                .id("activity-archives-scroll")
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .pr(m.side_pr)
-                .line_height(m.line_h)
-                .overflow_y_scroll()
-                .track_scroll(&self.sidebar.scroll_handle)
-                .scrollbar_width(px(0.))
-                .child(
-                    row()
-                        .w_full()
-                        .h(m.row_h)
-                        .px(px(4.))
-                        .justify_between()
-                        .flex_shrink_0()
-                        .child(
-                            div()
-                                .text_size(m.text(12.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(t.c("shell-ink"))
-                                .child(t.tr("Archived sessions", "已归档会话")),
-                        )
-                        .child(
-                            div()
-                                .id("ab-archives-back")
-                                .role(Role::Button)
-                                .px(px(6.))
-                                .py(px(2.))
-                                .rounded(px(5.))
-                                .cursor_pointer()
-                                .focusable()
-                                .tab_stop(true)
-                                .focus_visible(|s| s.bg(t.c("control-on-tint")))
-                                .text_size(m.text(11.5))
-                                .text_color(t.c("shell-muted"))
-                                .hover(|s| s.bg(t.c("shell-hover")).text_color(t.c("shell-ink")))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.hide_archives();
-                                    cx.notify();
-                                }))
-                                .child(t.tr("Back", "返回")),
-                        ),
-                );
-            scroller = self.append_archives(scroller, m, cx);
-            self.sidebar_scroller(scroller).into_any_element()
-        } else if self.sidebar.activity_view {
+        let body: AnyElement = if self.sidebar.activity_view {
             let mut child_ix = 1usize;
             let mut scroller = col()
                 .id("activity-chronological-scroll")
@@ -1628,7 +1575,7 @@ impl Workbench {
             .pt(m.snap(6.0))
             .pb(m.snap(8.0))
             .on_drag_move::<ActivityViewSash>(cx.listener(Self::drag_activity_sash))
-            .when(!archives && !self.flat_sidebar_with_local(), |el| {
+            .when(!self.flat_sidebar_with_local(), |el| {
                 el.children(self.render_workspace_index("sessions", "", cx).map(|list| {
                     div()
                         .id("activity-host-sessions")
@@ -1638,9 +1585,7 @@ impl Workbench {
                         .child(list)
                 }))
             })
-            .when(archives || self.workspace_includes_local(), |el| {
-                el.child(body)
-            })
+            .when(self.workspace_includes_local(), |el| el.child(body))
             .children(self.render_request_bar(data.overview, m, window, cx))
             .children(self.render_completed_selection_bar(m, cx))
             .when_some(self.render_sidebar_idle_bots_card(cx), |el, card| {

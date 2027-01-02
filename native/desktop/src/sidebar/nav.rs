@@ -66,7 +66,6 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         self.close_sidebar_popups(cx);
-        self.hide_archives();
         if page == SidebarPage::Marketplace && self.page != Page::Marketplace && self.live.is_some()
         {
             self.live_market.retry_failed_directory_on_open();
@@ -135,7 +134,6 @@ impl Workbench {
                 Some(end),
                 cx.listener(|this, _, window, cx| {
                     this.close_sidebar_popups(cx);
-                    this.hide_archives();
                     let project = this.default_draft_project();
                     this.new_session(project, window, cx);
                 }),

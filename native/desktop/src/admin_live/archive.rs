@@ -564,30 +564,28 @@ impl Workbench {
         self.archive_request(Request::List(more), request, cx);
     }
 
-    pub(crate) fn open_archived_for_project(
+    pub(crate) fn open_settings_archives(
         &mut self,
-        project_path: Option<String>,
+        project_key: Option<&str>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.live.is_none() || self.is_remote_workspace() {
+        let Some(live) = self.live.as_ref().filter(|_| !self.is_remote_workspace()) else {
             self.load_archives(0, cx);
             self.load_live_projects_meta(cx);
             return;
-        }
-        let (handle_opt, label) = match project_path.as_deref() {
+        };
+        let (handle_opt, label) = match project_key {
             Some(path) if !path.trim().is_empty() => {
-                let Some(live) = self.live.as_ref() else {
-                    return;
-                };
                 let handle = live.project_handle(path).map(str::to_owned);
                 let name = live.project_name(path).to_owned();
                 (handle.map(Some), Some(name))
             }
-            _ => (
+            Some(_) => (
                 Some(None),
                 Some(self.theme.tr("No project", "无项目").to_owned()),
             ),
+            None => (None, None),
         };
         self.leave_settings_host(window, cx);
         self.leave_settings_archives(cx);

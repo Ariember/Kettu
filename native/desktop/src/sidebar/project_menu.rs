@@ -672,7 +672,7 @@ impl Workbench {
                     .when(enabled, |el| {
                         el.on_click(cx.listener(|this, _, window, cx| {
                             this.close_sidebar_popups(cx);
-                            this.open_archived_for_project(None, window, cx);
+                            this.open_settings_archives(Some(""), window, cx);
                         }))
                     }),
                 };
@@ -850,7 +850,7 @@ impl Workbench {
                         this.archive_finished_sessions_in_project(&proj, window, cx);
                     }
                     ProjectMenuItem::ShowArchived => {
-                        this.open_archived_for_project(Some(proj.clone()), window, cx);
+                        this.open_settings_archives(Some(&proj), window, cx);
                     }
                     ProjectMenuItem::Settings => {
                         this.open_edit_project_dialog(proj.clone(), window, cx);

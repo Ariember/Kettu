@@ -1223,7 +1223,7 @@ impl Workbench {
             format!("Archived projects ({count})")
         };
         scroller = scroller.child(
-            row()
+            crate::ui::test_target(row(), "sidebar-archived-projects-link")
                 .id("sidebar-archived-projects-link")
                 .role(Role::Button)
                 .w_full()
@@ -1240,10 +1240,9 @@ impl Workbench {
                 .text_size(px(11.5))
                 .text_color(t.c("shell-faint"))
                 .hover(|s| s.bg(t.c("shell-hover")).text_color(t.c("shell-ink")))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.sidebar.close_popups();
-                    this.load_archives(0, cx);
-                    this.load_live_projects_meta(cx);
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.close_sidebar_popups(cx);
+                    this.open_settings_archives(None, window, cx);
                 }))
                 .child(icon("Archive01Icon", 13., t.c("shell-faint")))
                 .child(div().min_w_0().truncate().child(label)),
