@@ -4,6 +4,7 @@ import { existsSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import process from 'node:process'
 import { buildScriptHost, htmlVersion, publishScriptHost, scriptHostName } from './package-html.mjs'
+import { testDesktop } from './test-executable.mjs'
 
 const profile = process.argv[2]
 if (!['debug', 'release', 'test'].includes(profile)) throw new Error('Unknown desktop profile')
@@ -30,35 +31,9 @@ if (!existsSync(helper)) {
   const resolved = execFileSync('cargo', [...metadata, '--filter-platform', host], options)
   await buildScriptHost(JSON.parse(resolved), host, cache)
 }
-function testDirectory() {
-  // Cargo can place test executables in a per-unit build directory.
-  const messages = execFileSync(
-    'cargo',
-    [
-      'test',
-      '--locked',
-      '--no-run',
-      '--features',
-      'visual-tests',
-      '--bin',
-      'kettu-desktop',
-      '--message-format=json-render-diagnostics',
-    ],
-    { ...options, stdio: ['ignore', 'pipe', 'inherit'] },
-  )
-  for (const line of messages.trim().split(/\r?\n/)) {
-    const item = JSON.parse(line)
-    if (
-      item.reason === 'compiler-artifact' &&
-      item.target.name === 'kettu-desktop' &&
-      item.profile.test &&
-      item.executable
-    ) {
-      return dirname(item.executable)
-    }
-  }
-  throw new Error('Could not locate the desktop test executable')
-}
 
-const directory = profile === 'test' ? testDirectory() : join(root, profile)
-await publishScriptHost(helper, directory)
+if (profile === 'test') {
+  await testDesktop(process.argv.slice(3), helper)
+} else {
+  await publishScriptHost(helper, join(root, profile))
+}

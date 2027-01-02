@@ -201,6 +201,16 @@ jobs:
           cache: ${{ (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_WINDOWS_RUNNER != '' && '' || 'pnpm' }}
       # Vitest builds and loads the same Rust kernel as the desktop and daemon.
       - run: pnpm install --frozen-lockfile --ignore-scripts --prefer-offline
+      # The pinned Cargo stores each dependency's outputs and fingerprints under build/<crate>.
+      # Keep workspace crates out of the archive so every checkout builds its own sources.
+      - name: Cache host kernel dependencies
+        if: runner.environment == 'github-hosted'
+        uses: actions/cache@v6
+        with: &kernel-cache
+          path: |
+            native/host-kernel/target/release/build/*
+            !native/host-kernel/target/release/build/kettu-*
+          key: cargo-kernel-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('native/host-kernel/rust-toolchain.toml', 'native/host-kernel/Cargo.lock', 'native/host-kernel/Cargo.toml', 'native/host-kernel/core/Cargo.toml') }}
       - name: Run tests
         # The Windows user profile in TEMP can be an 8.3 alias. Real paths must round-trip.
         env:
@@ -209,11 +219,16 @@ jobs:
         run: pnpm test:${{ matrix.suite }}
 
   gpui:
-    name: GPUI desktop
+    name: GPUI ${{ matrix.suite }}
     needs: prepare
     # The adapter and its workers share the Node host, so code changes also run the desktop tests.
     if: ${{ !cancelled() && needs.prepare.outputs.draft == 'false' && (needs.prepare.outputs.gpui == 'true' || needs.prepare.outputs.code == 'true') }}
     runs-on: ${{ (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.CI_WINDOWS_RUNNER || vars.WINDOWS_RUNNER) || 'windows-latest' }}
+    # The default and visual-tests binaries have different features. Run both alongside the host.
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [desktop, quickjs, host]
     steps:
       - uses: actions/checkout@v7
       - uses: pnpm/action-setup@v6
@@ -222,27 +237,62 @@ jobs:
           node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile --ignore-scripts --prefer-offline
+      - name: Cache native desktop host dependencies
+        if: matrix.suite == 'host' && runner.environment == 'github-hosted'
+        uses: actions/cache@v6
+        with:
+          path: |
+            native/host-kernel/target/debug/build/*
+            !native/host-kernel/target/debug/build/kettu-*
+          key: cargo-host-test-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('native/host-kernel/rust-toolchain.toml', 'native/host-kernel/Cargo.lock', 'native/host-kernel/Cargo.toml', 'native/host-kernel/core/Cargo.toml') }}
       - name: Test native desktop host
+        if: matrix.suite == 'host'
         working-directory: native/host-kernel
         env:
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
         run: cargo test --locked -p kettu-host-core --features desktop --lib
-      - run: pnpm test:gpui
-        env:
-          TEMP: ${{ runner.temp }}
-          TMP: ${{ runner.temp }}
-      - name: Check offline pages and the built-in browser
+      # The WebView2 tool fixture and preview both load the same Node addon.
+      - name: Reuse the Vitest kernel dependencies
+        if: matrix.suite == 'desktop' && runner.environment == 'github-hosted'
+        uses: actions/cache/restore@v6
+        with: *kernel-cache
+      - name: Check desktop test execution
+        if: matrix.suite == 'desktop'
+        working-directory: native/desktop
+        run: node --test preview/test-executable.test.mjs
+      - name: Cache desktop test dependencies
+        if: matrix.suite != 'host' && runner.environment == 'github-hosted'
+        uses: actions/cache@v6
+        with:
+          path: |
+            native/desktop/target/debug/build/*
+            !native/desktop/target/debug/build/kettu-*
+          key: cargo-gpui-${{ matrix.suite }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('native/desktop/rust-toolchain.toml', 'native/desktop/Cargo.lock', 'native/desktop/Cargo.toml', 'native/host-kernel/core/Cargo.toml', 'native/markdown/Cargo.toml') }}
+      - name: Test native desktop, offline pages and the built-in browser
+        if: matrix.suite == 'desktop'
         working-directory: native/desktop
         env:
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
-        run: cargo test --locked --bin kettu-desktop -- hidden_webview2_ webview2_large_3mb_page_roundtrip builtin_browser_webview2_ --ignored --test-threads=1
+        run: node preview/test-executable.mjs hidden_webview2_ webview2_large_3mb_page_roundtrip builtin_browser_webview2_ --ignored --test-threads=1
+      - name: Verify desktop preview
+        if: matrix.suite == 'desktop'
+        run: node native/desktop/preview/verify.mjs
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+      # prepare-html reuses the helper by filename. Only restore its exact build inputs.
+      - name: Cache QuickJS test helper
+        if: matrix.suite == 'quickjs' && runner.environment == 'github-hosted'
+        uses: actions/cache@v6
+        with:
+          path: native/desktop/target/html-script-host/win32-*/*/gpui-html-script-host.exe
+          key: quickjs-test-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('native/desktop/rust-toolchain.toml', 'native/desktop/Cargo.toml', 'native/desktop/Cargo.lock', 'native/desktop/preview/*-html.mjs', 'native/desktop/assets/gpui-html-bullet.otf') }}
       - name: Check trusted HTML interactions with QuickJS
+        if: matrix.suite == 'quickjs'
         working-directory: native/desktop
-        run: |
-          node preview/prepare-html.mjs test
-          cargo test --locked --features visual-tests --bin kettu-desktop -- static_html_ trusted_html_ --include-ignored --test-threads=1
+        run: node preview/prepare-html.mjs test static_html_ trusted_html_ --include-ignored --test-threads=1
 
   bridge:
     name: Protocol bridge

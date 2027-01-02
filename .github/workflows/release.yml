@@ -110,6 +110,27 @@ jobs:
             xcrun -sdk macosx metal --version
           fi
       - run: pnpm install --frozen-lockfile
+      # Cache the pinned Cargo's per-crate dependency directories only. Always rebuild local
+      # sources, including the temporary font override, and verify both packaged binaries.
+      - name: Cache release dependencies for ${{ matrix.target }}
+        if: runner.environment == 'github-hosted'
+        uses: actions/cache@v6
+        with:
+          path: |
+            native/host-kernel/target/release/build/*
+            !native/host-kernel/target/release/build/kettu-*
+            native/desktop/target/release/build/*
+            !native/desktop/target/release/build/kettu-*
+            !native/desktop/target/release/build/blitz-dom
+            native/desktop/target/html-script-host/build/release/build/*
+            !native/desktop/target/html-script-host/build/release/build/blitz-dom
+            !native/desktop/target/html-script-host/build/release/build/gpui-html-script-host
+          key: >-
+            cargo-release-${{ matrix.target }}-${{ matrix.os }}-${{ runner.arch }}-${{ hashFiles(
+            'native/desktop/rust-toolchain.toml', 'native/host-kernel/rust-toolchain.toml',
+            'native/desktop/Cargo.lock', 'native/desktop/Cargo.toml', 'native/markdown/Cargo.toml',
+            'native/host-kernel/Cargo.lock', 'native/host-kernel/Cargo.toml', 'native/host-kernel/core/Cargo.toml',
+            'native/desktop/preview/package-html.mjs', 'native/desktop/assets/gpui-html-bullet.otf') }}
       # The desktop and the services read the version from package.json.
       - name: Set the version
         if: inputs.version != ''
