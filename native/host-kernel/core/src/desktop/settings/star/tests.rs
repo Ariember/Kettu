@@ -620,9 +620,10 @@ fn damaged_fields_sanitize_safely_and_corrupt_file_backs_up_on_write() {
     // Corrupt JSON does not mutate disk on read, and backs up aside on write.
     let corrupt_dir = TempProfile::new("corrupt");
     corrupt_dir.write_star("{not-json");
-    let runner = FakeRunner::new(StarCheck::Unavailable, false);
+    // Keep the status revision stable until the confirmed write finishes.
+    let (runner, _probe_tx) = FakeRunner::gated(false);
     let now = Arc::new(AtomicI64::new(1_767_268_800_000));
-    let mut star = make_star(Arc::clone(&runner), now);
+    let mut star = make_star(runner, now);
 
     let (status, _) = star.service(corrupt_dir.path(), &req("status")).unwrap();
     assert_eq!(

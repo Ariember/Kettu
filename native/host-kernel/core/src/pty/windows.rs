@@ -932,58 +932,60 @@ mod tests {
         );
     }
 
+    // Keep the ConPTY readiness deadline independent of PowerShell startup on busy runners.
+    #[test]
+    #[ignore]
+    fn conpty_spawn_descendant() {
+        use std::io::Write;
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "pty::windows::tests::conpty_sleep", "--ignored"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn ConPTY descendant");
+        println!("\nKETTU_DESCENDANT_{}_END", child.id());
+        io::stdout().flush().unwrap();
+        child.wait().unwrap();
+    }
+
+    #[test]
+    #[ignore]
+    fn conpty_sleep() {
+        thread::sleep(Duration::from_secs(60));
+    }
+
     #[test]
     fn termination_reports_real_exit_and_reaps_descendants() {
         use windows_sys::Win32::System::Threading::{
             OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
         };
 
-        let mut env = BTreeMap::new();
-        for key in [
-            "SystemRoot",
-            "PATH",
-            "TEMP",
-            "TMP",
-            "USERPROFILE",
-            "ComSpec",
-        ] {
-            if let Ok(value) = std::env::var(key) {
-                env.insert(key.into(), value);
-            }
-        }
-        let system_root = env
-            .get("SystemRoot")
-            .cloned()
-            .unwrap_or_else(|| "C:\\Windows".into());
-        let powershell =
-            PathBuf::from(&system_root).join("System32\\WindowsPowerShell\\v1.0\\powershell.exe");
-
+        let system_root = std::env::var("SystemRoot").expect("Windows system root");
         let (session, events) = PtySession::spawn(
-            powershell.to_string_lossy().into_owned(),
+            std::env::current_exe()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
             vec![
-                "-NoLogo".into(),
-                "-NoProfile".into(),
-                "-NonInteractive".into(),
-                "-Command".into(),
-                concat!(
-                    "$si = New-Object System.Diagnostics.ProcessStartInfo; ",
-                    "$si.FileName = 'powershell.exe'; ",
-                    "$si.Arguments = '-NoProfile -NonInteractive -Command Start-Sleep -Seconds 60'; ",
-                    "$si.UseShellExecute = $false; $si.CreateNoWindow = $true; ",
-                    "$p = [System.Diagnostics.Process]::Start($si); ",
-                    "[Console]::WriteLine('KETTU_DESCENDANT_' + $p.Id + '_END'); ",
-                    "Start-Sleep -Seconds 60",
-                )
-                .into(),
+                "--exact".into(),
+                "pty::windows::tests::conpty_spawn_descendant".into(),
+                "--ignored".into(),
+                "--nocapture".into(),
             ],
             std::env::current_dir().unwrap(),
-            env,
+            BTreeMap::from([("SystemRoot".into(), system_root)]),
             PtySize {
                 cols: 120,
                 rows: 24,
             },
         )
-        .expect("spawn PowerShell in ConPTY");
+        .expect("spawn test process in ConPTY");
 
         let root = unsafe {
             OpenProcess(
@@ -1019,10 +1021,16 @@ mod tests {
                 }
             }
         }
-        let descendant_pid = descendant_pid.expect("descendant marker through ConPTY");
+        let descendant_pid = descendant_pid.unwrap_or_else(|| {
+            panic!("missing descendant marker through ConPTY, output: {output:?}")
+        });
         let descendant = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, descendant_pid) };
         assert!(!descendant.is_null());
         let descendant = unsafe { OwnedHandle::from_raw_handle(descendant) };
+        assert_eq!(
+            unsafe { WaitForSingleObject(raw(&descendant), 0) },
+            WAIT_TIMEOUT
+        );
 
         session.terminate();
         let term_deadline = Instant::now() + Duration::from_secs(10);
