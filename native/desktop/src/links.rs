@@ -4,12 +4,14 @@ pub(crate) mod autolink;
 mod browser;
 mod dialog;
 pub(crate) mod local;
+mod menu;
 pub(crate) mod preview;
 mod visits;
 
 pub(crate) use visits::VisitRequests;
 
 pub(crate) use local::is_explicit_code_file_path;
+pub(crate) use menu::FileLinkAction;
 
 use gpui::{AnyElement, ClipboardItem, Context, FocusHandle, KeyDownEvent, Window};
 use url::{Host, Url};
@@ -133,6 +135,7 @@ enum Choice {
 pub(crate) struct Prompt {
     pub(crate) session: usize,
     pub(crate) from_thread: bool,
+    in_session_browser: bool,
     pub(crate) preview_url: Option<String>,
     address: Url,
     host: String,
@@ -200,6 +203,7 @@ impl Prompt {
         Some(Self {
             session,
             from_thread,
+            in_session_browser: false,
             preview_url,
             prefix,
             domain: domain.to_owned(),
@@ -244,6 +248,7 @@ impl Prompt {
 #[derive(Default)]
 pub(crate) struct Links {
     pending: Option<Prompt>,
+    menu: Option<menu::Menu>,
     previous: Option<FocusHandle>,
     visited: visits::Visits,
     browser: Option<browser::Browser>,
@@ -280,7 +285,7 @@ impl Links {
     }
 
     pub(crate) fn showing(&self) -> bool {
-        self.pending.is_some()
+        self.pending.is_some() || self.menu.is_some()
     }
 
     pub(crate) fn pending_ref(&self) -> Option<&Prompt> {
@@ -307,7 +312,12 @@ impl Links {
         if let Some(saved) = sites.0.get(&prompt.domain) {
             // A destination imported from Electron may be the session browser.
             // Never silently send it to a different application.
-            return saved != "browser";
+            let requested = if prompt.in_session_browser {
+                "session"
+            } else {
+                "browser"
+            };
+            return saved != requested;
         }
         (prompt.from_thread && destination.desktop_destination() == OpenLinksIn::Ask)
             || (confirm_first && prompt.first_visit)
@@ -339,12 +349,45 @@ impl Links {
 }
 
 impl Workbench {
+    fn browser_open_label(&self) -> String {
+        let name = self
+            .links
+            .default_browser_name()
+            .unwrap_or(self.theme.tr("your default browser", "默认浏览器"));
+        if self.theme.zh {
+            format!("在 {name} 中打开")
+        } else {
+            format!("Open in {name}")
+        }
+    }
+
+    fn default_browser_icon(&self, size: f32) -> AnyElement {
+        use gpui::{IntoElement as _, Styled as _, px};
+        match self.links.browser.as_ref().and_then(|b| b.icon.clone()) {
+            Some(image) => gpui::img(image)
+                .size(px(size))
+                .flex_shrink_0()
+                .into_any_element(),
+            None => crate::ui::icon("LinkSquare02Icon", size, self.theme.c("text-secondary"))
+                .into_any_element(),
+        }
+    }
+
     fn launch_link(&mut self, prompt: &Prompt, cx: &mut Context<Self>) {
+        if prompt.in_session_browser {
+            #[cfg(windows)]
+            if !self.open_builtin_link(prompt.address.as_str(), cx) {
+                return;
+            }
+            #[cfg(not(windows))]
+            return;
+        } else {
+            self.links.launch(prompt, cx);
+        }
         if self.links.opened(prompt, &mut self.settings.browser_sites) && self.live.is_some() {
             self.sync_live_settings(cx);
         }
         self.save_site_visit(prompt, cx);
-        self.links.launch(prompt, cx);
     }
 
     pub(crate) fn load_default_browser(&mut self, cx: &mut Context<Self>) {
@@ -431,6 +474,23 @@ impl Workbench {
         self.active == session_ix
     }
 
+    fn link_workspace(&self, session_ix: usize) -> Option<&str> {
+        let live = self.live.as_ref()?;
+        let session = self.sessions.get(session_ix)?;
+        if !self.services_ready()
+            || !session.session_available()
+            || !session.live.current()
+            || session.live.changing()
+        {
+            return None;
+        }
+        let project_authorized = live
+            .projects
+            .iter()
+            .any(|project| project.path == session.project && !project.missing);
+        session.workspace_folder().filter(|_| project_authorized)
+    }
+
     fn open_session_local_target(
         &mut self,
         session_ix: usize,
@@ -441,43 +501,7 @@ impl Workbench {
         if session_ix != self.active && !self.split.contains(session_ix) {
             return;
         }
-        let Some(live) = self.live.as_ref() else {
-            self.notice(
-                local::reject_message(local::RejectReason::WorkspaceUnavailable, self.theme),
-                cx,
-            );
-            return;
-        };
-        if !self.services_ready() {
-            self.notice(
-                local::reject_message(local::RejectReason::WorkspaceUnavailable, self.theme),
-                cx,
-            );
-            return;
-        }
-        let Some(session) = self.sessions.get(session_ix) else {
-            return;
-        };
-        if session.archived
-            || !session.session_available()
-            || !session.live.current()
-            || session.live.changing()
-        {
-            self.notice(
-                local::reject_message(local::RejectReason::WorkspaceUnavailable, self.theme),
-                cx,
-            );
-            return;
-        }
-        let project_authorized = live
-            .projects
-            .iter()
-            .any(|project| project.path == session.project && !project.missing);
-        let Some(workspace) = session
-            .workspace_folder()
-            .filter(|_| project_authorized)
-            .map(str::to_owned)
-        else {
+        let Some(workspace) = self.link_workspace(session_ix).map(str::to_owned) else {
             self.notice(
                 local::reject_message(local::RejectReason::WorkspaceUnavailable, self.theme),
                 cx,
@@ -485,9 +509,8 @@ impl Workbench {
             return;
         };
 
-        let agent_folder = self.cached_agent_folder(&workspace).map(str::to_owned);
-
-        let resolution = local::resolve_link_scope(raw, &workspace, agent_folder.as_deref());
+        let resolution =
+            local::resolve_link_scope(raw, &workspace, self.cached_agent_folder(&workspace));
         if let local::LinkResolution::Rejected(reason) = resolution {
             self.notice(local::reject_message(reason, self.theme), cx);
             return;
@@ -547,7 +570,7 @@ impl Workbench {
         if self.links.showing() || self.overlay.is_some() {
             return;
         }
-        let Some(mut prompt) = Prompt::parse_for_source(raw, self.active, from_thread) else {
+        let Some(prompt) = Prompt::parse_for_source(raw, self.active, from_thread) else {
             self.notice(
                 self.theme.tr(
                     "Only web addresses can open in the system browser.",
@@ -557,6 +580,10 @@ impl Workbench {
             );
             return;
         };
+        self.review_link(prompt, window, cx);
+    }
+
+    fn review_link(&mut self, mut prompt: Prompt, window: &mut Window, cx: &mut Context<Self>) {
         if !self.links.confirm(
             &mut prompt,
             self.settings.browser_confirm_links,
@@ -636,6 +663,10 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.links.menu.is_some() {
+            self.link_menu_key(event, window, cx);
+            return true;
+        }
         let can_preview = self
             .links
             .pending
@@ -670,6 +701,9 @@ impl Workbench {
     }
 
     pub(crate) fn link_dialog(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if let Some(menu) = &self.links.menu {
+            return Some(menu.render(self, cx));
+        }
         self.links
             .pending
             .as_ref()
@@ -732,6 +766,27 @@ mod tests {
         assert!(Prompt::parse("file:///notes", 0).is_none());
         assert!(Prompt::parse("data:text/plain,untrusted", 0).is_none());
         assert!(Prompt::parse("relative.md", 0).is_none());
+    }
+
+    #[test]
+    fn session_browser_confirms_new_sites_without_changing_the_default_browser() {
+        let mut links = Links::default();
+        let mut sites = RememberedSites::default();
+        let mut prompt = Prompt::parse_for_source("https://docs.example.com/a", 0, true).unwrap();
+        prompt.in_session_browser = true;
+        prompt.can_remember = false;
+        assert!(links.confirm(&mut prompt, true, OpenLinksIn::Browser, &sites));
+        assert!(!links.opened(&prompt, &mut sites));
+        assert!(sites.is_empty());
+        assert!(!links.confirm(&mut prompt, true, OpenLinksIn::Browser, &sites));
+        assert!(links.confirm(&mut prompt, false, OpenLinksIn::Ask, &sites));
+        sites.remember("example.com");
+        assert!(links.confirm(&mut prompt, true, OpenLinksIn::Browser, &sites));
+        assert!(!links.opened(&prompt, &mut sites));
+        assert_eq!(
+            sites.entries().collect::<Vec<_>>(),
+            [("example.com", false)]
+        );
     }
 
     #[test]

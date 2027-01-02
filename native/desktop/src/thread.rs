@@ -1935,6 +1935,19 @@ impl Workbench {
             .size_full()
             .min_h_0()
             .overflow_hidden()
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    let link = this
+                        .thread
+                        .selection
+                        .borrow()
+                        .link_with_label(event.position);
+                    if let Some((url, label)) = link {
+                        this.show_thread_link_menu(session_ix, &url, &label, event, window, cx);
+                    }
+                }),
+            )
             // Paint interaction canvas first so child buttons stop propagation before it in Bubble phase.
             .child(interaction_layer)
             .child(list_el)

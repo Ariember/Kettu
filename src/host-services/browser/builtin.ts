@@ -465,8 +465,11 @@ export class BuiltinBrowser {
       return
     }
     const selected = this.tabs.get(session)?.find((tab) => tab.generation === data.generation)
-    if (!selected && !(op === 'navigate' && !this.tabs.has(session) && data.generation === 0))
-      throw unavailable()
+    const openPrivateTab =
+      op === 'navigate' &&
+      data.generation === 0 &&
+      (data.newTab === true || !this.tabs.has(session))
+    if (!selected && !openPrivateTab) throw unavailable()
     const current = this.pages.get(session)
     if (op === 'close' && selected) {
       this.remove(selected)

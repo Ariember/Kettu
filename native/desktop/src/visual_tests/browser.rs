@@ -2,14 +2,14 @@
 use super::{
     controls::{bounds, hit},
     frame,
-    input::{check, key},
+    input::{check, key, mouse},
     wait_for_frame,
 };
 use crate::{
     Message, Pane, Workbench,
     host::{Host, Request},
 };
-use gpui::{AsyncWindowContext, Entity, Result};
+use gpui::{AsyncWindowContext, Entity, MouseButton, Result};
 use serde_json::json;
 use std::path::Path;
 
@@ -164,5 +164,133 @@ pub(super) async fn exercise(
     check(view, cx, "last close releases the worker", |app, _| {
         !app.has_builtin_webview_worker()
     })?;
+
+    const ROOT: &str = "E:/workspace/Orbit";
+    const FILE: &str = "docs/guide.md#L12";
+    const WEB: &str = "https://docs.example.org/guide#quickstart";
+    let draft = cx.update(|window, cx| {
+        view.update(cx, |app, cx| {
+            app.show_pane(None, cx);
+            app.live.as_mut().unwrap().projects.push(
+                serde_json::from_value(json!({"path":ROOT,"name":"Orbit","missing":false}))
+                    .unwrap(),
+            );
+            app.sessions[id].project = ROOT.into();
+            app.sessions[id]
+                .live
+                .bind_test_hierarchy("links", None, false);
+            app.sync_live_sessions(cx);
+            let epoch = std::iter::from_fn(|| commands.try_recv().ok())
+                .find_map(|line| match line.request {
+                    Request::Open { session, epoch } if line.id == id && session == "links" => {
+                        Some(epoch)
+                    }
+                    _ => None,
+                })
+                .expect("missing thread subscription");
+            let t = app.theme;
+            let guide = t.tr("Online guide", "在线指南");
+            let reply = format!("[guide.md]({FILE}) · [{guide}]({WEB})");
+            app.fixture_update(
+                json!({"op":"thread","id":id,"epoch":epoch,"from":0,
+                    "info":{"status":"ready","model":"Codex"},"running":false,
+                    "more":false,"queue":[],"paused":false,
+                    "messages":[{"kind":"user","text":t.tr("Where is the guide?", "使用指南在哪里？")},
+                        {"kind":"assistant","text":reply}]}),
+                window,
+                cx,
+            );
+            app.links.intercepted = Some(Vec::new());
+            app.settings.browser_confirm_links = true;
+            let draft = t.tr("Unsent draft", "未发送的草稿");
+            app.composer.set_value(draft.into(), window, cx);
+            app.composer.focus(window, cx);
+            cx.notify();
+            draft
+        })
+    })?;
+    wait_for_frame("chat", cx).await?;
+    for action in ["open", "reveal"] {
+        right_click_link(FILE, view, cx).await?;
+        if action == "open" {
+            frame(path, "link-menu-file", cx).await?;
+            assert!(bounds("link-menu-open")?.bottom() <= bounds("link-menu-reveal")?.top());
+            assert!(bounds("link-menu-reveal")?.bottom() <= bounds("link-menu-path")?.top());
+            assert!(bounds("link-menu-browser").is_err());
+        }
+        hit(&format!("link-menu-{action}"), cx).await?;
+        let data = std::iter::from_fn(|| commands.try_recv().ok())
+            .find_map(|line| match line.request {
+                Request::Service {
+                    service: "files",
+                    data,
+                    ..
+                } if line.id == id => Some(data),
+                _ => None,
+            })
+            .expect("missing file action");
+        assert_eq!(data["action"], action);
+        assert_eq!(data["project"], ROOT);
+        assert_eq!(data["path"], "docs/guide.md");
+        check(view, cx, "file action keeps chat visible", |app, _| {
+            !app.links.showing() && app.pane.is_none()
+        })?;
+    }
+    right_click_link(WEB, view, cx).await?;
+    frame(path, "link-menu-web", cx).await?;
+    assert!(bounds("link-menu-browser")?.bottom() <= bounds("link-menu-session")?.top());
+    assert!(bounds("link-menu-session")?.bottom() < bounds("link-menu-copy")?.top());
+    assert!(bounds("link-menu-copy")?.bottom() <= bounds("link-menu-markdown")?.top());
+    assert!(bounds("link-menu-open").is_err());
+    key("escape", cx).await?;
+    assert!(cx.update(|window, cx| {
+        let app = view.read(cx);
+        !app.links.showing() && app.composer.editor_focused(window, cx)
+    })?);
+    right_click_link(WEB, view, cx).await?;
+    key("enter", cx).await?;
+    check(
+        view,
+        cx,
+        "Enter retains first-visit confirmation",
+        |app, _| app.links.reviewing("example.org", false),
+    )?;
+    key("escape", cx).await?;
+    right_click_link(WEB, view, cx).await?;
+    key("ctrl-enter", cx).await?;
+    check(
+        view,
+        cx,
+        "Private pages retain first-visit confirmation",
+        |app, _| app.links.reviewing("example.org", false) && app.pane.is_none(),
+    )?;
+    assert!(bounds("link-remember").is_err());
+    hit("link-open", cx).await?;
+    let navigation = expect_action("navigate");
+    assert_eq!(navigation["generation"], 0);
+    assert_eq!(navigation["newTab"], true);
+    assert_eq!(navigation["url"], WEB);
+    check(
+        view,
+        cx,
+        "Ctrl+Enter opens only a private page",
+        |app, cx| {
+            app.pane == Some(Pane::Browser)
+                && !app.links.showing()
+                && app.links.intercepted.as_ref().is_some_and(Vec::is_empty)
+                && app.composer.value(cx) == draft
+        },
+    )?;
     Ok(())
+}
+
+async fn right_click_link(
+    url: &str,
+    view: &Entity<Workbench>,
+    cx: &mut AsyncWindowContext,
+) -> Result<()> {
+    let link = cx
+        .update(|_, cx| view.read(cx).thread.visible_link(url))?
+        .ok_or_else(|| std::io::Error::other("Missing Markdown link under test"))?;
+    mouse(link, MouseButton::Right, cx).await
 }

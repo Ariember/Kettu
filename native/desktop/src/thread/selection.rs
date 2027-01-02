@@ -263,22 +263,11 @@ impl SelectionState {
     }
 
     pub fn update_hovered_link(&mut self, pos: Point<Pixels>) -> bool {
-        let mut next = None;
-        if !self.dragging {
-            'outer: for seg in self.painted.iter().rev() {
-                if !seg.bounds.contains(&pos) || seg.links.is_empty() {
-                    continue;
-                }
-                if let Ok(ix) = seg.layout.index_for_position(pos) {
-                    for (link_ix, link) in seg.links.iter().enumerate() {
-                        if link.range.contains(&ix) {
-                            next = Some((seg.node, link_ix));
-                            break 'outer;
-                        }
-                    }
-                }
-            }
-        }
+        let next = if self.dragging {
+            None
+        } else {
+            self.link_at(pos).map(|(seg, ix)| (seg.node, ix))
+        };
         if self.hovered_link != next {
             self.hovered_link = next;
             true
@@ -314,20 +303,33 @@ impl SelectionState {
         range_within_bounds(start, end, node, text_len)
     }
 
-    pub fn hit_link_at(&self, pos: Point<Pixels>) -> Option<SharedString> {
-        for seg in self.painted.iter().rev() {
+    fn link_at(&self, pos: Point<Pixels>) -> Option<(&PaintedSegment, usize)> {
+        self.painted.iter().rev().find_map(|seg| {
             if !seg.bounds.contains(&pos) || seg.links.is_empty() {
-                continue;
+                return None;
             }
-            if let Ok(ix) = seg.layout.index_for_position(pos) {
-                for link in seg.links.iter() {
-                    if link.range.contains(&ix) {
-                        return Some(link.url.clone());
-                    }
-                }
-            }
-        }
-        None
+            let ix = seg.layout.index_for_position(pos).ok()?;
+            let index = seg.links.iter().position(|link| link.range.contains(&ix))?;
+            Some((seg, index))
+        })
+    }
+
+    pub fn hit_link_at(&self, pos: Point<Pixels>) -> Option<SharedString> {
+        let (seg, ix) = self.link_at(pos)?;
+        Some(seg.links[ix].url.clone())
+    }
+
+    pub fn link_with_label(&self, pos: Point<Pixels>) -> Option<(SharedString, String)> {
+        let (seg, ix) = self.link_at(pos)?;
+        let link = &seg.links[ix];
+        let mut label = String::new();
+        append_stripped(
+            &mut label,
+            &seg.raw_text,
+            link.range.clone(),
+            &seg.pad_bytes,
+        );
+        Some((link.url.clone(), label))
     }
 
     pub fn hit_point(&self, pos: Point<Pixels>, snap_nearest: bool) -> Option<TextPoint> {

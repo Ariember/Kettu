@@ -177,6 +177,7 @@ pub(super) fn render(
             let session_ix = card.session_ix;
             let link = div().min_w_0().truncate().child(url.clone());
             let link = if is_web_url(&url) && !url.ends_with('…') {
+                let target = url.clone();
                 link.id(("git-pull-request", card.msg_ix))
                     .role(Role::Link)
                     .aria_label(url.clone())
@@ -189,6 +190,14 @@ pub(super) fn render(
                             .tab_stop(true)
                             .focus_visible(|s| s.bg(t.c("thread-hover")))
                     })
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event, window, cx| {
+                            this.show_thread_link_menu(
+                                session_ix, &target, &target, event, window, cx,
+                            );
+                        }),
+                    )
                     .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
                         this.request_thread_link(session_ix, &url, window, cx);

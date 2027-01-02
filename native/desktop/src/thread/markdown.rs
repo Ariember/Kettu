@@ -2562,7 +2562,7 @@ fn render_code_frame(
                     );
                 if is_file_link {
                     let session_ix = rctx.session_ix;
-                    let file_target = file;
+                    let file_target = file.clone();
                     d.child(
                         file_row
                             .id((
@@ -2579,6 +2579,14 @@ fn render_code_frame(
                             .text_color(t.c("text-primary"))
                             .hover(|s| s.bg(t.c("bg-hover")).text_color(t.c("link")))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, event, window, cx| {
+                                    this.show_thread_link_menu(
+                                        session_ix, &file, &file, event, window, cx,
+                                    );
+                                }),
+                            )
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
                                 this.request_code_file_link(

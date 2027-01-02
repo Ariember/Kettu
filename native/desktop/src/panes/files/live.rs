@@ -27,6 +27,10 @@ use crate::files_live::{
     Saved, SearchStatus, ShownEncoding, Text, Tree, Workspace, decode_preview, evaluate_probe,
     file_read_limit, inside, is_media_preview_path, parse_search, relative_path, short_version,
 };
+use crate::links::{
+    FileLinkAction,
+    local::{LinkResolution, RejectReason, reject_message},
+};
 use gpui_component::input::{Position, RopeExt as _};
 use serde_json::{Value, json};
 use std::{rc::Rc, time::Duration};
@@ -36,7 +40,70 @@ const SEARCH_QUERY_MAX_CHARS: usize = 256;
 const SEARCH_QUERY_MAX_BYTES: usize = 512;
 pub(super) const LIVE_FILTER_LIMIT: usize = 500;
 
+fn thread_file_path(
+    workspace: &str,
+    target: LinkResolution,
+    action: FileLinkAction,
+) -> Result<String, RejectReason> {
+    let path = match target {
+        LinkResolution::InWorkspace(file) if action == FileLinkAction::CopyPath => {
+            diff_view::join_project_path(workspace, &file.relative_path)
+        }
+        LinkResolution::InWorkspace(file) => file.relative_path,
+        LinkResolution::InAgentFolder(file) => file.absolute_path,
+        LinkResolution::OutsideCandidate(file) => file.path,
+        LinkResolution::Rejected(reason) => return Err(reason),
+    };
+    if action == FileLinkAction::CopyPath && actions::is_windows_project_path(&path) {
+        Ok(path.replace('/', "\\"))
+    } else {
+        Ok(path)
+    }
+}
+
 impl Workbench {
+    pub(crate) fn thread_local_actions_available(&self, workspace: &str) -> bool {
+        local_file_actions_allowed(
+            self.live.is_some(),
+            self.is_remote_workspace(),
+            Some(workspace),
+        )
+    }
+
+    pub(crate) fn run_thread_file_action(
+        &mut self,
+        workspace: &str,
+        target: LinkResolution,
+        action: FileLinkAction,
+        cx: &mut Context<Self>,
+    ) {
+        let in_workspace = matches!(target, LinkResolution::InWorkspace(_));
+        let path = match thread_file_path(workspace, target, action) {
+            Ok(path) => path,
+            Err(reason) => {
+                self.notice(reject_message(reason, self.theme), cx);
+                return;
+            }
+        };
+        let run = match action {
+            FileLinkAction::CopyPath => {
+                cx.write_to_clipboard(ClipboardItem::new_string(path));
+                self.notice(self.theme.tr("Path copied", "已复制路径"), cx);
+                return;
+            }
+            FileLinkAction::Open if in_workspace => actions::open_in_default_app,
+            FileLinkAction::Reveal if in_workspace => reveal_in_file_manager,
+            FileLinkAction::Open => actions::open_outside_path,
+            FileLinkAction::Reveal => actions::reveal_outside_path,
+        };
+        if !self.thread_local_actions_available(workspace) {
+            self.notice(Failure::Unavailable.message(self.theme), cx);
+            return;
+        }
+        let index = self.panes.ensure_project(workspace);
+        run(self, index, path, cx);
+    }
+
     pub(crate) fn resume_file_upload(&mut self, cx: &mut Context<Self>) {
         if !self.live_files.projects.is_empty()
             && let Some(index) = self.file_project_index()
@@ -2370,10 +2437,50 @@ pub(super) fn reference_in_chat(
 #[cfg(test)]
 mod reference_tests {
     use super::{
-        Action, Confirm, Failure, ReferenceTargetCheck, Workspace, delete_done_notice,
-        local_file_actions_allowed, map_delete_failure, map_reveal_failure,
-        validate_live_reference_target,
+        Action, Confirm, Failure, FileLinkAction, ReferenceTargetCheck, Workspace,
+        delete_done_notice, local_file_actions_allowed, map_delete_failure, map_reveal_failure,
+        thread_file_path, validate_live_reference_target,
     };
+    use crate::links::local::resolve_link_scope;
+
+    #[test]
+    fn thread_file_actions_keep_host_paths_scoped_and_copy_native_paths() {
+        let workspace = r"C:\repo";
+        for (link, host, clipboard) in [
+            ("src/main.rs:8:2", "src/main.rs", r"C:\repo\src\main.rs"),
+            (
+                "file:///C:/repo/My%20File.md#L7",
+                "My File.md",
+                r"C:\repo\My File.md",
+            ),
+            (
+                "C:/agent/plan.md#L2",
+                "C:/agent/plan.md",
+                r"C:\agent\plan.md",
+            ),
+            ("D:/notes.md:3", "D:/notes.md", r"D:\notes.md"),
+        ] {
+            let target = resolve_link_scope(link, workspace, Some("C:/agent"));
+            for action in [FileLinkAction::Open, FileLinkAction::Reveal] {
+                assert_eq!(
+                    thread_file_path(workspace, target.clone(), action).unwrap(),
+                    host
+                );
+            }
+            assert_eq!(
+                thread_file_path(workspace, target, FileLinkAction::CopyPath).unwrap(),
+                clipboard
+            );
+        }
+        let remote = "kettu-host:0123456789abcdef0123456789abcdef:/home/repo";
+        let target = resolve_link_scope("src/main.rs:5", remote, None);
+        assert_eq!(
+            thread_file_path(remote, target, FileLinkAction::CopyPath).unwrap(),
+            "/home/repo/src/main.rs"
+        );
+        let blocked = resolve_link_scope("../escape.md", workspace, None);
+        assert!(thread_file_path(workspace, blocked, FileLinkAction::Open).is_err());
+    }
 
     #[test]
     fn local_file_actions_are_disabled_for_remote_workspaces() {

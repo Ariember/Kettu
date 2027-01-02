@@ -503,6 +503,23 @@ describe('ExternalBrowserTools (mocked CDP & mocked Extension)', () => {
       tools.builtin!.receive(7, { generation: blankGen, seq: 0, url: 'about:blank', title: '' })
       expect(frames.slice(blankBeforeNav).some((frame) => frame.op === 'close')).toBe(false)
       expect(frames).toHaveLength(afterCreate)
+
+      const link = { op: 'navigate', generation: 0, url: 'https://example.test/guide' }
+      await expect(tools.builtin!.user('local', link)).rejects.toMatchObject({
+        code: 'unavailable',
+      })
+      await tools.builtin!.user('local', { ...link, newTab: true })
+      const linkFrames = frames.slice(afterCreate)
+      const created = linkFrames[0]
+      expect(created).toMatchObject({ op: 'create', private: true, reveal: true })
+      expect(created.generation).not.toBe(blankGen)
+      expect(linkFrames.every((frame) => frame.generation === created.generation)).toBe(true)
+      expect(linkFrames.at(-1)).toMatchObject({
+        op: 'state',
+        control: 'private',
+        url: link.url,
+      })
+
       const withCredentials = await attach()
       tools.builtin!.receive(7, {
         generation: withCredentials,

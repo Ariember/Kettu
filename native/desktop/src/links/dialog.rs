@@ -356,13 +356,26 @@ fn preview_section(app: &Workbench, prompt: &Prompt, cx: &mut Context<Workbench>
     Some(content)
 }
 
-fn destination(app: &Workbench) -> Stateful<Div> {
+fn destination(app: &Workbench, prompt: &Prompt) -> Stateful<Div> {
     let t = app.theme;
-    let handler = app.links.browser.as_ref();
-    let name = handler.map_or(t.tr("Default browser", "默认浏览器"), |h| {
-        h.name.as_str()
-    });
-    let hint = t.tr("Your own browser and sign-ins", "你自己的浏览器和登录状态");
+    let (name, hint, image) = if prompt.in_session_browser {
+        (
+            t.tr("Session browser", "会话浏览器"),
+            t.tr(
+                "Only you can see the new tab until you share it.",
+                "在新标签页中打开，共享前仅你可见。",
+            ),
+            icon("Globe02Icon", 15., t.c("text-secondary")).into_any_element(),
+        )
+    } else {
+        (
+            app.links
+                .default_browser_name()
+                .unwrap_or(t.tr("Default browser", "默认浏览器")),
+            t.tr("Your own browser and sign-ins", "你自己的浏览器和登录状态"),
+            app.default_browser_icon(15.),
+        )
+    };
     row()
         .id("link-browser")
         .mt(px(12.))
@@ -372,13 +385,7 @@ fn destination(app: &Workbench) -> Stateful<Div> {
         .py(px(10.))
         .rounded(px(7.))
         .bg(t.c("bg-surface"))
-        .child(match handler.and_then(|handler| handler.icon.clone()) {
-            Some(image) => gpui::img(image)
-                .size(px(15.))
-                .flex_shrink_0()
-                .into_any_element(),
-            None => icon("LinkSquare02Icon", 15., t.c("text-secondary")).into_any_element(),
-        })
+        .child(image)
         .child(
             col()
                 .min_w_0()
@@ -497,11 +504,11 @@ fn remember(prompt: &Prompt, app: &Workbench, cx: &mut Context<Workbench>) -> St
 
 fn footer(prompt: &Prompt, app: &Workbench, cx: &mut Context<Workbench>) -> Div {
     let t = app.theme;
-    let browser = browser_label(app);
-    let open_label = if t.zh {
-        format!("在 {browser} 中打开")
+    let open_label = if prompt.in_session_browser {
+        t.tr("Open in session browser", "在会话浏览器中打开")
+            .to_owned()
     } else {
-        format!("Open in {browser}")
+        app.browser_open_label()
     };
     let mut footer = row()
         .flex_wrap()
@@ -589,7 +596,7 @@ pub(super) fn render(app: &Workbench, prompt: &Prompt, cx: &mut Context<Workbenc
                     .child(note),
             )
         })
-        .child(destination(app))
+        .child(destination(app, prompt))
         .children(attribution(app, prompt.session))
         .when(prompt.can_remember && !prompt.userinfo, |d| {
             d.child(remember(prompt, app, cx))

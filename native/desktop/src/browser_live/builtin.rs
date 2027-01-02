@@ -15,7 +15,8 @@ use std::collections::HashMap;
 pub(super) struct Browser {
     worker: Option<webview::Worker>,
     rows: HashMap<usize, Tabs>,
-    pending: HashMap<u32, (usize, u64)>,
+    // A link opens a new tab and has no existing page to receive an error.
+    pending: HashMap<u32, (usize, Option<u64>)>,
 }
 
 #[derive(Default)]
@@ -123,6 +124,32 @@ impl Workbench {
         }
     }
 
+    pub(crate) fn open_builtin_link(&mut self, url: &str, cx: &mut Context<Self>) -> bool {
+        let id = self.active;
+        // Generation zero reserves a private page, even if the current tab is shared.
+        let data = json!({
+            "action":"sessionBrowser", "command":"builtin", "op":"navigate",
+            "generation":0, "newTab":true, "url":url
+        });
+        if self.builtin_browser_available(id) && self.send_builtin_action(id, None, data, cx) {
+            self.show_pane(Some(Pane::Browser), cx);
+            true
+        } else {
+            self.builtin_link_failed(cx);
+            false
+        }
+    }
+
+    fn builtin_link_failed(&mut self, cx: &mut Context<Self>) {
+        self.notice(
+            self.theme.tr(
+                "Could not open this link in the session browser.",
+                "无法在会话浏览器中打开此链接。",
+            ),
+            cx,
+        );
+    }
+
     fn select_builtin_tab(&mut self, id: usize, generation: u64, cx: &mut Context<Self>) {
         if let Some(tabs) = self.session_browser.builtin.rows.get_mut(&id)
             && let Some(index) = tabs.pages.iter().position(|p| p.generation == generation)
@@ -151,11 +178,8 @@ impl Workbench {
         }
         let mut data =
             json!({"action":"sessionBrowser","command":"builtin","op":op,"generation":generation});
-        if self.sessions[id].is_draft() {
-            if op == "share" {
-                return;
-            }
-            data["draft"] = json!(true);
+        if self.sessions[id].is_draft() && op == "share" {
+            return;
         }
         if op == "navigate" {
             let Some((input, _)) = &page.address else {
@@ -166,12 +190,27 @@ impl Workbench {
             }
             data["url"] = json!(input.read(cx).value().trim());
         }
-        if let Some(token) = self.send_service("settings", id, data, cx) {
-            self.session_browser
-                .builtin
-                .pending
-                .insert(token, (id, generation));
+        self.send_builtin_action(id, Some(generation), data, cx);
+    }
+
+    fn send_builtin_action(
+        &mut self,
+        id: usize,
+        generation: Option<u64>,
+        mut data: Value,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.sessions[id].is_draft() {
+            data["draft"] = json!(true);
         }
+        let Some(token) = self.send_service("settings", id, data, cx) else {
+            return false;
+        };
+        self.session_browser
+            .builtin
+            .pending
+            .insert(token, (id, generation));
+        true
     }
 
     pub(super) fn receive_builtin_browser(
@@ -187,10 +226,16 @@ impl Workbench {
             let Some((row, generation)) = browser.pending.remove(&token) else {
                 return false;
             };
-            if data.is_err()
-                && row == id
-                && let Some(tabs) = browser.rows.get_mut(&id)
-            {
+            if data.is_ok() || row != id {
+                return true;
+            }
+            let Some(generation) = generation else {
+                if self.active == id {
+                    self.builtin_link_failed(cx);
+                }
+                return true;
+            };
+            if let Some(tabs) = browser.rows.get_mut(&id) {
                 if let Some(page) = tabs.pages.iter_mut().find(|p| p.generation == generation) {
                     page.error = true;
                 } else if tabs.pages.is_empty() {

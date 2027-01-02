@@ -2,6 +2,78 @@
 use super::{CASES, Harness, Message, MouseButton, bounds, px, size};
 
 #[test]
+fn thread_link_menu_keeps_only_copy_available_for_files_without_a_workspace() {
+    let file = "C:/notes/readme.txt:8";
+    let mut h = Harness::new(
+        false,
+        true,
+        680.,
+        640.,
+        vec![Message::Assistant(format!("[Notes]({file})"))],
+    );
+    h.update(|app, _, cx| {
+        app.sessions[0].project.clear();
+        cx.notify();
+    });
+    h.draw();
+    let point = h.read(|app, _| app.thread.visible_link(file)).unwrap();
+    h.window.simulate_click(point, MouseButton::Right);
+    h.draw();
+    for id in ["link-menu-open", "link-menu-reveal"] {
+        h.window
+            .simulate_click(bounds(id).unwrap().center(), MouseButton::Left);
+        h.draw();
+        assert!(h.read(|app, _| app.links.showing()));
+    }
+    h.window.simulate_keystroke("down");
+    h.window.simulate_keystroke("enter");
+    h.draw();
+    h.read(|app, cx| {
+        assert!(!app.links.showing());
+        assert_eq!(
+            cx.read_from_clipboard().unwrap().text().as_deref(),
+            Some(r"C:\notes\readme.txt")
+        );
+    });
+}
+
+#[test]
+fn thread_link_menu_copies_the_clicked_target_and_visible_label() {
+    let address = "https://example.org/a(b)?view=full#read";
+    let file = "file:///C:/demo/my%20guide.md#L4";
+    let reply = format!("[Guide]({file}) · [Docs **for** `Rust`]({address})");
+    let mut h = Harness::new(true, false, 680., 640., vec![Message::Assistant(reply)]);
+    h.update(|app, _, cx| {
+        app.sessions[0].project = "C:/demo".into();
+        cx.notify();
+    });
+    h.draw();
+    for (link, item, expected) in [
+        (file, "link-menu-path", r"C:\demo\my guide.md"),
+        (address, "link-menu-copy", address),
+        (
+            address,
+            "link-menu-markdown",
+            r"[Docs for Rust](https://example.org/a\(b\)?view=full#read)",
+        ),
+    ] {
+        let point = h.read(|app, _| app.thread.visible_link(link)).unwrap();
+        h.window.simulate_click(point, MouseButton::Right);
+        h.draw();
+        h.window
+            .simulate_click(bounds(item).unwrap().center(), MouseButton::Left);
+        h.draw();
+        h.read(|app, cx| {
+            assert!(!app.links.showing());
+            assert_eq!(
+                cx.read_from_clipboard().unwrap().text().as_deref(),
+                Some(expected)
+            );
+        });
+    }
+}
+
+#[test]
 fn chat_math_fraction_paints_a_rule_and_copies_the_selected_tex() {
     let latex = "\\frac{\\text{first\nline}}{c}";
     let mut h = Harness::new(
