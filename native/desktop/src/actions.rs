@@ -628,7 +628,11 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         let id = self.draft_session_id(project);
+        let reopening = id != self.active && self.sessions[id].live.checked.is_some();
         self.open_session(id, window, cx);
+        if reopening && self.active == id {
+            self.refresh_reused_draft_agent(cx);
+        }
     }
 
     pub(crate) fn leave_active_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {

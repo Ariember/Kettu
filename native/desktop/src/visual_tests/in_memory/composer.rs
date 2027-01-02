@@ -1016,6 +1016,37 @@ fn new_session_uses_the_last_used_agent_without_restarting() {
         assert!(app.composer.open_menu.is_none());
         assert_eq!(app.sessions[app.active].live.agent_id, "claude-code");
         assert!(app.sessions[app.active].live.checking.is_some());
+
+        app.fixture_native_host(window, cx);
+        let draft = app.active;
+        let mut agent = json!({"id":"claude-code","name":"Claude Code","state":"available",
+            "model":"one","models":[{"id":"one","name":"One"},{"id":"two","name":"Two"}],"modes":[]});
+        let token = app.sessions[draft].live.checking.unwrap();
+        app.fixture_update(
+            json!({"op":"agent","id":draft,"token":token,"agent":agent}),
+            window,
+            cx,
+        );
+        app.open_session(0, window, cx);
+        agent["model"] = json!("two");
+        app.fixture_update(json!({"op":"agents","agents":[agent]}), window, cx);
+        app.new_session(None, window, cx);
+        assert_eq!(app.active, draft);
+        let token = app.sessions[draft].live.checking.expect("refresh reused draft");
+        app.fixture_update(
+            json!({"op":"agent","id":draft,"token":token,"agent":agent}),
+            window,
+            cx,
+        );
+        let slot = &mut app.sessions[draft].live;
+        assert_eq!(slot.checked.as_ref().unwrap().model.as_deref(), Some("two"));
+        slot.picked_model = true;
+        slot.checked.as_mut().unwrap().model = Some("one".into());
+        app.open_session(0, window, cx);
+        app.new_session(None, window, cx);
+        let slot = &app.sessions[draft].live;
+        assert!(slot.checking.is_none());
+        assert_eq!(slot.checked.as_ref().unwrap().model.as_deref(), Some("one"));
     });
 }
 

@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value, json};
 
 pub(super) use cache::contains_secret_pattern;
+pub use cache::remember_model;
 use cache::{load_profile_cache, project_live_models, project_live_modes, safe_text};
 use catalog::{
     AGENT_COLORS, AGENT_NAME_CHARS, CATALOG, find_harness, harness_of, is_agent_id,
@@ -313,6 +314,9 @@ fn agents_with_env(
         if has_bindings {
             let id = agent["id"].as_str().ok_or("invalid_settings")?.to_owned();
             provider_choices.append(profile, &id, &mut agent)?;
+            if let Some(entry) = cached_opts {
+                entry.restore_provider_model(&mut agent, provider_cfg);
+            }
         }
         live_agents.push(agent);
     }

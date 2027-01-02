@@ -422,6 +422,35 @@ pub(crate) fn error_label(error: &str, t: Theme) -> &'static str {
 }
 
 impl Workbench {
+    // New Session reuses a project's blank row. Its automatic selection may
+    // predate a model change in another conversation.
+    pub(crate) fn refresh_reused_draft_agent(&mut self, cx: &mut Context<Self>) {
+        if !self.native_host()
+            || !self.settings.use_last_agent
+            || self.settings.default_agent_id.is_some()
+            || self.composer.has_pending_input(cx)
+        {
+            return;
+        }
+        let Some(live) = &self.live else { return };
+        let Some(preferred) = live.initial_agent(self.settings.last_used_agent.as_deref(), false)
+        else {
+            return;
+        };
+        let slot = &mut self.sessions[self.active].live;
+        if slot.picked_model || slot.picked_mode || slot.preview.is_some() {
+            return;
+        }
+        if let Some(checked) = &slot.checked
+            && live.agents().iter().any(|agent| {
+                agent.id == preferred && (agent.id != checked.id || agent.model != checked.model)
+            })
+        {
+            slot.checked = None;
+            self.check_live_agent(preferred.to_owned(), cx);
+        }
+    }
+
     // A background check may finish while the picker previews another agent.
     // Keep the composer's effort and speed independent of that preview.
     pub(crate) fn ensure_draft_options(&mut self, cx: &mut Context<Self>) {

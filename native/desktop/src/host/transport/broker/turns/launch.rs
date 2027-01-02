@@ -281,8 +281,18 @@ impl Local {
         } else {
             PathBuf::from(project)
         };
-        let mut plan =
-            self.plan_turn(profile, agent, base, None, model, mode, effort, text, None)?;
+        // Keep the encoded provider choice. The launch plan holds the upstream id.
+        let mut plan = self.plan_turn(
+            profile,
+            agent,
+            base,
+            None,
+            model.clone(),
+            mode,
+            effort,
+            text,
+            None,
+        )?;
         let turn = &mut plan.turn;
         let mut options = json!({});
         if let Some(value) = &turn.effort {
@@ -437,7 +447,9 @@ impl Local {
                 resume,
                 inbox.responses,
             )
-            .map_err(committed)
+            .map_err(committed)?;
+        self.remember_selection(profile, &session, agent, model.as_deref(), inbox.responses);
+        Ok(())
     }
 }
 

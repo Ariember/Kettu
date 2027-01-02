@@ -74,6 +74,41 @@ pub(crate) struct CachedAgentOptions {
     pub(crate) pinned: Vec<String>,
 }
 
+impl CachedAgentOptions {
+    pub(super) fn restore_provider_model(
+        &self,
+        agent: &mut Value,
+        provider: Option<&CachedAgentProviderConfig>,
+    ) {
+        let key = find_unique_select_option(&self.config, "model").map_or("model", |v| &v.id);
+        let Some(model) = self.remembered.get(key) else {
+            return;
+        };
+        let Some((id, _)) = model
+            .strip_prefix(PROVIDER_MODEL_PREFIX)
+            .and_then(|v| v.split_once('/'))
+        else {
+            return;
+        };
+        // A provider without a pinned model can reuse its last choice.
+        match provider.and_then(|p| p.default_selection.as_ref()) {
+            None => {}
+            Some(CachedDefaultSelection::Provider {
+                provider_id,
+                model: None,
+            }) if provider_id == id => {}
+            Some(_) => return,
+        }
+        if agent["state"] != "unavailable"
+            && agent["models"]
+                .as_array()
+                .is_some_and(|choices| choices.iter().any(|choice| choice["id"] == *model))
+        {
+            agent["model"] = json!(model);
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CachedProviderBinding {
     pub(crate) provider_id: String,
@@ -155,6 +190,114 @@ fn read_state_json(profile: &Path, filename: &str) -> ReadOutcome {
         Ok(None) => ReadOutcome::Missing,
         Err(_) => ReadOutcome::Invalid,
     }
+}
+
+/// A native probe can supply the first model list before a compatibility
+/// worker has ever populated agent-options.json.
+pub fn remember_model(
+    profile: &Path,
+    agent: &str,
+    model: &str,
+    selection: &Value,
+) -> Result<bool, &'static str> {
+    use crate::desktop::jobs::storage::{now_ms, read_safe_json, write_compact_json_atomic};
+
+    if !is_agent_id(agent) || !valid_id(model) {
+        return Err("invalid_request");
+    }
+    let path = ["state", "agent-options.json"];
+    let mut doc = read_safe_json(profile, &path, MAX_STATE_FILE_BYTES)?
+        .unwrap_or_else(|| json!({"version":1,"agents":{}}));
+    if doc["version"] != 1 {
+        return Err("request_failed");
+    }
+    let entry = doc["agents"]
+        .as_object_mut()
+        .ok_or("request_failed")?
+        .entry(agent)
+        .or_insert_with(|| {
+            json!({"agentId":agent,"config":[],"remembered":{},"levels":{},
+            "provisional":true,"observedAt":now_ms()})
+        });
+    let config = entry["config"].as_array_mut().ok_or("request_failed")?;
+    let mut options = config
+        .iter()
+        .filter(|item| item["category"] == "model" && item["type"] == "select");
+    let current = options.next();
+    if options.next().is_some() {
+        return Err("operation_restricted");
+    }
+    let key = current
+        .map_or(Some("model"), |item| item["id"].as_str())
+        .filter(|id| valid_id(id) && !is_prototype_key(id))
+        .ok_or("request_failed")?
+        .to_owned();
+    let listed = current
+        .and_then(|item| item["choices"].as_array())
+        .is_some_and(|list| list.iter().any(|choice| choice["value"] == model));
+    let choices = selection["models"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    let offered = selection["id"] == agent && choices.iter().any(|choice| choice["id"] == model);
+    if !listed && !offered {
+        return Err("invalid_model");
+    }
+    // Provider models must always come from current, enabled bindings.
+    // User-defined models are projected separately from the settings.
+    let official = &choices[..(selection["customModelStart"]
+        .as_u64()
+        .map_or(choices.len(), |n| n as usize))
+    .min(choices.len())];
+    let mut learned = false;
+    if !listed
+        && !model.starts_with(PROVIDER_MODEL_PREFIX)
+        && (current.is_none() || official.iter().any(|choice| choice["id"] == model))
+    {
+        let wire_choice = |choice: &Value| {
+            let id = choice["id"]
+                .as_str()
+                .filter(|id| valid_id(id) && !id.starts_with(PROVIDER_MODEL_PREFIX))?;
+            let name = choice["name"]
+                .as_str()
+                .filter(|s| valid_id(s))
+                .unwrap_or(id);
+            Some(json!({"value":id,"name":name}))
+        };
+        if let Some(item) = config.iter_mut().find(|item| item["id"] == key) {
+            if item["category"] != "model" || item["type"] != "select" {
+                return Err("operation_restricted");
+            }
+            let picked = official
+                .iter()
+                .find(|item| item["id"] == model)
+                .and_then(wire_choice)
+                .ok_or("invalid_model")?;
+            item["choices"]
+                .as_array_mut()
+                .ok_or("request_failed")?
+                .push(picked);
+        } else {
+            let models = official.iter().filter_map(wire_choice).collect::<Vec<_>>();
+            config.push(
+                json!({"id":key,"name":"Model","category":"model","type":"select",
+                "value":model,"choices":models}),
+            );
+        }
+        learned = true;
+    }
+    let remembered = entry
+        .as_object_mut()
+        .ok_or("request_failed")?
+        .entry("remembered")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .ok_or("request_failed")?;
+    if !learned && remembered.get(&key).and_then(Value::as_str) == Some(model) {
+        return Ok(false);
+    }
+    remembered.insert(key, json!(model));
+    write_compact_json_atomic(profile, &path, &doc)?;
+    Ok(true)
 }
 
 /// Loads profile state files with fail-closed behavior for `state/agent-providers.json`
@@ -940,15 +1083,12 @@ pub(crate) fn project_models_from_config(
     } else {
         Some(option.value.as_str())
     };
-    let candidate = remembered
+    // A removed model or a provider-only id cannot mask a valid CLI default.
+    let value = remembered
         .and_then(|rem| rem.get(&option.id).map(String::as_str))
-        .or(own);
-    let value = candidate
-        .filter(|val| {
-            choices
-                .iter()
-                .any(|c| c.get("id").and_then(Value::as_str) == Some(*val))
-        })
+        .into_iter()
+        .chain(own)
+        .find(|val| choices.iter().any(|c| c["id"] == *val))
         .map(ToString::to_string);
 
     ProjectedSelection {
@@ -1798,6 +1938,84 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.path);
         }
+    }
+
+    #[test]
+    fn remembered_model_uses_the_agent_option_key_and_preserves_other_preferences() {
+        let dir = TempProfile::new("remembered-model");
+        let file = "state/agent-options.json";
+        let mut original = json!({
+            "version":1,
+            "agents":{"codex":{
+                "config":[{"id":"pick","name":"Model","category":"model","type":"select",
+                  "value":"one","choices":[{"value":"one","name":"One"},{"value":"two","name":"Two"}]}],
+                "remembered":{"mode":"read-only","pick":"one"},
+                "pinned":["one"], "rememberedEfforts":{"one":"medium"}
+            }},
+            "commands":{"codex":{"latest":[]}}
+        });
+        dir.write(file, &original.to_string());
+        assert_eq!(
+            remember_model(dir.path(), "codex", "two", &Value::Null),
+            Ok(true)
+        );
+        assert_eq!(
+            remember_model(dir.path(), "codex", "two", &Value::Null),
+            Ok(false)
+        );
+        assert_eq!(
+            remember_model(dir.path(), "codex", "removed", &Value::Null),
+            Err("invalid_model")
+        );
+        original["agents"]["codex"]["remembered"]["pick"] = json!("two");
+        let ReadOutcome::Loaded(stored) = read_state_json(dir.path(), "agent-options.json") else {
+            panic!("missing options")
+        };
+        assert_eq!(stored, original);
+        let cache = load_profile_cache(dir.path()).unwrap();
+        let offered = project_live_models("codex", cache.options.get("codex"), false, &[]);
+        assert_eq!(offered.value.as_deref(), Some("two"));
+        original["agents"]["codex"]["config"][0]["choices"]
+            .as_array_mut()
+            .unwrap()
+            .pop();
+        dir.write(file, &original.to_string());
+        let cache = load_profile_cache(dir.path()).unwrap();
+        let offered = project_live_models("codex", cache.options.get("codex"), false, &[]);
+        assert_eq!(offered.value.as_deref(), Some("one"));
+    }
+
+    #[test]
+    fn remembered_model_respects_provider_bindings_and_removed_choices() {
+        let dir = TempProfile::new("remembered-provider");
+        let model = "kettu-provider:relay/vendor/large";
+        let mut agent =
+            json!({"id":"codex","models":[{"id":"one","name":"One"},{"id":model}],"model":"one"});
+        assert_eq!(remember_model(dir.path(), "codex", model, &agent), Ok(true));
+        let cache = load_profile_cache(dir.path()).unwrap();
+        let entry = &cache.options["codex"];
+        assert!(entry.config.is_empty());
+        let mut pinned = CachedAgentProviderConfig {
+            default_selection: Some(CachedDefaultSelection::Official),
+            ..Default::default()
+        };
+        entry.restore_provider_model(&mut agent, Some(&pinned));
+        assert_eq!(agent["model"], "one");
+        for (id, fixed) in [("other", None), ("relay", Some("small")), ("relay", None)] {
+            pinned.default_selection = Some(CachedDefaultSelection::Provider {
+                provider_id: id.into(),
+                model: fixed.map(str::to_owned),
+            });
+            entry.restore_provider_model(&mut agent, Some(&pinned));
+            if fixed.is_some() || id == "other" {
+                assert_eq!(agent["model"], "one");
+            }
+        }
+        assert_eq!(agent["model"], model);
+        agent["models"].as_array_mut().unwrap().pop();
+        agent["model"] = json!("one");
+        entry.restore_provider_model(&mut agent, None);
+        assert_eq!(agent["model"], "one");
     }
 
     #[test]

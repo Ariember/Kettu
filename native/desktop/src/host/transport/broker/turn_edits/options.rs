@@ -362,6 +362,10 @@ impl Local {
             None => self.turns.edit_writer(session, id)?,
         };
         let queued = writer.set_control(kind, value, now_ms() as u64)?;
+        if kind == "model" {
+            let agent = writer.agent.clone();
+            self.remember_selection(path, session, &agent, Some(value), responses);
+        }
         if !queued {
             self.refresh_edit(path, resume, id, responses)?
         }

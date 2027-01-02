@@ -31,6 +31,73 @@ impl Preview {
 }
 
 impl Local {
+    fn remember_agent(
+        &mut self,
+        path: &Path,
+        agent: &str,
+        responses: &Sender<Event>,
+    ) -> ResultOf<()> {
+        if self.raw["general"]["lastUsedAgent"] == agent {
+            return Ok(());
+        }
+        let (_, updated) = settings::service(
+            path,
+            &self.raw,
+            &self.settings,
+            &json!({"action":"patch","patch":{"general":{"lastUsedAgent":agent}}}),
+            self.system_zh,
+            self.launch_zh,
+        )?;
+        let (raw, snapshot) = updated.ok_or("request_failed")?;
+        self.raw = raw;
+        self.settings = snapshot;
+        services::notify(
+            responses,
+            "settings",
+            vec![json!({
+                "event":"updated","revision":self.settings["revision"],"settings":self.settings
+            })],
+        )
+    }
+
+    // The session or option change is already committed. A preference write
+    // failure must not report the prompt as unsent or cause a duplicate send.
+    pub(super) fn remember_selection(
+        &mut self,
+        path: &Path,
+        session: &str,
+        agent: &str,
+        model: Option<&str>,
+        responses: &Sender<Event>,
+    ) {
+        if let Err(reason) = self.remember_agent(path, agent, responses) {
+            eprintln!("Could not remember the last used agent ({reason}).");
+        }
+        if let Some(model) = model {
+            let selection = self
+                .turn_edits
+                .selections
+                .get(session)
+                .filter(|s| s["id"] == agent)
+                .or_else(|| {
+                    self.agents.as_ref()?["agents"]
+                        .as_array()?
+                        .iter()
+                        .find(|a| a["id"] == agent)
+                })
+                .unwrap_or(&Value::Null);
+            match agents::remember_model(path, agent, model, selection) {
+                Ok(true) => {
+                    if let Err(reason) = self.provider_agents_changed(path, responses) {
+                        eprintln!("Could not refresh the remembered model ({reason}).");
+                    }
+                }
+                Ok(false) => {}
+                Err(reason) => eprintln!("Could not remember the chosen model ({reason})."),
+            }
+        }
+    }
+
     // A preview may be revisited while its CLI is still starting. Share the
     // read for that exact agent and project, but only answer the latest token.
     fn start_agent_check(
@@ -93,6 +160,16 @@ impl Local {
         let token = &request["token"];
         let frame = match result {
             Ok(mut agent) => {
+                // A probe returns the CLI or provider default. Preserve a
+                // remembered provider choice only while it is still offered.
+                if let Some(model) = preview.agent["model"].as_str()
+                    && model.starts_with("kettu-provider:")
+                    && agent["models"]
+                        .as_array()
+                        .is_some_and(|choices| choices.iter().any(|c| c["id"] == model))
+                {
+                    agent["model"] = json!(model);
+                }
                 for field in ["draftModel", "draftEffort"] {
                     if let Some(value) = preview.agent.get(field) {
                         agent[field] = value.clone();
@@ -233,6 +310,99 @@ impl Local {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn last_used_agent_and_model_survive_a_fresh_draft_and_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("isolated");
+        integration::fixture(root.path(), &project);
+        let path = resolve_profile(Some(root.path()), false).unwrap();
+        let _lock = ProfileLock::acquire(&path).unwrap();
+        let mut local = Local::load(Target::Live { zh: false }, &path).unwrap();
+        let (responses, events) = async_channel::unbounded();
+        let mut workspace = Workspace::new(&responses, Workspace::terminals(&responses));
+        let mut resume = Resume::new(Some(&catalog::catalog(&path).unwrap()));
+        let reply = resume
+            .archives
+            .sessions_with_state(
+                &path,
+                &json!({"action":"createLocal","agentId":"codex","options":{"model":"one"},
+                "projectPath":project}),
+                &resume.projects,
+                &resume.sessions,
+                None,
+                now_ms() as u64,
+            )
+            .unwrap();
+        resume.update_directory("sessions", &reply).unwrap();
+        let key = reply["session"]["id"].as_str().unwrap();
+        resume
+            .rows
+            .insert("1".into(), json!({"op":"open","session":key,"epoch":1}));
+        let preview = json!({"id":"codex","model":"one","models":[
+            {"id":"one","name":"One"},{"id":"two","name":"Two"}
+        ]});
+        local.turn_edits.selections.insert(key.into(), preview);
+        let mut options = |data: Value| {
+            local
+                .turn_edit(
+                    &path,
+                    &mut resume,
+                    1,
+                    "options",
+                    &data,
+                    &mut workspace,
+                    &responses,
+                )
+                .unwrap()
+        };
+        let menu = options(json!({"action":"list","epoch":1}));
+        assert_eq!(menu["groups"][0]["choices"][0]["selected"], true);
+        let changed = options(json!({"action":"set","epoch":1,"kind":"model","index":1,
+            "revision":menu["revision"]}));
+        assert_eq!(changed["queued"], false);
+        assert_eq!(local.settings["general"]["lastUsedAgent"], "codex");
+        assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|event| {
+            let Update::Service(frame) = event.unwrap().update else {
+                return false;
+            };
+            let (token, data) = frame.service_reply();
+            token == 0 && data.unwrap()["settings"]["general"]["lastUsedAgent"] == "codex"
+        }));
+        let mut check_draft = |local: &mut Local| {
+            let agents = local.agents.as_mut().unwrap();
+            assert_eq!(agents["defaultAgent"], "codex");
+            // The test machine need not have Codex installed.
+            let codex = agents["agents"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|agent| agent["id"] == "codex")
+                .unwrap();
+            codex["state"] = json!("unchecked");
+            let request = CommandLine {
+                v: VERSION,
+                id: 2,
+                request: Request::CheckAgent {
+                    token: 2,
+                    project: String::new(),
+                    agent: "codex".into(),
+                    preview: false,
+                    accept: None,
+                    model: None,
+                },
+            };
+            let draft = local
+                .select_agent(&path, &mut resume, &mut workspace, &request)
+                .unwrap()
+                .unwrap();
+            assert_eq!(draft["agent"]["model"], "two");
+        };
+        check_draft(&mut local);
+        let mut reopened = Local::load(Target::Live { zh: false }, &path).unwrap();
+        reopened.agents = Some(agents::agents(&path, &reopened.registered_agents()).unwrap());
+        check_draft(&mut reopened);
+    }
 
     #[test]
     fn cached_preview_is_selectable_while_the_project_check_is_pending() {
