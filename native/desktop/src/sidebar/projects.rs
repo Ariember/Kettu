@@ -3,6 +3,7 @@
 pub(crate) mod edit_dialog;
 pub(crate) mod edit_model;
 pub(crate) mod folder_change;
+mod remove_dialog;
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -169,6 +170,9 @@ pub(crate) enum PendingOp {
         name: String,
         force: bool,
     },
+    RemoveProject {
+        path: String,
+    },
     UnarchiveProject {
         path: String,
         name: String,
@@ -210,6 +214,7 @@ impl PendingOp {
             Self::RescanProject { .. } => "rescan",
             Self::ArchiveCheck { .. } => "archiveCheck",
             Self::ArchiveProject { .. } => "archive",
+            Self::RemoveProject { .. } => "remove",
             Self::UnarchiveProject { .. } => "unarchive",
             Self::EditorsList => "editorsList",
             Self::EditorsOpen => "editorsOpen",
@@ -273,7 +278,8 @@ impl ProjectsMetaState {
             | PendingOp::EditProject { path: p, .. }
             | PendingOp::RescanProject { path: p }
             | PendingOp::ArchiveCheck { path: p, .. }
-            | PendingOp::ArchiveProject { path: p, .. } => p == path,
+            | PendingOp::ArchiveProject { path: p, .. }
+            | PendingOp::RemoveProject { path: p } => p == path,
             PendingOp::SetSessionSort {
                 target: SortTarget::Project(p),
             } => p == path,
@@ -361,6 +367,7 @@ pub(crate) struct SidebarProjectsState {
     pub(crate) collapsed_groups: HashSet<String>,
     pub(crate) confirm_archive: Option<ArchiveConfirmState>,
     pub(crate) edit_dialog: Option<edit_dialog::EditProjectDialogState>,
+    remove_dialog: Option<remove_dialog::RemoveProjectDialog>,
     pub(crate) folder_change: folder_change::FolderChangeState,
     pub(super) editor: Option<ProjectEditor>,
     editor_sub: Option<Subscription>,
@@ -376,6 +383,7 @@ impl SidebarProjectsState {
         self.meta.disconnect();
         self.confirm_archive = None;
         self.edit_dialog = None;
+        self.remove_dialog = None;
         self.folder_change.disconnect();
         self.close_editor();
     }

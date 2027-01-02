@@ -81,6 +81,132 @@ fn removed(h: &mut Harness, key: &str) {
 }
 
 #[test]
+fn project_remove_from_sidebar_confirms_without_opening_the_git_pane() {
+    use super::{open_project_menu, projects_click};
+
+    for (zh, dark, width, height) in CASES {
+        let (mut h, commands, ids) = setup(zh, dark, width, height);
+        h.update(|app, window, cx| {
+            if dark {
+                app.open_session(ids[0], window, cx);
+            } else {
+                app.select_live_project("example".into(), window, cx);
+            }
+            if app.layout.narrow && !app.layout.drawer {
+                app.toggle_sidebar(cx);
+            }
+            if !dark {
+                app.composer.focus(window, cx);
+            }
+        });
+        h.draw();
+        if !dark {
+            h.window.simulate_input("keep this draft");
+            h.draw();
+            h.read(|app, cx| assert_eq!(app.composer.value(cx), "keep this draft"));
+        }
+        let original_pane = h.read(|app, _| app.pane);
+        let project_requests = || {
+            std::iter::from_fn(|| commands.try_recv().ok())
+                .filter_map(|line| match line.request {
+                    Request::Service {
+                        service: "projects",
+                        token,
+                        data,
+                    } => Some((line.id, token, data)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        // Discard startup list and folder status requests.
+        let _ = project_requests();
+        for cancel in [true, false] {
+            open_project_menu(&mut h);
+            projects_click(&mut h, "proj-menu-remove");
+            h.read(|app, _| {
+                assert_eq!(app.pane, original_pane);
+                assert!(!app.live_worktrees.visible);
+                assert!(app.has_blocking_non_overlay_popup());
+                assert!(!app.sidebar.has_popup());
+            });
+            assert!(bounds("project-remove-confirm").is_ok());
+            if cancel {
+                projects_click(&mut h, "project-remove-cancel");
+            } else {
+                h.window.simulate_keystroke("tab");
+                h.draw();
+                h.window.simulate_keystroke("shift-tab");
+                h.draw();
+                h.window.simulate_keystroke("escape");
+                h.draw();
+            }
+            assert!(bounds("project-remove-confirm").is_err());
+            h.update(|app, window, cx| assert!(app.focus.contains_focused(window, cx)));
+            assert!(bounds("folder-btn:example").is_ok());
+            assert!(project_requests().is_empty());
+        }
+
+        open_project_menu(&mut h);
+        projects_click(&mut h, "proj-menu-remove");
+        projects_click(&mut h, "project-remove-confirm");
+        projects_click(&mut h, "project-remove-confirm");
+        h.window.simulate_keystroke("escape");
+        h.draw();
+        let requests = project_requests();
+        assert_eq!(requests.len(), 1);
+        let (id, token, data) = &requests[0];
+        assert_eq!(*id, 0);
+        assert_eq!(*data, json!({"action":"remove","handle":"example"}));
+        assert!(bounds("project-remove-confirm").is_ok());
+        h.update(|app, window, cx| {
+            app.fixture_update(
+                json!({"op":"service","service":"projects","id":0,"token":token,"error":"session_busy"}),
+                window, cx,
+            );
+        });
+        h.draw();
+        assert!(bounds("project-remove-error").is_ok());
+        assert!(bounds("folder-btn:example").is_ok());
+        projects_click(&mut h, "project-remove-confirm");
+        let retry = project_requests();
+        assert_eq!(retry.len(), 1);
+        assert_ne!(retry[0].1, *token);
+        assert_eq!(retry[0].2, *data);
+        for key in ["first", "second", "third"] {
+            removed(&mut h, key);
+        }
+        let background = h.update(|app, window, cx| {
+            let mut draft = crate::Session::blank("example".into(), app.theme);
+            draft.draft = "unsent".into();
+            let background = app.sessions.len();
+            app.sessions.push(draft);
+            app.fixture_update(
+                json!({"op":"service","service":"projects","id":0,"token":retry[0].1,
+                    "data":{"action":"remove","removedPath":"example"}}),
+                window,
+                cx,
+            );
+            background
+        });
+        h.draw();
+        assert!(bounds("project-remove-confirm").is_err());
+        assert!(bounds("folder-btn:example").is_err());
+        h.read(|app, cx| {
+            assert_eq!(app.pane, original_pane);
+            assert!(app.live.as_ref().unwrap().project("example").is_none());
+            assert!(ids.iter().all(|&id| !app.sessions[id].session_available()));
+            assert!(app.sessions[app.active].is_draft());
+            assert!(app.sessions[app.active].project.is_empty());
+            assert_eq!(app.sessions[background].draft, "unsent");
+            assert!(app.sessions[background].project.is_empty());
+            if !dark {
+                assert_eq!(app.composer.value(cx), "keep this draft");
+            }
+        });
+    }
+}
+
+#[test]
 fn native_delete_inspection_displays_queue_and_keeps_unverified_worktree() {
     use kettu_host_core::desktop::catalog::management::Management;
     use std::fs;

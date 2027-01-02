@@ -820,27 +820,33 @@ impl Workbench {
             self.new_session(Some(path), window, cx);
             return;
         }
-        let project_changed = {
-            let session = &mut self.sessions[self.active];
-            if session.project != path {
-                session.project = path;
-                session.live.disconnect();
-                session.live.agent_id.clear();
-                session.agent = mark("");
+        self.set_live_draft_project(self.active, path, cx);
+        self.composer.focus(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn set_live_draft_project(
+        &mut self,
+        id: usize,
+        path: String,
+        cx: &mut Context<Self>,
+    ) {
+        let session = &mut self.sessions[id];
+        if session.project != path {
+            session.project = path;
+            session.live.disconnect();
+            session.live.agent_id.clear();
+            session.agent = mark("");
+            if id == self.active {
                 if session.project.is_empty() {
                     self.composer.reset_launch_mode();
                 }
-                true
-            } else {
-                false
+                self.discard_prepared_session(cx);
             }
-        };
-        if project_changed {
-            self.discard_prepared_session(cx);
         }
-        self.check_initial_agent(cx);
-        self.composer.focus(window, cx);
-        cx.notify();
+        if id == self.active {
+            self.check_initial_agent(cx);
+        }
     }
 
     pub(super) fn live_request(&mut self, id: usize, request: Request) -> Result<Request, String> {

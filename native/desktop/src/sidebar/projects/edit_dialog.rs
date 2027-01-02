@@ -175,7 +175,9 @@ fn scope_pill_tone(scope: &str) -> PillTone {
 
 impl Workbench {
     pub(crate) fn edit_project_dialog_open(&self) -> bool {
-        self.sidebar.projects.edit_dialog.is_some() || self.folder_change_dialog_open()
+        self.sidebar.projects.edit_dialog.is_some()
+            || self.sidebar.projects.remove_dialog.is_some()
+            || self.folder_change_dialog_open()
     }
 
     pub(crate) fn close_edit_project_dialog(&mut self, cx: &mut Context<Self>) {
@@ -481,6 +483,9 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        if self.sidebar.projects.remove_dialog.is_some() {
+            return crate::settings::themes::protected(|| self.render_project_remove_dialog(w, cx));
+        }
         if let Some(dialog) = self.render_folder_change_dialog(w, h, window, cx) {
             return Some(dialog);
         }
@@ -1350,7 +1355,6 @@ impl Workbench {
                 )
                 .when(!saving, |b| {
                     b.on_click(cx.listener(move |this, _, window, cx| {
-                        this.close_edit_project_dialog(cx);
                         this.open_project_remove_confirm(path_for_remove.clone(), window, cx);
                     }))
                 }),

@@ -1392,6 +1392,70 @@ fn daily_services_share_the_locked_profile_and_never_wake_node() {
 }
 
 #[test]
+fn project_remove_notifies_only_revoked_sessions() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = resolve_profile(Some(root.path()), false).unwrap();
+    let _lock = ProfileLock::acquire(&profile).unwrap();
+    let state = profile.join("state");
+    fs::create_dir_all(&state).unwrap();
+    let names = ["alpha", "beta"];
+    let projects = names.map(|name| {
+        let folder = root.path().join(name);
+        fs::create_dir(&folder).unwrap();
+        json!({"path":folder,"name":name,"addedAt":100,"lastOpenedAt":100})
+    });
+    let sessions = names.map(|name| {
+        json!({
+            "id":name,"agentId":"codex","acpSessionId":name,"origin":"user","parentId":null,
+            "projectPath":root.path().join(name),"title":name,"createdAt":100,"updatedAt":200,
+            "lastViewedAt":200,"description":null,"branch":null
+        })
+    });
+    for (name, rows) in [("projects", projects), ("sessions", sessions)] {
+        fs::write(
+            state.join(format!("{name}.json")),
+            json!({"version":1,(name):rows}).to_string(),
+        )
+        .unwrap();
+    }
+    let (responses, events) = bounded(8);
+    let mut local = Local::load(Target::Live { zh: false }, &profile).unwrap();
+    let catalog = catalog::catalog(&profile).unwrap();
+    let mut resume = Resume::new(Some(&catalog));
+    let mut workspace = Workspace::new(&responses, Workspace::terminals(&responses));
+    workspace.directory = Directory::from_catalog(&catalog, &resume);
+    assert!(resume.has_session("alpha") && resume.has_session("beta"));
+    let (_, handle) = resume
+        .projects
+        .iter()
+        .find(|(path, _)| Path::new(path).ends_with("alpha"))
+        .unwrap();
+    let request = json!({"action":"remove","handle":handle});
+    let mut remove = |resume: &mut Resume| {
+        local.service(
+            &profile,
+            resume,
+            0,
+            "projects",
+            &request,
+            &mut workspace,
+            &responses,
+        )
+    };
+    assert_eq!(remove(&mut resume).unwrap()["action"], "remove");
+    assert!(!resume.has_session("alpha") && resume.has_session("beta"));
+    let Update::Service(frame) = events.try_recv().unwrap().unwrap().update else {
+        panic!("missing session removal notification")
+    };
+    assert_eq!(
+        frame.service_reply(),
+        (0, Ok(json!({"event":"removed","key":"alpha"})))
+    );
+    assert_eq!(remove(&mut resume), Err("project_unavailable"));
+    assert!(events.is_empty());
+}
+
+#[test]
 fn opening_a_folder_at_launch_registers_it_without_starting_an_agent_host() {
     let temp = tempfile::tempdir().unwrap();
     let folder = temp.path().join("opened from launch");

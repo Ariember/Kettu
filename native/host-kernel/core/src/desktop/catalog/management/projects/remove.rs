@@ -1,4 +1,5 @@
 use super::*;
+use crate::desktop::history::is_valid_sha256_hex;
 use rusqlite::{Connection, OpenFlags, params};
 
 fn write_atomic_json(profile: &Path, segments: &[&str], value: &Value) -> ResultOf<()> {
@@ -207,6 +208,20 @@ fn find_folder_owner<'a>(
         })
 }
 
+fn has_restricted_session_state(row: &Value) -> bool {
+    if !row["draftedOn"].is_null() || !row["promptPrefixSnapshot"].is_null() {
+        return true;
+    }
+    // Drop only the reference with the session. The agent host sweeps shared prefix files.
+    let prefix = &row["promptPrefixRef"];
+    if prefix.is_null() {
+        return false;
+    }
+    prefix["acpSessionId"].as_str().is_none_or(str::is_empty)
+        || prefix["acpSessionId"] != row["acpSessionId"]
+        || !prefix["hash"].as_str().is_some_and(is_valid_sha256_hex)
+}
+
 pub(super) fn execute(
     manager: &mut Management,
     profile: &Path,
@@ -280,12 +295,7 @@ pub(super) fn execute(
         if !session.waiting_decisions.is_empty() || session.has_pending_carry || has_busy_state {
             return Err("session_busy");
         }
-        let has_restricted_state = raw_row.is_some_and(|r| {
-            ["draftedOn", "promptPrefixRef", "promptPrefixSnapshot"]
-                .iter()
-                .any(|field| r.get(*field).is_some_and(|v| !v.is_null()))
-        });
-        if has_restricted_state {
+        if raw_row.is_some_and(has_restricted_session_state) {
             return Err(RESTRICTED);
         }
         if removed_set.insert(session.id.clone()) {

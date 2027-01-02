@@ -380,6 +380,69 @@ fn remove_cleans_durable_state_preserves_routines_and_shared_owners_and_fails_cl
 }
 
 #[test]
+fn remove_drops_only_the_target_sessions_reference_to_a_shared_prompt_prefix() {
+    use sha2::{Digest, Sha256};
+
+    let mut f = Fixture::new();
+    let beta_dir = f.profile.join("beta");
+    fs::create_dir(&beta_dir).unwrap();
+    let beta = canon(&beta_dir);
+    f.handles.push((beta.clone(), "h-beta".to_owned()));
+    let mut projects = Index::projects(&f.profile).unwrap();
+    projects.value["projects"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "name": "beta", "path": beta, "addedAt": 11, "lastOpenedAt": 11
+        }));
+    projects.save().unwrap();
+
+    let payload = r#"{"memory":null,"botContext":null}"#;
+    let hash = format!("{:x}", Sha256::digest(payload));
+    let prefixes = f.state_dir().join("prompt-prefixes");
+    fs::create_dir(&prefixes).unwrap();
+    let cache = prefixes.join(format!("{hash}.json"));
+    fs::write(&cache, payload).unwrap();
+    let session = |id: &str, path: &str| {
+        json!({
+            "id": id, "agentId": "codex", "projectPath": path, "acpSessionId": id,
+            "title": id, "origin": "user", "description": null, "parentId": null,
+            "branch": null, "createdAt": 1, "updatedAt": 10, "lastViewedAt": 10,
+            "promptPrefixRef": {"acpSessionId": id, "hash": hash}
+        })
+    };
+    let alpha_session = session("s-alpha", &f.primary);
+    let beta_session = session("s-beta", &beta);
+    let sessions = f.state_dir().join("sessions.json");
+    let request = json!({"action": "remove", "handle": "h-alpha"});
+    for invalid in [
+        json!({"acpSessionId": "s-beta", "hash": hash}),
+        json!({"acpSessionId": "s-alpha", "hash": hash.to_uppercase()}),
+    ] {
+        let mut row = alpha_session.clone();
+        row["promptPrefixRef"] = invalid;
+        let before = json!({"version": 1, "sessions": [row, beta_session]}).to_string();
+        fs::write(&sessions, &before).unwrap();
+        assert_eq!(f.call(request.clone()), Err(RESTRICTED));
+        assert_eq!(fs::read_to_string(&sessions).unwrap(), before);
+    }
+    fs::write(
+        &sessions,
+        json!({"version": 1, "sessions": [alpha_session, beta_session]}).to_string(),
+    )
+    .unwrap();
+    let (reply, _) = f.call_ok(request);
+    assert_eq!(reply["removedPath"], f.primary);
+    assert_eq!(reply["projects"][0]["path"], beta);
+    assert_eq!(
+        Index::sessions(&f.profile).unwrap().value["sessions"],
+        json!([beta_session])
+    );
+    assert_eq!(fs::read_to_string(cache).unwrap(), payload);
+    assert!(Path::new(&f.primary).is_dir());
+}
+
+#[test]
 fn remove_rejects_busy_or_restricted_state_before_mutation_and_allows_missing_folder() {
     let mut f = Fixture::new();
     let before_projects = fs::read(f.state_dir().join("projects.json")).unwrap();
@@ -453,7 +516,7 @@ fn remove_rejects_busy_or_restricted_state_before_mutation_and_allows_missing_fo
     );
     fs::remove_file(f.state_dir().join("threads.db")).unwrap();
 
-    // 3. Session with promptPrefixRef returns operation_restricted before mutation.
+    // 3. A malformed promptPrefixRef returns operation_restricted before mutation.
     fs::write(
         f.state_dir().join("sessions.json"),
         json!({

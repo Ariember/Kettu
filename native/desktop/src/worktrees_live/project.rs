@@ -1,8 +1,7 @@
 //! Project settings, repository discovery / deep scan (`projects.deepScan`,
 //! `projects.cancelDeepScan`, `projects.addRepository`), custom icon picker &
 //! detection (`projects.detectIcons`, local image upload, emoji, built-in icons +
-//! color swatches), project MCP overview (`projects.mcp`), and upstream-matching
-//! remove project confirmation (`projects.remove`).
+//! color swatches), and project MCP overview (`projects.mcp`).
 use std::{collections::HashMap, sync::Arc};
 
 use super::{
@@ -182,12 +181,6 @@ struct UpdateProjectReply {
     projects: Vec<SnapshotProjectDetail>,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RemoveProjectReply {
-    action: String,
-}
-
 #[derive(Default)]
 pub(super) struct ProjectState {
     pub project_path: String,
@@ -217,8 +210,6 @@ pub(super) struct ProjectState {
     pub mcp_overview: Option<ProjectMcpOverview>,
     pub mcp_error: Option<String>,
     pub update_token: Option<u32>,
-    pub remove_confirm: bool,
-    pub remove_token: Option<u32>,
     pub action_error: Option<String>,
 }
 
@@ -231,10 +222,9 @@ impl ProjectState {
             || self.add_repo_token == Some(token)
             || self.mcp_token == Some(token)
             || self.update_token == Some(token)
-            || self.remove_token == Some(token)
     }
 
-    pub(super) fn reset_for(&mut self, project_path: String, open_remove: bool) {
+    pub(super) fn reset_for(&mut self, project_path: String) {
         self.project_path = project_path;
         self.list_token = None;
         self.current_icon = None;
@@ -260,8 +250,6 @@ impl ProjectState {
         self.mcp_overview = None;
         self.mcp_error = None;
         self.update_token = None;
-        self.remove_confirm = open_remove;
-        self.remove_token = None;
         self.action_error = None;
     }
 
@@ -309,7 +297,7 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_project_config_inner(project_path, false, false, window, cx);
+        self.open_project_config_inner(project_path, false, window, cx);
     }
 
     #[allow(dead_code)]
@@ -319,23 +307,23 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_project_config_inner(project_path, true, false, window, cx);
+        self.open_project_config_inner(project_path, true, window, cx);
     }
 
-    pub(crate) fn open_project_remove_confirm(
-        &mut self,
-        project_path: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.open_project_config_inner(project_path, false, true, window, cx);
+    pub(crate) fn close_removed_project_config(&mut self, path: &str, cx: &mut Context<Self>) {
+        if matches!(
+            &self.live_worktrees.mode,
+            PanelMode::ProjectConfig { project_path, .. }
+                | PanelMode::WorktreeSettings { project_path, .. } if project_path == path
+        ) {
+            self.close_live_worktree_info(cx);
+        }
     }
 
     fn open_project_config_inner(
         &mut self,
         project_path: String,
         start_deep_scan: bool,
-        open_remove: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -352,9 +340,7 @@ impl Workbench {
         };
         self.live_worktrees.visible = true;
         self.live_worktrees.owner = Some(self.active);
-        self.live_worktrees
-            .project
-            .reset_for(project_path.clone(), open_remove);
+        self.live_worktrees.project.reset_for(project_path.clone());
         if let Some(meta) = self.sidebar.projects.meta.by_path.get(&project_path) {
             self.live_worktrees.project.current_icon = meta.icon.clone();
             if let Some(ProjectIcon::Icon { color, .. }) = &meta.icon {
@@ -780,25 +766,6 @@ impl Workbench {
         }
     }
 
-    pub(super) fn confirm_remove_project(&mut self, cx: &mut Context<Self>) {
-        if !self.services_ready() || self.live_worktrees.project.remove_token.is_some() {
-            return;
-        }
-        let Some(handle) = self.current_project_handle() else {
-            return;
-        };
-        if let Some(token) = self.send_service(
-            "projects",
-            0,
-            json!({ "action": "remove", "handle": handle }),
-            cx,
-        ) {
-            self.live_worktrees.project.remove_token = Some(token);
-            self.live_worktrees.project.action_error = None;
-            cx.notify();
-        }
-    }
-
     pub(super) fn receive_project_config_reply(
         &mut self,
         token: u32,
@@ -975,30 +942,6 @@ impl Workbench {
                     );
                     self.load_live_projects_meta(cx);
                 }
-                Err(code) => self.live_worktrees.project.action_error = Some(code),
-            }
-            cx.notify();
-            return;
-        }
-        if self.live_worktrees.project.remove_token == Some(token) {
-            self.live_worktrees.project.remove_token = None;
-            match result {
-                Ok(value) => match serde_json::from_value::<RemoveProjectReply>(value) {
-                    Ok(reply) if reply.action == "remove" => {
-                        self.live_worktrees.project.remove_confirm = false;
-                        if let Some(live) = &mut self.live {
-                            live.remove_project(&project_path);
-                        }
-                        self.notice(
-                            self.theme
-                                .tr("Removed project from Oinas.", "已从 Oinas 移除该项目。"),
-                            cx,
-                        );
-                        self.close_live_worktree_info(cx);
-                        self.load_live_projects_meta(cx);
-                    }
-                    _ => self.live_worktrees.project.action_error = Some("request_failed".into()),
-                },
                 Err(code) => self.live_worktrees.project.action_error = Some(code),
             }
             cx.notify();
@@ -2130,104 +2073,24 @@ pub(super) fn render(
     }
     body = body.child(mcp_card);
 
-    // 4. Remove Project confirmation matching upstream `RemoveProjectDialog`
-    if state.remove_confirm {
-        let removing = state.remove_token.is_some();
-        body = body.child(
-            col()
-                .w_full()
-                .p(px(11.))
-                .gap(px(8.))
-                .rounded(px(9.))
-                .bg(t.c("bg-surface"))
-                .border_1()
-                .border_color(t.c("danger-border"))
-                .child(
-                    row()
-                        .gap(px(6.))
-                        .child(icon("Delete02Icon", 14., t.c("danger")))
-                        .child(
-                            div()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_size(px(12.5))
-                                .child(if t.zh {
-                                    format!("移除项目「{project_name}」？")
-                                } else {
-                                    format!("Remove “{project_name}”?")
-                                }),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.5))
-                        .text_color(t.c("text-secondary"))
-                        .child(t.tr(
-                            "Its sessions in Oinas will be removed and running sessions will stop. Your folder on disk stays untouched.",
-                            "该项目在 Oinas 中的会话会被移除并停止运行中的会话，但磁盘上的本地目录不会被删除。",
-                        )),
-                )
-                .child(
-                    row()
-                        .w_full()
-                        .justify_end()
-                        .gap(px(7.))
-                        .child(
-                            action_btn(
-                                "proj-cfg-remove-cancel",
-                                None,
-                                t.tr("Cancel", "取消"),
-                                BtnTone::Outline,
-                                removing,
-                                t,
-                            )
-                            .when(!removing, |d| {
-                                d.on_click(cx.listener(|this, _, _, cx| {
-                                    this.live_worktrees.project.remove_confirm = false;
-                                    cx.notify();
-                                }))
-                            }),
-                        )
-                        .child(
-                            action_btn(
-                                "proj-cfg-remove-confirm",
-                                Some("Delete02Icon"),
-                                if removing {
-                                    t.tr("Removing…", "正在移除…")
-                                } else {
-                                    t.tr("Remove project", "确认移除")
-                                },
-                                BtnTone::Danger,
-                                !ready || removing,
-                                t,
-                            )
-                            .when(ready && !removing, |d| {
-                                d.on_click(cx.listener(|this, _, _, cx| {
-                                    this.confirm_remove_project(cx);
-                                }))
-                            }),
-                        ),
-                ),
-        );
-    } else {
-        body = body.child(
-            row().w_full().justify_between().child(
-                action_btn(
-                    "proj-cfg-ask-remove",
-                    Some("Delete02Icon"),
-                    t.tr("Remove project…", "移除项目…"),
-                    BtnTone::Danger,
-                    !ready,
-                    t,
-                )
-                .when(ready, |d| {
-                    d.on_click(cx.listener(|this, _, _, cx| {
-                        this.live_worktrees.project.remove_confirm = true;
-                        cx.notify();
-                    }))
-                }),
-            ),
-        );
-    }
+    let remove_path = project_path.to_owned();
+    body = body.child(
+        row().w_full().child(
+            action_btn(
+                "proj-cfg-ask-remove",
+                Some("Delete02Icon"),
+                t.tr("Remove project…", "移除项目…"),
+                BtnTone::Danger,
+                !ready,
+                t,
+            )
+            .when(ready, |d| {
+                d.on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_project_remove_confirm(remove_path.clone(), window, cx);
+                }))
+            }),
+        ),
+    );
 
     col()
         .w(px(width))

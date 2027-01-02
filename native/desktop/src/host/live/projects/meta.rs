@@ -1471,6 +1471,10 @@ impl Workbench {
             return;
         };
         match &op {
+            PendingOp::RemoveProject { path } => {
+                self.receive_project_removal(path, result, cx);
+                return;
+            }
             PendingOp::ProjectWorktrees { path, write } => {
                 #[derive(Deserialize)]
                 struct Reply {

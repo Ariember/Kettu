@@ -562,6 +562,13 @@ impl Local {
                 self.sideagents.invalidate_session(key, responses)?;
                 self.board_live.clear_session(&mut self.board, key);
                 self.insights.clear_session(key, responses)?;
+                if result.is_ok() && service == "projects" && data["action"] == "remove" {
+                    notify(
+                        responses,
+                        "sessions",
+                        vec![json!({"event":"removed","key":key})],
+                    )?;
+                }
             }
             if changed {
                 self.sync_device_rows(path, resume, responses);
