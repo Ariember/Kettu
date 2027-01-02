@@ -863,8 +863,6 @@ impl Writer {
                 status,
             } => {
                 let mut changed = Vec::new();
-                self.close_streams(now, &mut changed);
-
                 let key = sanitize_id(id)
                     .map(str::to_owned)
                     .unwrap_or_else(|| format!("__tool_{}", self.next_pos));
@@ -887,6 +885,7 @@ impl Writer {
                     }
                     (existing.pos, existing.entry.clone())
                 } else {
+                    self.close_streams(now, &mut changed);
                     let entry_id = self.alloc_entry_id();
                     let pos = self.alloc_pos();
                     let content = if clipped_body.is_empty() {
@@ -940,8 +939,6 @@ impl Writer {
                 let clean_detail = truncate_utf8(detail.trim(), MAX_DETAIL_BYTES);
 
                 let mut changed = Vec::new();
-                self.close_streams(now, &mut changed);
-
                 let pending = json!({
                     "requestId": req_id,
                     "options": &normalized,
@@ -962,6 +959,7 @@ impl Writer {
                     }
                     (existing.pos, existing.entry.clone())
                 } else {
+                    self.close_streams(now, &mut changed);
                     let entry_id = self.alloc_entry_id();
                     let pos = self.alloc_pos();
                     let mut entry = json!({
@@ -1236,6 +1234,7 @@ impl Writer {
         None
     }
 
+    // Updates to earlier entries can arrive mid-word. Only new entries interrupt the stream.
     fn close_streams(&mut self, now: u64, changed: &mut Vec<Value>) {
         if let Some(closed) = self.close_thought(now) {
             changed.push(closed);

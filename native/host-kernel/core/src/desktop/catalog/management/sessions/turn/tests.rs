@@ -621,6 +621,69 @@ fn native_plan_is_persisted_and_cannot_have_two_current_steps() {
 }
 
 #[test]
+fn tool_updates_keep_one_streaming_reply_in_live_and_saved_history() {
+    let h = TurnHarness::new();
+    h.write_sessions(json!([h.user_row("s1", "codex", "")]));
+    let mut w = Writer::open(h.profile(), "s1").unwrap();
+    let mut live = history::live::Projection::new("s1", 0, 1, 0, false);
+    live.apply(w.start("Measure", 100).unwrap(), true).unwrap();
+    let tool = |id: &str, status: &str| Event::Tool {
+        id: id.into(),
+        title: "Run benchmark".into(),
+        body: status.into(),
+        status: status.into(),
+    };
+    let started = w.apply(&tool("bench", "in_progress"), 101).unwrap();
+    live.apply(started, true).unwrap();
+    let prefix = w.apply(&Event::Text("耗时降".into()), 102).unwrap();
+    live.apply(prefix, true).unwrap();
+
+    let update = w.apply(&tool("bench", "completed"), 103).unwrap();
+    assert_eq!(update.len(), 1);
+    assert_eq!(update[0]["status"], "completed");
+    live.apply(update, true).unwrap();
+    let suffix = w.apply(&Event::Text("到 0.53 毫秒。".into()), 104).unwrap();
+    let frame = live.apply(suffix, true).unwrap().unwrap();
+    assert_eq!(frame["append"]["index"], 2);
+    assert_eq!(frame["append"]["baseBytes"], "耗时降".len());
+    assert_eq!(frame["append"]["text"], "到 0.53 毫秒。");
+
+    let next = w.apply(&tool("verify", "in_progress"), 105).unwrap();
+    assert_eq!(next[0]["streaming"], false);
+    assert_eq!(next[1]["kind"], "tool");
+    w.finish(Ok(Outcome::Completed), 106).unwrap();
+    let replay = history::open_with_cursor(h.profile(), 0, 1, "s1").unwrap();
+    let messages = replay.frames[0]["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 4);
+    assert_eq!(messages[2]["kind"], "assistant");
+    assert_eq!(messages[2]["text"], "耗时降到 0.53 毫秒。");
+}
+
+#[test]
+fn refreshing_a_pending_permission_keeps_the_current_thought_open() {
+    let h = TurnHarness::new();
+    h.write_sessions(json!([h.user_row("s1", "codex", "")]));
+    let mut w = Writer::open(h.profile(), "s1").unwrap();
+    w.start("Check", 100).unwrap();
+    let request = Event::Permission {
+        request: "p1".into(),
+        title: "Run checks".into(),
+        detail: String::new(),
+        options: vec![json!({"id":"deny", "name":"Reject", "kind":"reject_once"})],
+    };
+    w.apply(&Event::Text("Starting".into()), 101).unwrap();
+    let first = w.apply(&request, 102).unwrap();
+    assert_eq!(first[0]["streaming"], false);
+    let thought = w.apply(&Event::Reasoning("Checking ".into()), 103).unwrap();
+    let refresh = w.apply(&request, 104).unwrap();
+    assert_eq!(refresh.len(), 1);
+    assert_eq!(refresh[0]["id"], first[1]["id"]);
+    let continued = w.apply(&Event::Reasoning("files.".into()), 105).unwrap();
+    assert_eq!(continued[0]["id"], thought[0]["id"]);
+    assert_eq!(continued[0]["markdown"], "Checking files.");
+}
+
+#[test]
 fn long_stream_flushes_only_new_bytes_at_a_fixed_clock() {
     for [event, next] in [
         [Event::Text, Event::Reasoning],
