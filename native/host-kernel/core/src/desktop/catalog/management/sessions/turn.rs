@@ -1635,6 +1635,8 @@ impl Writer {
         let title = match safe_code {
             "auth_required" => "Sign in required",
             "agent_unavailable" => "Agent unavailable",
+            "turn_timeout" => "Turn timed out",
+            "connection_closed" => "Agent disconnected",
             _ => "Turn failed",
         };
         json!({
@@ -1697,6 +1699,8 @@ fn sanitize_error_code(code: &str) -> &'static str {
         "conflict" => "conflict",
         "request_failed" => "request_failed",
         "timeout" => "timeout",
+        "turn_timeout" => "turn_timeout",
+        "connection_closed" => "connection_closed",
         _ => "turn_failed",
     }
 }

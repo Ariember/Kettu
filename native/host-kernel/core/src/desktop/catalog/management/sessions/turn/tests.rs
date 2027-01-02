@@ -343,6 +343,29 @@ fn settled_settings_undo_revalidates_every_field_and_consumes_the_card() {
 }
 
 #[test]
+fn quiet_turn_failures_keep_safe_reasons_and_remain_retryable() {
+    for (code, title) in [
+        ("turn_timeout", "Turn timed out"),
+        ("connection_closed", "Agent disconnected"),
+    ] {
+        let h = TurnHarness::new();
+        h.write_sessions(json!([h.user_row("s1", "codex", "")]));
+        let mut w = Writer::open(h.profile(), "s1").unwrap();
+        w.start("wait", 100).unwrap();
+        w.apply(&Event::Session("upstream".into()), 101).unwrap();
+        w.finish(Err(code), 102).unwrap();
+        drop(w);
+        let notice = &h.db_entries("s1")[1].4;
+        assert_eq!(notice["cause"], "turn_failed");
+        assert_eq!(notice["title"], title);
+        assert_eq!(notice["description"], code);
+        assert_eq!(h.read_sessions()["sessions"][0]["lastTurn"]["error"], code);
+        assert!(Writer::open_retry(h.profile(), "s1").is_ok());
+    }
+    assert_eq!(sanitize_error_code("untrusted reason"), "turn_failed");
+}
+
+#[test]
 fn retry_reuses_an_unsent_message_and_continues_after_partial_output() {
     let h = TurnHarness::new();
     h.write_sessions(json!([h.user_row("s1", "codex", "")]));

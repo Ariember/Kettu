@@ -404,6 +404,12 @@ enum HandshakeReply {
     Cancelled,
 }
 
+#[derive(PartialEq)]
+enum IdleCheck {
+    Pending(u64),
+    AwaitingCompletion,
+}
+
 struct PendingApproval {
     rpc_id: Value,
     handler: ApprovalHandler,
@@ -578,6 +584,7 @@ impl DriverState {
     ) -> DriverResult<Outcome> {
         let mut turn_start_pending = true;
         let mut steering = None;
+        let mut idle_check = None;
 
         while self.turn_done.is_none() {
             if self.turn_frames >= MAX_TURN_FRAMES {
@@ -594,7 +601,7 @@ impl DriverState {
                 CANCEL_DRAIN_TIMEOUT
             } else if !self.pending_approvals.is_empty() {
                 APPROVAL_TIMEOUT
-            } else if turn_start_pending {
+            } else if turn_start_pending || idle_check.is_some() {
                 RPC_TIMEOUT
             } else {
                 TURN_IDLE_TIMEOUT
@@ -616,12 +623,21 @@ impl DriverState {
                         } else {
                             self.handle_notification(channel, method, params)?;
                         }
+                        // Fresh output or an approval supersedes an in-flight status read.
+                        if !self.pending_approvals.is_empty()
+                            || (method.starts_with("item/")
+                                && params["threadId"].as_str() == self.thread_id.as_deref())
+                        {
+                            idle_check = None;
+                        }
                         continue;
                     }
                     let Some(resp_id) = obj.get("id").and_then(Value::as_u64) else {
                         continue;
                     };
-                    if steering == Some(resp_id) {
+                    if idle_check == Some(IdleCheck::Pending(resp_id)) {
+                        idle_check = self.check_thread_status(&msg)?;
+                    } else if steering == Some(resp_id) {
                         steering = None;
                         channel.emit(Event::SteerResult(
                             msg["error"].is_null() && msg["result"].is_object(),
@@ -702,6 +718,7 @@ impl DriverState {
                 }
                 Input::Cancel => {
                     self.cancel_requested = true;
+                    idle_check = None;
                     self.cancel_all_pending_approvals(channel)?;
                     if !self.interrupt_sent && self.turn_id.is_some() {
                         self.send_interrupt(channel)?;
@@ -715,11 +732,20 @@ impl DriverState {
                         self.cancel_all_pending_approvals(channel)?;
                         return Err("approval_timeout");
                     }
-                    return if turn_start_pending {
-                        Err("rpc_timeout")
-                    } else {
-                        Err("turn_timeout")
-                    };
+                    if turn_start_pending {
+                        return Err("rpc_timeout");
+                    }
+                    if idle_check.is_some() {
+                        return Err("turn_timeout");
+                    }
+                    // Long tools and sleeps can be silent. Check the live thread without
+                    // replaying the prompt or blocking cancellation and turn notifications.
+                    let id = self.send_request(
+                        channel,
+                        "thread/read",
+                        Some(json!({"threadId":self.thread_id,"includeTurns":false})),
+                    )?;
+                    idle_check = Some(IdleCheck::Pending(id));
                 }
                 Input::Closed => {
                     return if self.cancel_requested {
@@ -732,6 +758,24 @@ impl DriverState {
         }
 
         self.turn_done.take().unwrap_or(Err("turn_failed"))
+    }
+
+    fn check_thread_status(&self, response: &Value) -> DriverResult<Option<IdleCheck>> {
+        if !response["error"].is_null() {
+            return Err(classify_thread_error(&RpcErrorInfo::from_value(
+                &response["error"],
+            )));
+        }
+        let thread = &response["result"]["thread"];
+        if thread["id"].as_str() != self.thread_id.as_deref() {
+            return Err("invalid_response");
+        }
+        match thread["status"]["type"].as_str() {
+            Some("active") => Ok(None),
+            // An idle status can precede turn/completed. Only that event settles the turn.
+            Some("idle" | "notLoaded" | "systemError") => Ok(Some(IdleCheck::AwaitingCompletion)),
+            _ => Err("invalid_response"),
+        }
     }
 
     fn handle_notification(
@@ -958,6 +1002,7 @@ mod tests {
         inputs: VecDeque<Input>,
         sent: Vec<Value>,
         events: Vec<Event>,
+        waits: Vec<Duration>,
     }
 
     impl ScriptedChannel {
@@ -966,6 +1011,7 @@ mod tests {
                 inputs: inputs.into(),
                 sent: Vec::new(),
                 events: Vec::new(),
+                waits: Vec::new(),
             }
         }
     }
@@ -1050,7 +1096,8 @@ mod tests {
             Ok(())
         }
 
-        fn recv(&mut self, _timeout: Duration) -> DriverResult<Input> {
+        fn recv(&mut self, timeout: Duration) -> DriverResult<Input> {
+            self.waits.push(timeout);
             Ok(self.inputs.pop_front().unwrap_or(Input::Closed))
         }
 
@@ -1958,6 +2005,134 @@ mod tests {
             .collect();
         assert_eq!(interrupts.len(), 1);
         assert_eq!(interrupts[0]["params"]["turnId"], "turn-dc");
+    }
+
+    fn quiet_turn(inputs: impl IntoIterator<Item = Input>) -> ScriptedChannel {
+        let mut ch = ScriptedChannel::new(vec![
+            init_ok(1, "0.180.0"),
+            account_ok(2),
+            thread_ok(3, "thread"),
+            turn_started_ok(4, "turn"),
+            Input::Timeout,
+        ]);
+        ch.inputs.extend(inputs);
+        ch
+    }
+
+    fn thread_status(id: u64, thread: &str, status: &str) -> Input {
+        Input::Message(json!({
+            "id":id,"result":{"thread":{"id":thread,"status":{"type":status}}}
+        }))
+    }
+
+    fn completed_turn() -> Input {
+        Input::Message(json!({
+            "method":"turn/completed",
+            "params":{"threadId":"thread","turn":{"id":"turn","status":"completed"}}
+        }))
+    }
+
+    #[test]
+    fn quiet_active_turn_survives_multiple_idle_intervals_without_restarting() {
+        let mut ch = quiet_turn([
+            thread_status(5, "thread", "active"),
+            Input::Timeout,
+            thread_status(6, "thread", "active"),
+            completed_turn(),
+        ]);
+        assert_eq!(run(&base_turn(), &mut ch), Ok(Outcome::Completed));
+        assert_eq!(ch.sent.len(), 7);
+        for request in &ch.sent[5..] {
+            assert_eq!(request["method"], "thread/read");
+            assert_eq!(
+                request["params"],
+                json!({"threadId":"thread","includeTurns":false})
+            );
+        }
+        assert_eq!(
+            ch.waits[4..],
+            [
+                TURN_IDLE_TIMEOUT,
+                RPC_TIMEOUT,
+                TURN_IDLE_TIMEOUT,
+                RPC_TIMEOUT,
+                TURN_IDLE_TIMEOUT
+            ]
+        );
+    }
+
+    #[test]
+    fn quiet_turn_requires_a_matching_live_thread_or_a_real_completion() {
+        for (inputs, error) in [
+            (vec![Input::Timeout], "turn_timeout"),
+            (vec![Input::Closed], "connection_closed"),
+            (
+                vec![Input::Message(
+                    json!({"id":5,"error":{"code":ERR_AUTH_REQUIRED}}),
+                )],
+                "auth_required",
+            ),
+            (
+                vec![thread_status(5, "other", "active")],
+                "invalid_response",
+            ),
+            (
+                vec![thread_status(5, "thread", "idle"), Input::Timeout],
+                "turn_timeout",
+            ),
+            (
+                vec![thread_status(9, "thread", "active"), Input::Timeout],
+                "turn_timeout",
+            ),
+        ] {
+            let mut ch = quiet_turn(inputs);
+            assert_eq!(run(&base_turn(), &mut ch), Err(error));
+            assert_eq!(ch.sent.len(), 6);
+        }
+        let mut ch = quiet_turn([thread_status(5, "thread", "idle"), completed_turn()]);
+        assert_eq!(run(&base_turn(), &mut ch), Ok(Outcome::Completed));
+        assert_eq!(ch.waits.last(), Some(&RPC_TIMEOUT));
+    }
+
+    #[test]
+    fn fresh_output_supersedes_a_late_idle_check_while_steering() {
+        let mut ch = quiet_turn([
+            Input::Steer("follow".into()),
+            Input::Message(json!({
+                "method":"item/agentMessage/delta",
+                "params":{"threadId":"thread","turnId":"turn","itemId":"msg","delta":"done"}
+            })),
+            thread_status(5, "thread", "idle"),
+            Input::Message(json!({"id":6,"result":{"turnId":"turn"}})),
+            completed_turn(),
+        ]);
+        assert_eq!(run(&base_turn(), &mut ch), Ok(Outcome::Completed));
+        assert_eq!(ch.sent[6]["method"], "turn/steer");
+        assert_eq!(ch.waits.last(), Some(&TURN_IDLE_TIMEOUT));
+        assert!(
+            ch.events
+                .iter()
+                .any(|e| matches!(e, Event::Text(s) if s == "done"))
+        );
+        assert!(
+            ch.events
+                .iter()
+                .any(|e| matches!(e, Event::SteerResult(true)))
+        );
+    }
+
+    #[test]
+    fn idle_check_keeps_cancel_and_completion_responsive() {
+        let mut ch = quiet_turn([completed_turn()]);
+        assert_eq!(run(&base_turn(), &mut ch), Ok(Outcome::Completed));
+        let mut ch = quiet_turn([
+            Input::Cancel,
+            thread_status(5, "thread", "idle"),
+            Input::Timeout,
+        ]);
+        assert_eq!(run(&base_turn(), &mut ch), Ok(Outcome::Cancelled));
+        assert_eq!(ch.sent[6]["method"], "turn/interrupt");
+        assert_eq!(ch.waits.last(), Some(&CANCEL_DRAIN_TIMEOUT));
     }
 
     #[test]
