@@ -17,16 +17,6 @@ impl MarketKind {
             Self::Workflow => t.tr("Workflow", "工作流"),
         }
     }
-
-    #[allow(dead_code)]
-    pub(crate) fn plural_label(self, t: Theme) -> &'static str {
-        match self {
-            Self::Native => t.tr("Native extensions", "原生组件"),
-            Self::Skill => t.tr("Skills", "技能"),
-            Self::Mcp => t.tr("MCP servers", "MCP 服务器"),
-            Self::Workflow => t.tr("Workflows", "工作流"),
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

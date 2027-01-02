@@ -285,10 +285,12 @@ impl View {
         (lines, redacted_rows)
     }
 
-    /// Scrolls the viewport by a signed line delta, re-pinning to bottom at or past `base`.
-    pub fn scroll(&mut self, screen: &TerminalScreen, lines: i32) {
-        let target = (self.viewport_y(screen) as i64).saturating_add(i64::from(lines));
+    /// Re-pins to the bottom at or past `base`. Returns whether the visible rows moved.
+    pub fn scroll(&mut self, screen: &TerminalScreen, lines: i32) -> bool {
+        let top = self.viewport_y(screen);
+        let target = (top as i64).saturating_add(i64::from(lines));
         self.scroll_to_line(screen, target);
+        self.viewport_y(screen) != top
     }
 
     /// Validates and executes a scrollback search request, updating viewport and cached state.
@@ -1905,7 +1907,10 @@ mod tests {
         assert!(base > 0);
         assert_eq!(bottom["top"], base);
 
-        view.scroll(&screen, -3);
+        assert!(!view.scroll(&screen, i32::MAX));
+        assert!(!view.scroll(&screen, 1));
+        assert!(view.scroll(&screen, -3));
+        assert!(!view.scroll(&screen, 0));
         let scrolled = view.render(&screen);
         assert_eq!(scrolled["top"], base - 3);
         assert_eq!(scrolled["cursorY"], 3 + screen.cursor().row);
@@ -1917,7 +1922,7 @@ mod tests {
         assert!(after_output["base"].as_u64().expect("base") as usize > base);
 
         // Scrolling down past base re-pins to bottom and follows subsequent output.
-        view.scroll(&screen, 10_000);
+        assert!(view.scroll(&screen, 10_000));
         let pinned = view.render(&screen);
         assert_eq!(pinned["top"], pinned["base"]);
         screen.process_bytes(b"tail\r\n");
@@ -1925,7 +1930,8 @@ mod tests {
         assert_eq!(followed["top"], followed["base"]);
 
         // Scrolling up past 0 clamps to 0.
-        view.scroll(&screen, -10_000);
+        assert!(view.scroll(&screen, -10_000));
+        assert!(!view.scroll(&screen, -1));
         assert_eq!(view.render(&screen)["top"], 0);
     }
 

@@ -18,8 +18,7 @@ use super::{
     CopiedTarget,
     markdown::{SynKind, highlight_code_tokens, thread_code_size},
     selection::{
-        LinkIcon, LinkSpan, SelectableId, SelectableText, SelectionState, SourceSegment,
-        link_icon_for_url, push_link_icon_pad,
+        LinkSpan, SelectableId, SelectableText, SelectionState, SourceSegment, push_link_icon_pad,
     },
     turn::Phase,
 };
@@ -189,79 +188,79 @@ fn build_user_rich_segment(
     theme: Option<Theme>,
 ) -> UserRichSegment {
     let command_end = command.map_or(0, str::len);
-    let mut mention_ranges: Vec<Range<usize>> = Vec::new();
     let bytes = text.as_bytes();
-    let len = bytes.len();
-    let mut i = command_end;
-    while i < len {
-        if bytes[i] == b'@'
-            && (i == 0 || bytes[i - 1].is_ascii_whitespace())
-            && i + 1 < len
-            && !bytes[i + 1].is_ascii_whitespace()
-        {
-            let start = i;
-            i += 1;
-            while i < len && !bytes[i].is_ascii_whitespace() {
-                i += 1;
+    let mut mentions = text
+        .match_indices('@')
+        .filter_map(|(start, _)| {
+            if start < command_end
+                || (start > 0 && !bytes[start - 1].is_ascii_whitespace())
+                || bytes.get(start + 1).is_none_or(u8::is_ascii_whitespace)
+            {
+                return None;
             }
-            mention_ranges.push(start..i);
-            continue;
-        }
-        let step = text[i..].chars().next().map_or(1, char::len_utf8);
-        i += step;
-    }
-
-    let autolinks: Vec<_> = crate::links::autolink::find_autolinks(text)
-        .into_iter()
-        .filter(|l| {
-            l.range.start >= command_end
-                && !mention_ranges
-                    .iter()
-                    .any(|m| l.range.start < m.end && m.start < l.range.end)
+            let end = bytes[start..]
+                .iter()
+                .position(u8::is_ascii_whitespace)
+                .map_or(text.len(), |len| start + len);
+            Some(start..end)
         })
-        .collect();
-
-    if autolinks.is_empty() {
-        let highlights = theme
-            .map(|t| user_chip_highlights_from_ranges(command, &mention_ranges, t))
-            .unwrap_or_default();
-        return UserRichSegment {
-            raw_text: text.to_owned().into(),
-            pad_bytes: Arc::from([]),
-            links: Arc::from([]),
-            highlights,
-        };
-    }
-
+        .peekable();
+    let autolinks = crate::links::autolink::find_autolinks(text);
     let mut buf = String::with_capacity(text.len() + autolinks.len() * 8);
     let mut pad_bytes = Vec::new();
     let mut links = Vec::with_capacity(autolinks.len());
     let mut highlights = Vec::new();
+    if let (Some(command), Some(t)) = (command, theme) {
+        let accent = t.c("control-on");
+        for (range, color) in [(0..1, accent.opacity(0.55)), (1..command.len(), accent)] {
+            highlights.push((
+                range,
+                HighlightStyle {
+                    color: Some(color),
+                    font_weight: Some(FontWeight::MEDIUM),
+                    ..Default::default()
+                },
+            ));
+        }
+    }
 
-    // Map original byte ranges (command + mentions) after inserting link icon pads.
-    let mut shifts: Vec<(usize, usize)> = Vec::with_capacity(autolinks.len());
+    // Both inputs are in byte order. Emit mentions before the next link
+    // using the padding already inserted, and skip links inside mentions.
+    let mut advance_mentions = |before: usize, shift: usize, highlights: &mut Vec<_>| {
+        while let Some(m) = mentions.next_if(|m| m.end <= before) {
+            if let Some(t) = theme {
+                highlights.push((
+                    m.start + shift..m.end + shift,
+                    HighlightStyle {
+                        color: Some(t.c("control-on")),
+                        font_weight: Some(FontWeight::MEDIUM),
+                        ..Default::default()
+                    },
+                ));
+            }
+        }
+        mentions.peek().map_or(text.len(), |m| m.start)
+    };
+
     let mut cursor = 0;
     for link in autolinks {
-        if link.range.start > cursor {
-            buf.push_str(&text[cursor..link.range.start]);
+        if link.range.start < command_end
+            || advance_mentions(link.range.start, buf.len() - cursor, &mut highlights)
+                < link.range.end
+        {
+            continue;
         }
-        let icon = link_icon_for_url(&link.url);
-        let icon_range = if icon != LinkIcon::None {
-            let r = push_link_icon_pad(&mut buf, &mut pad_bytes);
-            shifts.push((link.range.start, r.len()));
-            Some(r)
-        } else {
-            None
-        };
-        let link_start = icon_range.as_ref().map_or(buf.len(), |r| r.start);
+        buf.push_str(&text[cursor..link.range.start]);
+        let link_start = buf.len();
+        let icon_range = push_link_icon_pad(&mut buf, &mut pad_bytes);
         let text_start = buf.len();
         buf.push_str(&text[link.range.clone()]);
         let end = buf.len();
         links.push(LinkSpan {
             range: link_start..end,
             url: link.url.into(),
-            icon_range,
-            icon,
+            icon_range: Some(icon_range),
+            icon: link.host.into(),
         });
         if let Some(t) = theme {
             highlights.push((
@@ -274,48 +273,8 @@ fn build_user_rich_segment(
         }
         cursor = link.range.end;
     }
-    if cursor < text.len() {
-        buf.push_str(&text[cursor..]);
-    }
-
-    if let Some(t) = theme {
-        let map_pos = |orig: usize| -> usize {
-            let delta: usize = shifts
-                .iter()
-                .filter(|(at, _)| *at <= orig)
-                .map(|(_, added)| *added)
-                .sum();
-            orig + delta
-        };
-        let mut chip_hl = Vec::new();
-        if let Some(cmd) = command {
-            let accent = t.c("control-on");
-            let end = cmd.len();
-            for (range, color) in [(0..1, accent.opacity(0.55)), (1..end, accent)] {
-                chip_hl.push((
-                    range,
-                    HighlightStyle {
-                        color: Some(color),
-                        font_weight: Some(FontWeight::MEDIUM),
-                        ..Default::default()
-                    },
-                ));
-            }
-        }
-        for m in &mention_ranges {
-            chip_hl.push((
-                map_pos(m.start)..map_pos(m.end),
-                HighlightStyle {
-                    color: Some(t.c("control-on")),
-                    font_weight: Some(FontWeight::MEDIUM),
-                    ..Default::default()
-                },
-            ));
-        }
-        chip_hl.extend(highlights);
-        chip_hl.sort_by_key(|(r, _)| r.start);
-        highlights = chip_hl;
-    }
+    advance_mentions(text.len(), buf.len() - cursor, &mut highlights);
+    buf.push_str(&text[cursor..]);
 
     UserRichSegment {
         raw_text: buf.into(),
@@ -323,39 +282,6 @@ fn build_user_rich_segment(
         links: links.into(),
         highlights,
     }
-}
-
-fn user_chip_highlights_from_ranges(
-    command: Option<&str>,
-    mention_ranges: &[Range<usize>],
-    t: Theme,
-) -> Vec<(Range<usize>, HighlightStyle)> {
-    let mut highlights = Vec::new();
-    if let Some(command) = command {
-        let accent = t.c("control-on");
-        let end = command.len();
-        for (range, color) in [(0..1, accent.opacity(0.55)), (1..end, accent)] {
-            highlights.push((
-                range,
-                HighlightStyle {
-                    color: Some(color),
-                    font_weight: Some(FontWeight::MEDIUM),
-                    ..Default::default()
-                },
-            ));
-        }
-    }
-    for m in mention_ranges {
-        highlights.push((
-            m.clone(),
-            HighlightStyle {
-                color: Some(t.c("control-on")),
-                font_weight: Some(FontWeight::MEDIUM),
-                ..Default::default()
-            },
-        ));
-    }
-    highlights
 }
 
 pub(super) fn collect_user_segments(text: &str, msg_ix: usize, out: &mut Vec<SourceSegment>) {
@@ -4870,6 +4796,35 @@ mod message_card_tests {
             ..Default::default()
         };
         assert_eq!(sel.extract_selected_text(&segs), with_url);
+    }
+
+    #[test]
+    fn mentions_and_link_icons_keep_order_and_offsets_in_both_render_and_copy_text() {
+        let text = "/check @文档 https://example.org/a @https://hidden.test/b localhost:8080 @末尾";
+        let cmd = leading_command(text);
+        let rich = build_user_rich_segment(text, cmd, Some(THEME));
+        let labels: Vec<_> = rich
+            .highlights
+            .iter()
+            .map(|(range, _)| &rich.raw_text[range.clone()])
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                "/",
+                "check",
+                "@文档",
+                "https://example.org/a",
+                "@https://hidden.test/b",
+                "localhost:8080",
+                "@末尾"
+            ]
+        );
+        assert_eq!(rich.links.len(), 2);
+        let copy = build_user_rich_segment(text, cmd, None);
+        assert_eq!(copy.raw_text, rich.raw_text);
+        assert_eq!(copy.pad_bytes, rich.pad_bytes);
+        assert!(copy.highlights.is_empty());
     }
 
     #[test]

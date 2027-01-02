@@ -3319,23 +3319,6 @@ impl Workbench {
         }
     }
 
-    #[allow(dead_code)]
-    pub(super) fn quote_into_composer(
-        &mut self,
-        session_ix: usize,
-        passage: &str,
-        window: &mut gpui::Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let input = crate::composer::draft_quotes::DraftQuoteInput::from_text(passage);
-        if self.add_draft_quote(session_ix, input, window, cx) {
-            self.thread.clear_selection();
-            true
-        } else {
-            false
-        }
-    }
-
     pub(super) fn copy_thread_selection(&mut self, cx: &mut Context<Self>) -> bool {
         let Some((start, end)) = self.thread.selection.borrow().ordered_range() else {
             return false;

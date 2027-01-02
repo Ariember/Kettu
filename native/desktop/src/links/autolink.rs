@@ -12,36 +12,37 @@ const MAX_INLINE_URL_CHARS: usize = 8_192;
 pub(crate) struct DetectedLink {
     pub(crate) range: Range<usize>,
     pub(crate) url: String,
+    pub(crate) host: WebHost,
 }
 
-/// Returns `true` when `raw` parses as an `http:` or `https:` URL with a host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WebHost {
+    Local,
+    Remote,
+}
+
+impl WebHost {
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
+        Self::from_url(&Url::parse(raw).ok()?)
+    }
+
+    // Classify the already parsed URL for the thread icon, matching upstream isLocalLink.
+    fn from_url(parsed: &Url) -> Option<Self> {
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return None;
+        }
+        let host = parsed.host_str()?;
+        let local = host.eq_ignore_ascii_case("localhost")
+            || host.ends_with(".localhost")
+            || host == "[::1]"
+            || host == "0.0.0.0"
+            || matches!(parsed.host(), Some(Host::Ipv4(ip)) if ip.octets()[0] == 127);
+        Some(if local { Self::Local } else { Self::Remote })
+    }
+}
+
 pub(crate) fn is_web_url(raw: &str) -> bool {
-    let Ok(parsed) = Url::parse(raw) else {
-        return false;
-    };
-    matches!(parsed.scheme(), "http" | "https") && parsed.host().is_some()
-}
-
-/// Whether a web URL targets this computer (`localhost`, `*.localhost`, `127.x.x.x`,
-/// `0.0.0.0`, or `[::1]`), matching upstream `isLocalLink`.
-pub(crate) fn is_local_web_url(raw: &str) -> bool {
-    let Ok(parsed) = Url::parse(raw) else {
-        return false;
-    };
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return false;
-    }
-    let Some(host) = parsed.host_str() else {
-        return false;
-    };
-    if host.eq_ignore_ascii_case("localhost")
-        || host.ends_with(".localhost")
-        || host == "[::1]"
-        || host == "0.0.0.0"
-    {
-        return true;
-    }
-    matches!(parsed.host(), Some(Host::Ipv4(ip)) if ip.octets()[0] == 127)
+    WebHost::parse(raw).is_some()
 }
 
 /// Restores percent-encoded IPv6 host brackets (`http://%5B::1%5D:4173/`) when the
@@ -145,35 +146,40 @@ pub(crate) fn parse_inline_code_web_url(raw: &str) -> Option<String> {
 
 /// The normalized `http://` URL when the whole string is one bare `host:port` address.
 pub(crate) fn bare_host_url(text: &str) -> Option<String> {
-    let links = find_bare_host_links(text);
-    let first = links.first()?;
-    (first.range.start == 0 && first.range.end == text.len()).then(|| first.url.clone())
+    let first = find_bare_host_links(text).into_iter().next()?;
+    (first.range == (0..text.len())).then_some(first.url)
 }
 
 /// Finds bare IPv4, `localhost` (`*.localhost`), and bracketed IPv6 `host:port`
 /// web addresses in plain text.
-pub(crate) fn find_bare_host_links(text: &str) -> Vec<DetectedLink> {
+fn find_bare_host_links(text: &str) -> Vec<DetectedLink> {
     let mut links = Vec::new();
+    append_bare_host_links(text, 0, &mut links);
+    links
+}
+
+fn append_bare_host_links(text: &str, offset: usize, links: &mut Vec<DetectedLink>) {
+    if !text.contains(':') {
+        return;
+    }
     let bytes = text.as_bytes();
     let len = bytes.len();
     let mut i = 0;
 
     while i < len {
-        let Some((host_end, kind)) = match_bare_host_at(text, i) else {
-            let step = text[i..].chars().next().map_or(1, char::len_utf8);
-            i += step;
-            continue;
-        };
-
+        // Check the boundary before scanning a label, once per token instead
+        // of rescanning every suffix of long identifiers and numeric output.
         if i > 0 && is_bare_host_lookbehind_rejected(bytes[i - 1]) {
-            let step = text[i..].chars().next().map_or(1, char::len_utf8);
-            i += step;
+            i += 1;
             continue;
         }
-
-        if host_end >= len || bytes[host_end] != b':' {
-            let step = text[i..].chars().next().map_or(1, char::len_utf8);
-            i += step;
+        // Only ASCII bytes can begin a host, so a match always starts on a UTF-8 boundary.
+        let Some((host_end, kind)) = match_bare_host_at(text, i) else {
+            i += 1;
+            continue;
+        };
+        if bytes.get(host_end) != Some(&b':') {
+            i += 1;
             continue;
         }
 
@@ -202,11 +208,7 @@ pub(crate) fn find_bare_host_links(text: &str) -> Vec<DetectedLink> {
             port_end
         };
 
-        let suffix = if raw_suffix_end > port_end {
-            trim_bare_host_suffix(&text[port_end..raw_suffix_end])
-        } else {
-            ""
-        };
+        let suffix = trim_link_end(&text[port_end..raw_suffix_end], false);
         let end = port_end + suffix.len();
         let written = &text[i..end];
         let host = &text[i..host_end];
@@ -228,10 +230,11 @@ pub(crate) fn find_bare_host_links(text: &str) -> Vec<DetectedLink> {
                         && parsed_host.ends_with(']')
                 }
             };
-            if host_ok {
+            if host_ok && let Some(host) = WebHost::from_url(&parsed) {
                 links.push(DetectedLink {
-                    range: i..end,
-                    url: parsed.to_string(),
+                    range: offset + i..offset + end,
+                    url: parsed.into(),
+                    host,
                 });
                 i = end;
                 continue;
@@ -240,67 +243,40 @@ pub(crate) fn find_bare_host_links(text: &str) -> Vec<DetectedLink> {
 
         i = port_end;
     }
-
-    links
 }
 
 /// Finds non-overlapping web autolinks (`http(s)://...`, `www....`, and bare `host:port`)
 /// in prose text, handling CJK boundaries, glued URLs, and balanced brackets.
 pub(crate) fn find_autolinks(text: &str) -> Vec<DetectedLink> {
-    if text.len() < 4 {
+    if text.len() < 4 || (!text.contains(':') && !text.contains('.')) {
         return Vec::new();
     }
 
-    let mut primary = Vec::new();
+    let mut out = Vec::new();
     let bytes = text.as_bytes();
     let len = bytes.len();
+    let mut cursor = 0;
     let mut i = 0;
 
+    // Explicit URLs take priority. Scan the preceding gap for bare hosts
+    // before emitting each URL so we only need one ordered result list.
     while i < len {
-        if let Some(matched) = match_protocol_autolink(text, i) {
-            i = matched.range.end;
-            primary.push(matched);
-            continue;
-        }
-        if let Some(matched) = match_www_autolink(text, i) {
-            i = matched.range.end;
-            primary.push(matched);
-            continue;
-        }
-        let step = if bytes[i].is_ascii() {
-            1
-        } else {
-            text[i..].chars().next().map_or(1, char::len_utf8)
+        let candidate = match bytes[i] {
+            b'h' | b'H' => match_protocol_autolink(text, i),
+            b'w' | b'W' => match_www_autolink(text, i),
+            _ => None,
         };
-        i += step;
-    }
-
-    if primary.is_empty() {
-        return find_bare_host_links(text);
-    }
-
-    // Also detect bare `host:port` links in the gaps between explicit URLs.
-    let mut out = Vec::with_capacity(primary.len());
-    let mut cursor = 0;
-    for link in primary {
-        if cursor < link.range.start {
-            for mut bare in find_bare_host_links(&text[cursor..link.range.start]) {
-                bare.range.start += cursor;
-                bare.range.end += cursor;
-                out.push(bare);
-            }
-        }
+        let Some(link) = candidate else {
+            i += 1;
+            continue;
+        };
+        append_bare_host_links(&text[cursor..i], cursor, &mut out);
         cursor = link.range.end;
+        i = cursor;
         out.push(link);
     }
-    if cursor < len {
-        for mut bare in find_bare_host_links(&text[cursor..len]) {
-            bare.range.start += cursor;
-            bare.range.end += cursor;
-            out.push(bare);
-        }
-    }
 
+    append_bare_host_links(&text[cursor..], cursor, &mut out);
     out
 }
 
@@ -317,9 +293,6 @@ fn split_http_scheme_prefix(text: &str) -> Option<(&str, &str)> {
 
 fn match_protocol_autolink(text: &str, start: usize) -> Option<DetectedLink> {
     let bytes = text.as_bytes();
-    if !matches!(bytes[start], b'h' | b'H') {
-        return None;
-    }
     if start > 0 && bytes[start - 1].is_ascii_alphabetic() {
         return None;
     }
@@ -342,27 +315,23 @@ fn match_protocol_autolink(text: &str, start: usize) -> Option<DetectedLink> {
         return None;
     }
 
-    let mut end = scan_autolink_tail(text, host_end);
-    end = trim_autolink_end(text, start, end);
+    let tail = scan_autolink_tail(text, host_end);
+    let end = start + trim_link_end(&text[start..tail], true).len();
     if end <= host_start {
         return None;
     }
 
     let matched = &text[start..end];
-    let parsed = Url::parse(matched).ok()?;
-    if !matches!(parsed.scheme(), "http" | "https") || parsed.host().is_none() {
-        return None;
-    }
-
     Some(DetectedLink {
         range: start..end,
+        host: WebHost::parse(matched)?,
         url: matched.to_owned(),
     })
 }
 
 fn match_www_autolink(text: &str, start: usize) -> Option<DetectedLink> {
     let bytes = text.as_bytes();
-    if !matches!(bytes[start], b'w' | b'W') || start + 4 >= bytes.len() {
+    if start + 4 >= bytes.len() {
         return None;
     }
     if !bytes[start..start + 4].eq_ignore_ascii_case(b"www.") {
@@ -382,26 +351,22 @@ fn match_www_autolink(text: &str, start: usize) -> Option<DetectedLink> {
     if is_ipv6 {
         return None;
     }
-    let after_www = &text[start + 4..host_end];
+    let after_www = text.get(start + 4..host_end)?;
     if !after_www.contains('.') || has_underscore_in_last_two_segments(&text[start..host_end]) {
         return None;
     }
 
-    let mut end = scan_autolink_tail(text, host_end);
-    end = trim_autolink_end(text, start, end);
+    let tail = scan_autolink_tail(text, host_end);
+    let end = start + trim_link_end(&text[start..tail], true).len();
     if end <= start + 4 {
         return None;
     }
 
     let matched = &text[start..end];
     let candidate = format!("http://{matched}");
-    let parsed = Url::parse(&candidate).ok()?;
-    if parsed.scheme() != "http" || parsed.host().is_none() {
-        return None;
-    }
-
     Some(DetectedLink {
         range: start..end,
+        host: WebHost::parse(&candidate)?,
         url: candidate,
     })
 }
@@ -418,7 +383,10 @@ fn scan_autolink_host(text: &str, start: usize) -> Option<(usize, bool, bool)> {
 
     // Bracketed IPv6 literal `[::1]`
     if bytes[start] == b'[' {
-        let close = text[start + 1..].find(']')?;
+        let close = bytes[start + 1..]
+            .iter()
+            .take(46)
+            .position(|&b| b == b']')?;
         let close_abs = start + 1 + close;
         let inner = &text[start + 1..close_abs];
         if inner.len() < 2
@@ -532,39 +500,33 @@ fn scan_autolink_tail(text: &str, host_end: usize) -> usize {
     i
 }
 
-fn trim_autolink_end(text: &str, start: usize, mut end: usize) -> usize {
-    while end > start {
-        let Some(last) = text[start..end].chars().next_back() else {
-            break;
+fn trim_link_end(mut text: &str, markdown: bool) -> &str {
+    // Count each kind of unmatched closer at most once, even for a long
+    // run of trailing brackets. Balanced pairs are part of the URL.
+    let mut excess = [None; 3];
+    while let Some(&last) = text.as_bytes().last() {
+        let bracket = match last {
+            b'.' | b',' | b';' | b':' | b'!' | b'?' => None,
+            b'\'' | b'"' | b'~' | b'*' | b'_' | b'<' if markdown => None,
+            b')' => Some((0, b'(')),
+            b']' => Some((1, b'[')),
+            b'}' => Some((2, b'{')),
+            _ => break,
         };
-        if matches!(
-            last,
-            '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '"' | '~' | '*' | '_' | '<'
-        ) {
-            end -= last.len_utf8();
-            continue;
-        }
-        if let Some(opener) = matching_opener(last) {
-            let slice = &text[start..end];
-            let opens = slice.chars().filter(|&c| c == opener).count();
-            let closes = slice.chars().filter(|&c| c == last).count();
-            if opens < closes {
-                end -= last.len_utf8();
-                continue;
+        if let Some((index, opener)) = bracket {
+            let remaining = excess[index].get_or_insert_with(|| {
+                let opens = text.bytes().filter(|&b| b == opener).count();
+                let closes = text.bytes().filter(|&b| b == last).count();
+                closes.saturating_sub(opens)
+            });
+            if *remaining == 0 {
+                break;
             }
+            *remaining -= 1;
         }
-        break;
+        text = &text[..text.len() - 1];
     }
-    end
-}
-
-fn matching_opener(ch: char) -> Option<char> {
-    match ch {
-        ')' => Some('('),
-        ']' => Some('['),
-        '}' => Some('{'),
-        _ => None,
-    }
+    text
 }
 
 fn has_underscore_in_last_two_segments(host_with_opt_port: &str) -> bool {
@@ -846,28 +808,6 @@ fn is_bare_host_suffix_byte(b: u8) -> bool {
         )
 }
 
-fn trim_bare_host_suffix(suffix: &str) -> &str {
-    let mut end = suffix.len();
-    while end > 0 {
-        let last = suffix.as_bytes()[end - 1] as char;
-        let kept = &suffix[..end];
-        if matches!(last, '.' | ',' | ';' | ':' | '!' | '?') {
-            end -= 1;
-        } else if let Some(opener) = matching_opener(last) {
-            let opens = kept.bytes().filter(|&b| b == opener as u8).count();
-            let closes = kept.bytes().filter(|&b| b == last as u8).count();
-            if opens < closes {
-                end -= 1;
-            } else {
-                return kept;
-            }
-        } else {
-            return kept;
-        }
-    }
-    ""
-}
-
 fn is_cjk_letter(ch: char) -> bool {
     matches!(
         ch as u32,
@@ -911,7 +851,7 @@ fn is_non_ascii_punct_or_symbol(ch: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        bare_host_url, find_autolinks, find_bare_host_links, is_local_web_url, is_web_url,
+        WebHost, bare_host_url, find_autolinks, find_bare_host_links, is_web_url,
         normalize_markdown_link_url, parse_inline_code_web_url,
     };
 
@@ -965,6 +905,51 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_hosts_in_streamed_text_leave_following_links_intact() {
+        let text = format!(
+            "www. {} www.. 后接 http://[::1]:8080",
+            "http://[ ".repeat(2_048)
+        );
+        let found = find_autolinks(&text);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].url, "http://[::1]:8080");
+    }
+
+    #[test]
+    fn long_tokens_do_not_hide_links_or_create_embedded_hosts() {
+        let text = format!(
+            "{}localhost:1234 {}.0.0.1:9000 查看localhost:8080，https://example.org/ 后接[::1]:4173",
+            "a".repeat(16_384),
+            "7".repeat(16_384)
+        );
+        let found = find_autolinks(&text);
+        let labels: Vec<_> = found.iter().map(|link| &text[link.range.clone()]).collect();
+        assert_eq!(
+            labels,
+            ["localhost:8080", "https://example.org/", "[::1]:4173"]
+        );
+    }
+
+    #[test]
+    fn trims_only_unmatched_closers_and_preserves_bare_suffix_punctuation() {
+        let extra = ")]}.".repeat(2_048);
+        let text = format!(
+            "https://example.org/(x)[y]{{z}}{extra} localhost:8080/(a)[b]{{c}}{extra} www.example.org/x_*~ localhost:80/x_*~"
+        );
+        let found = find_autolinks(&text);
+        let labels: Vec<_> = found.iter().map(|link| &text[link.range.clone()]).collect();
+        assert_eq!(
+            labels,
+            [
+                "https://example.org/(x)[y]{z}",
+                "localhost:8080/(a)[b]{c}",
+                "www.example.org/x",
+                "localhost:80/x_*~"
+            ]
+        );
+    }
+
+    #[test]
     fn rejects_invalid_bare_host_patterns() {
         assert!(find_bare_host_links("v1.2.3.4:8080").is_empty());
         assert!(find_bare_host_links("ws://localhost:3000").is_empty());
@@ -1010,9 +995,19 @@ mod tests {
         );
         assert!(is_web_url("https://artex.ariember.com/"));
         assert!(!is_web_url("docs/arch.png"));
-        assert!(is_local_web_url("http://localhost:3000/"));
-        assert!(is_local_web_url("http://127.0.0.1:8080"));
-        assert!(is_local_web_url("http://[::1]:4173/"));
-        assert!(!is_local_web_url("https://artex.ariember.com/"));
+        for url in [
+            "http://localhost:3000/",
+            "http://app.localhost:5173/",
+            "http://127.0.0.1:8080",
+            "http://[::1]:4173/",
+            "http://0.0.0.0:8080",
+        ] {
+            assert_eq!(WebHost::parse(url), Some(WebHost::Local));
+        }
+        assert_eq!(
+            WebHost::parse("https://artex.ariember.com/"),
+            Some(WebHost::Remote)
+        );
+        assert_eq!(WebHost::parse("file:///tmp/test.txt"), None);
     }
 }

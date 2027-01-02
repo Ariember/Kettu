@@ -341,8 +341,6 @@ pub(crate) fn render_general_page(this: &mut Workbench, cx: &mut Context<Workben
 }
 
 pub(crate) use super::appearance::render_appearance_page;
-#[allow(unused_imports)]
-pub(crate) use super::appearance::render_layout_page;
 
 pub(super) fn sidebar_page_pill_visible(idx: usize, live: bool) -> bool {
     let page = crate::sidebar::SIDEBAR_PAGES[idx];

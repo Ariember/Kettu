@@ -58,6 +58,7 @@ pub(crate) struct DraftQuoteInput {
     pub(crate) turn_number: Option<usize>,
 }
 
+#[cfg(test)]
 impl DraftQuoteInput {
     pub(crate) fn from_text(text: impl Into<String>) -> Self {
         Self {

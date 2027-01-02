@@ -1,5 +1,6 @@
 use std::{cell::RefCell, ops::Range, rc::Rc, sync::Arc};
 
+use crate::links::autolink::WebHost;
 use gpui::{
     App, Bounds, Corners, CursorStyle, Element, ElementId, GlobalElementId, HighlightStyle, Hitbox,
     HitboxBehavior, Hsla, InspectorElementId, LayoutId, Pixels, Point, SharedString, StyledText,
@@ -36,14 +37,17 @@ pub(super) enum LinkIcon {
     Image,
 }
 
-pub(super) fn link_icon_for_url(url: &str) -> LinkIcon {
-    if crate::links::autolink::is_local_web_url(url) {
-        LinkIcon::LocalWeb
-    } else if crate::links::autolink::is_web_url(url) {
-        LinkIcon::Web
-    } else {
-        LinkIcon::None
+impl From<WebHost> for LinkIcon {
+    fn from(host: WebHost) -> Self {
+        match host {
+            WebHost::Local => Self::LocalWeb,
+            WebHost::Remote => Self::Web,
+        }
     }
+}
+
+pub(super) fn link_icon_for_url(url: &str) -> LinkIcon {
+    WebHost::parse(url).map_or(LinkIcon::None, LinkIcon::from)
 }
 
 pub(super) fn push_link_icon_pad(buf: &mut String, pad_bytes: &mut Vec<usize>) -> Range<usize> {

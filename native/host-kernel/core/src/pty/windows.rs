@@ -47,11 +47,11 @@ use super::{
 pub struct PtySession {
     pid: u32,
     job: std::sync::Weak<WindowsJobGroup>,
-    input: SyncSender<Box<[u8]>>,
     shared: Arc<Shared>,
 }
 
 struct Shared {
+    input: SyncSender<Box<[u8]>>,
     stopped: AtomicBool,
     size: AtomicU32,
     write_started: AtomicU64,
@@ -61,12 +61,24 @@ struct Shared {
 
 impl Shared {
     fn stop(&self) {
-        self.stopped.store(true, Ordering::Release);
-        self.wake.signal();
+        if !self.stopped.swap(true, Ordering::AcqRel) {
+            self.wake.signal();
+            // Wake a parked writer even when the client retains its session after exit.
+            // A full queue already wakes it, and public writes cannot be empty.
+            let _ = self.input.try_send(Box::default());
+        }
     }
 
     fn stopped(&self) -> bool {
         self.stopped.load(Ordering::Acquire)
+    }
+
+    fn write_wait(&self, elapsed: Duration) -> Duration {
+        let started = self.write_started.load(Ordering::Acquire);
+        if started == 0 {
+            return IO_TIMEOUT;
+        }
+        IO_TIMEOUT.saturating_sub(elapsed.saturating_sub(Duration::from_millis(started - 1)))
     }
 }
 
@@ -142,7 +154,9 @@ impl PtySession {
         let api = ConsoleApi::load()?;
         let wake = WakeEvent::new()?;
         let initial_size = pack_size(size);
+        let (input, input_rx) = mpsc::sync_channel(INPUT_SLOTS);
         let shared = Arc::new(Shared {
+            input,
             stopped: AtomicBool::new(false),
             size: AtomicU32::new(initial_size),
             write_started: AtomicU64::new(0),
@@ -151,7 +165,6 @@ impl PtySession {
         });
 
         let (events, receiver) = mpsc::sync_channel(OUTPUT_SLOTS + 1);
-        let (input, input_rx) = mpsc::sync_channel(INPUT_SLOTS);
         let job = Arc::new(WindowsJobGroup::create()?);
         let process_group = Arc::downgrade(&job);
         let (input_read, input_write) = pipe()?;
@@ -290,7 +303,6 @@ impl PtySession {
                 Self {
                     pid: info.dwProcessId,
                     job: process_group,
-                    input,
                     shared,
                 },
                 receiver,
@@ -318,7 +330,7 @@ impl PtySession {
     pub fn write(&self, data: Vec<u8>) -> bool {
         !self.shared.stopped()
             && !data.is_empty()
-            && self.input.try_send(data.into_boxed_slice()).is_ok()
+            && self.shared.input.try_send(data.into_boxed_slice()).is_ok()
     }
 
     pub fn resize(&self, size: PtySize) {
@@ -356,67 +368,51 @@ impl SessionOwner {
         let wake = self.shared.wake.handle();
         let handles = [process, wake];
         let mut size = self.initial_size;
-        let mut termination_started: Option<Instant> = None;
-
         loop {
-            match unsafe {
-                WaitForMultipleObjects(
-                    handles.len() as u32,
-                    handles.as_ptr(),
-                    0,
-                    POLL.as_millis() as u32,
-                )
-            } {
-                WAIT_OBJECT_0 => {
-                    let mut code = 0;
-                    if unsafe { GetExitCodeProcess(process, &mut code) } != 0 {
-                        return Some(code);
-                    }
-                    return None;
-                }
-                wait_result if wait_result == WAIT_OBJECT_0 + 1 => {
-                    self.shared.wake.reset();
-                }
-                WAIT_TIMEOUT => {}
-                _ => return None,
-            }
-
-            let writing = self.shared.write_started.load(Ordering::Acquire);
+            // The longest sleep is one write timeout. A write starting mid-wait
+            // needs only the remainder on the next pass, with no wake per keystroke.
+            let wait = self.shared.write_wait(self.shared.epoch.elapsed());
             if self.reader.as_ref().is_some_and(JoinHandle::is_finished)
                 || self.writer.as_ref().is_some_and(JoinHandle::is_finished)
-                || (writing != 0
-                    && self
-                        .shared
-                        .epoch
-                        .elapsed()
-                        .as_millis()
-                        .saturating_sub((writing - 1) as u128)
-                        >= IO_TIMEOUT.as_millis())
+                || wait.is_zero()
             {
                 self.shared.stop();
             }
 
             if self.shared.stopped() {
-                if termination_started.is_none() {
-                    self.kill();
-                    termination_started = Some(Instant::now());
-                }
-                if termination_started.expect("termination started").elapsed() >= IO_TIMEOUT {
+                self.kill();
+                if unsafe { WaitForSingleObject(process, IO_TIMEOUT.as_millis() as u32) }
+                    != WAIT_OBJECT_0
+                {
                     return None;
                 }
-            } else {
-                let next = self.shared.size.load(Ordering::Acquire);
-                if next != size {
-                    let console = self.console.as_ref().expect("console active");
-                    let result =
-                        unsafe { (console.api.resize)(console.handle, unpack_coord(next)) };
-                    if result < 0 {
-                        self.shared.stop();
-                    }
-                    size = next;
+                break;
+            }
+            match unsafe {
+                WaitForMultipleObjects(
+                    handles.len() as u32,
+                    handles.as_ptr(),
+                    0,
+                    wait.as_millis().max(1) as u32,
+                )
+            } {
+                WAIT_OBJECT_0 => break,
+                wait_result if wait_result == WAIT_OBJECT_0 + 1 => self.shared.wake.reset(),
+                WAIT_TIMEOUT => continue,
+                _ => return None,
+            }
+            let next = self.shared.size.load(Ordering::Acquire);
+            if next != size && !self.shared.stopped() {
+                let console = self.console.as_ref().expect("console active");
+                let result = unsafe { (console.api.resize)(console.handle, unpack_coord(next)) };
+                if result < 0 {
+                    self.shared.stop();
                 }
+                size = next;
             }
         }
+        let mut code = 0;
+        (unsafe { GetExitCodeProcess(process, &mut code) } != 0).then_some(code)
     }
 
     fn kill(&self) {
@@ -476,11 +472,7 @@ fn finish_worker(worker: Option<JoinHandle<()>>, drain: Duration) {
 
 fn write_input(pipe: OwnedHandle, input: mpsc::Receiver<Box<[u8]>>, shared: &Shared) {
     while !shared.stopped() {
-        let data = match input.recv_timeout(POLL) {
-            Ok(data) => data,
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-        };
+        let Ok(data) = input.recv() else { break };
         let mut remaining = data.as_ref();
         while !remaining.is_empty() && !shared.stopped() {
             shared.write_started.store(
@@ -753,8 +745,8 @@ mod tests {
             PtySession {
                 pid: 0,
                 job: std::sync::Weak::new(),
-                input,
                 shared: Arc::new(Shared {
+                    input,
                     stopped: AtomicBool::new(false),
                     size: AtomicU32::new(0),
                     write_started: AtomicU64::new(0),
@@ -764,6 +756,36 @@ mod tests {
             },
             receiver,
         )
+    }
+
+    #[test]
+    fn stop_wakes_the_idle_writer_once_and_never_waits_for_queue_space() {
+        let (session, receiver) = input_session(1);
+        session.terminate();
+        assert!(receiver.try_recv().unwrap().is_empty());
+        session.terminate();
+        assert!(receiver.try_recv().is_err());
+
+        let (session, receiver) = input_session(1);
+        assert!(session.write(vec![b'x']));
+        session.terminate();
+        assert_eq!(receiver.try_recv().unwrap().as_ref(), b"x");
+        assert!(!session.write(vec![b'y']));
+    }
+
+    #[test]
+    fn watchdog_waits_only_until_the_current_write_deadline() {
+        let (session, _receiver) = input_session(1);
+        let shared = &session.shared;
+        assert_eq!(shared.write_wait(IO_TIMEOUT), IO_TIMEOUT);
+        let offset = Duration::from_millis(250);
+        shared
+            .write_started
+            .store(offset.as_millis() as u64 + 1, Ordering::Release);
+        assert_eq!(shared.write_wait(IO_TIMEOUT), offset);
+        assert_eq!(shared.write_wait(IO_TIMEOUT + offset), Duration::ZERO);
+        shared.write_started.store(0, Ordering::Release);
+        assert_eq!(shared.write_wait(IO_TIMEOUT + offset), IO_TIMEOUT);
     }
 
     #[test]

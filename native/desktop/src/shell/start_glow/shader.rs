@@ -62,15 +62,13 @@ struct Coordinate {
     weight: f32,
 }
 
-// Every sample in a lattice cell shares the eight gradient vectors. Cache
-// just the two adjacent time slices for the visible portion of each field.
+// Time is constant across a frame. Blend the two time slices once per
+// lattice point, leaving only the spatial dot product for each pixel.
 struct Noise {
-    cells: Vec<[[f32; 3]; 2]>,
+    cells: Vec<[f32; 3]>,
     stride: usize,
     origin: [f32; 2],
     scale: f32,
-    z: f32,
-    blend: f32,
 }
 
 impl Noise {
@@ -78,25 +76,27 @@ impl Noise {
         let origin = [(x / scale).floor(), (y / scale).floor()];
         let stride = (w / scale).ceil() as usize + 2;
         let rows = (h / scale).ceil() as usize + 2;
+        let z = time.fract();
+        let blend = fade(z);
         let mut cells = Vec::with_capacity(stride * rows);
         for j in 0..rows {
             for i in 0..stride {
                 let x = origin[0] + i as f32;
                 let y = origin[1] + j as f32;
+                let a = gradient(x, y, time.floor());
+                let b = gradient(x, y, time.floor() + 1.);
                 cells.push([
-                    gradient(x, y, time.floor()),
-                    gradient(x, y, time.floor() + 1.),
+                    mix(a[0], b[0], blend),
+                    mix(a[1], b[1], blend),
+                    mix(a[2] * z, b[2] * (z - 1.), blend),
                 ]);
             }
         }
-        let z = time.fract();
         Self {
             cells,
             stride,
             origin,
             scale,
-            z,
-            blend: fade(z),
         }
     }
 
@@ -114,12 +114,8 @@ impl Noise {
         let i = row.cell * self.stride + col.cell;
         let (x, y) = (col.delta, row.delta);
         let corner = |offset: usize, dx: f32, dy: f32| {
-            let [a, b] = self.cells[i + offset];
-            mix(
-                a[0] * dx + a[1] * dy + a[2] * self.z,
-                b[0] * dx + b[1] * dy + b[2] * (self.z - 1.),
-                self.blend,
-            )
+            let [gx, gy, bias] = self.cells[i + offset];
+            gx * dx + gy * dy + bias
         };
         let u = col.weight;
         mix(
@@ -159,22 +155,29 @@ impl Surface {
         let (sin, cos) = (0.35 * (t * 0.35).sin() + 0.25).sin_cos();
         let padded_width = width + 2 * GUTTER;
         let padded_height = height + 2 * GUTTER;
-        // A column or row shares its lattice offsets and weights across all pixels.
+        // The broad glow is a separable Gaussian. Sample its two axes
+        // alongside the lattice coordinates, once per column and row.
         let fields = [&swell, &fine, &drift];
         let axis = |axis, origin: f32, step: f32| {
             move |i: usize| {
                 let p = origin + (i as f32 + 0.5) * step;
-                (p, fields.map(|field| field.coordinate(axis, p)))
+                let (spread, fade) = if axis == 0 {
+                    (560., smooth(620., 120., p.abs()))
+                } else {
+                    (330., smooth(40., 150., p))
+                };
+                let wide = (-1.6 * (p / spread).powi(2)).exp();
+                (p, fields.map(|field| field.coordinate(axis, p)), wide, fade)
             }
         };
         let cols: [_; MAX_WIDTH + 2 * PAD] = std::array::from_fn(axis(0, padded_left, step_x));
         let rows: [_; MAX_HEIGHT + 2 * PAD] = std::array::from_fn(axis(1, padded_top, step_y));
         let image = RgbaImage::from_fn(padded_width, padded_height, |i, j| {
-            let (x, [sx, fx, drift_x]) = cols[i as usize];
-            let (y, [sy, fy, drift_y]) = rows[j as usize];
+            let (x, [sx, fx, drift_x], wide_x, fade_x) = cols[i as usize];
+            let (y, [sy, fy, drift_y], wide_y, fade_y) = rows[j as usize];
             let dx = (x.abs() - 320. + self.radius).max(0.);
             let dy = (y.abs() - self.half_height + self.radius).max(0.);
-            let away = (dx.hypot(dy) - self.radius).max(0.);
+            let away = ((dx * dx + dy * dy).sqrt() - self.radius).max(0.);
             let edge = if away == 0. {
                 1.
             } else {
@@ -182,14 +185,14 @@ impl Surface {
                 let toward = if lean == 0. {
                     0.
                 } else {
-                    (x * px + y * py) / (x.hypot(y) * lean + 1.)
+                    (x * px + y * py) / ((x * x + y * y).sqrt() * lean + 1.)
                 };
                 let reach =
                     (104. + 105. * bulge + 34. * toward * presence) * mix(0.35, 1., light.open);
                 (-(away / reach.max(44.)).powf(1.1)).exp()
             };
-            let wide = (-1.6 * ((x / 560.).powi(2) + (y / 330.).powi(2))).exp();
-            let above_list = mix(1., 0.62, smooth(40., 150., y) * smooth(620., 120., x.abs()));
+            let wide = wide_x * wide_y;
+            let above_list = mix(1., 0.62, fade_y * fade_x);
             let alpha = (edge * 0.36 + wide * 0.1) * above_list * light.strength;
             let along = x / 400. * cos + y / 260. * sin + 0.75 * drift.sample(drift_x, drift_y);
             let [r, g, b] = self.palette.color(smooth(-1.15, 1.15, along));
@@ -210,6 +213,18 @@ mod tests {
         for x in [-340., -170., 0., 170., 340.] {
             assert!((sample(x - 0.01) - sample(x + 0.01)).abs() < 0.001);
         }
+    }
+
+    #[test]
+    fn animation_stays_continuous_when_the_time_slice_changes() {
+        let sample = |time| {
+            let field = Noise::new([-510., -300., 1020., 600.], 170., time);
+            field.sample(field.coordinate(0, -111.), field.coordinate(1, 123.))
+        };
+        let boundary = sample(8.);
+        assert!((sample(7.9999) - boundary).abs() < 0.001);
+        assert!((sample(8.0001) - boundary).abs() < 0.001);
+        assert!((sample(8.5) - boundary).abs() > 0.001);
     }
 
     #[test]

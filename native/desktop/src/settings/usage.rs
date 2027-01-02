@@ -1,19 +1,19 @@
 //! The sidebar, composer and settings share one usage preference snapshot.
-use gpui::{AnyElement, Context, Div, FontWeight, Role, Stateful, Window, div, prelude::*, px};
+use gpui::{AnyElement, Context, Div, FontWeight, Stateful, Window, div, prelude::*, px};
 use serde_json::json;
 
 use super::{
     TokenUnit,
     agents_page::agent_tile,
     controls::{
-        card, danger_btn, first_group_head, group_head, inline_select_menu, page_header,
-        secondary_btn, segmented, select_trigger, setting_row, switch_btn,
+        card, danger_btn, group_head, inline_select_menu, secondary_btn, segmented, select_trigger,
+        setting_row, switch_btn,
     },
 };
 use crate::{
     Message, Workbench,
     settings_live::LogStatus,
-    ui::{Theme, col, icon, row},
+    ui::{Theme, col, row},
     usage_live::{format_bytes_compact, format_local_date, format_relative_ago},
 };
 
@@ -378,52 +378,6 @@ fn logs(this: &Workbench, logs: &[LogStatus], busy: bool, cx: &mut Context<Workb
         )))
 }
 
-#[allow(dead_code)]
-fn indicators(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
-    let t = this.theme;
-    let mut options = row().flex_wrap().gap(px(6.));
-    // Preserve the old reset preference on disk. The tray now decides when
-    // to display the reset time from the plan's exhausted state.
-    for (i, label) in [
-        t.setting("usage:settings.indicators.context"),
-        t.setting("usage:settings.indicators.quota"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let on = this.settings.usage_composer_pills[i];
-        options = options.child(
-            row()
-                .id(("usage-indicator", i))
-                .role(Role::Button)
-                .aria_label(label)
-                .aria_toggled(on.into())
-                .focusable()
-                .tab_stop(true)
-                .focus_visible(|s| s.border_color(t.c("focus-ring-color")))
-                .cursor_pointer()
-                .rounded_full()
-                .px(px(10.))
-                .h(px(28.))
-                .gap(px(5.))
-                .text_size(px(t.ui - 1.))
-                .border(px(0.5))
-                .border_color(t.c(if on { "control-on" } else { "border-default" }))
-                .bg(t.c(if on { "control-on-tint" } else { "shell-card" }))
-                .text_color(t.c(if on { "control-on" } else { "shell-ink" }))
-                .hover(|s| s.border_color(t.c("control-on")))
-                .on_click(cx.listener(move |app, _, _, cx| {
-                    app.settings.usage_composer_pills[i] = !on;
-                    app.sync_live_settings(cx);
-                    cx.notify();
-                }))
-                .when(on, |s| s.child(icon("Tick02Icon", 13., t.c("control-on"))))
-                .child(label),
-        );
-    }
-    options
-}
-
 pub(crate) fn render_storage_usage_section(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
     let t = this.theme;
     let s = &this.settings;
@@ -586,188 +540,6 @@ pub(crate) fn render_clear_record_row(
         Some(t.setting("usage:settings.clear.description")),
         clear,
     )
-}
-
-#[allow(dead_code)]
-pub(super) fn render(this: &Workbench, cx: &mut Context<Workbench>) -> Div {
-    let t = this.theme;
-    let s = &this.settings;
-    let state = s.row_state();
-    let status = this.live_settings.today.as_ref();
-    let busy = this.live_settings.maintenance.is_some() || status.is_some_and(|v| v.scanning);
-    let sample;
-    let sources = if this.live.is_some() {
-        status.map_or(&[][..], |v| &v.logs)
-    } else {
-        sample = this.example_logs();
-        sample.as_slice()
-    };
-    let recorded = if this.live.is_some() {
-        status.is_some_and(|v| v.recorded)
-    } else {
-        sources.iter().any(|v| v.rows > 0)
-    };
-    let mut source = card(t, false).child(setting_row(
-        t,
-        "usage-scan",
-        state,
-        true,
-        t.setting("usage:settings.fromComputer.name"),
-        Some(t.setting("usage:settings.fromComputer.description")),
-        switch_btn(
-            t,
-            "sw-usage-scan",
-            s.usage_local_scan,
-            false,
-            cx,
-            |this, _, cx| {
-                this.settings.usage_local_scan = !this.settings.usage_local_scan;
-                this.sync_live_settings(cx);
-                cx.notify();
-            },
-        ),
-    ));
-    if this.live_settings.today_failed {
-        source = source.child(setting_row(
-            t,
-            "usage-read-error",
-            state,
-            false,
-            t.tr("Could not read usage", "读取用量失败"),
-            None,
-            secondary_btn(
-                t,
-                "retry-live-logs",
-                t.tr("Retry", "重试"),
-                Some("RefreshIcon"),
-                cx,
-                |this, _, cx| this.refresh_today(cx),
-            ),
-        ));
-    }
-    let sidebar = [
-        (0, t.setting("usage:settings.sidebar.today"), None),
-        (1, t.setting("usage:settings.sidebar.cost"), None),
-        (2, t.setting("usage:settings.sidebar.limit"), None),
-        (3, t.setting("usage:settings.sidebar.off"), None),
-    ];
-    let display = card(t, false)
-        .child(setting_row(
-            t,
-            "usage-sidebar",
-            state,
-            true,
-            t.setting("usage:settings.sidebar.name"),
-            Some(t.setting("usage:settings.sidebar.description")),
-            select_trigger(
-                t,
-                "menu-usage-sidebar",
-                s.open_menu,
-                None,
-                sidebar[s.usage_sidebar_mode].1,
-                cx,
-            ),
-        ))
-        .when(s.open_menu == Some("menu-usage-sidebar"), |el| {
-            el.child(inline_select_menu(
-                t,
-                "menu-usage-sidebar-opt",
-                s.usage_sidebar_mode,
-                &sidebar,
-                cx,
-                |this, value, _, cx| {
-                    this.settings.usage_sidebar_mode = value;
-                    this.sync_live_settings(cx);
-                    cx.notify();
-                },
-            ))
-        })
-        .child(setting_row(
-            t,
-            "usage-indicators",
-            state,
-            false,
-            t.setting("usage:settings.indicators.name"),
-            Some(t.setting("usage:settings.indicators.description")),
-            indicators(this, cx),
-        ))
-        .child(setting_row(
-            t,
-            "usage-units",
-            state,
-            false,
-            t.setting("usage:settings.tokenUnit.name"),
-            Some(t.setting("usage:settings.tokenUnit.description")),
-            segmented(
-                t,
-                "usage-units-pick",
-                s.usage_token_unit,
-                &[
-                    (
-                        TokenUnit::Compact,
-                        t.setting("usage:settings.tokenUnit.locale"),
-                    ),
-                    (TokenUnit::Kmb, t.setting("usage:settings.tokenUnit.kmb")),
-                ],
-                cx,
-                |this, unit, _, cx| {
-                    this.settings.usage_token_unit = unit;
-                    this.sync_live_settings(cx);
-                    cx.notify();
-                },
-            ),
-        ))
-        .child(turn_display_row(this, cx));
-    let caption = t.setting("usage:settings.clear.button");
-    let clear = if !recorded || busy {
-        disabled(t, caption, true)
-    } else {
-        danger_btn(t, "usage-clear", caption, false, cx, |this, window, cx| {
-            this.confirm_usage_change(Operation::Clear, window, cx);
-        })
-        .into_any_element()
-    };
-    col()
-        .child(page_header(
-            t,
-            t.setting("usage:settings.title"),
-            t.setting("usage:settings.description"),
-        ))
-        .child(first_group_head(
-            t,
-            t.setting("usage:settings.groups.sources"),
-            None,
-            None,
-            None,
-        ))
-        .child(source)
-        .when(s.usage_local_scan && !sources.is_empty(), |s| {
-            s.child(logs(this, sources, busy, cx))
-        })
-        .child(group_head(
-            t,
-            t.setting("usage:settings.groups.display"),
-            None,
-            None,
-            None,
-        ))
-        .child(display)
-        .child(group_head(
-            t,
-            t.setting("usage:settings.groups.danger"),
-            None,
-            None,
-            None,
-        ))
-        .child(card(t, false).child(setting_row(
-            t,
-            "usage-record",
-            state,
-            true,
-            t.setting("usage:settings.clear.name"),
-            Some(t.setting("usage:settings.clear.description")),
-            clear,
-        )))
 }
 
 #[cfg(test)]

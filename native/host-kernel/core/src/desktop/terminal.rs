@@ -21,6 +21,16 @@ const MAX_CREATE_FOLDER_U16: usize = 512;
 const READY_QUIET: Duration = Duration::from_millis(150);
 const READY_LIMIT: Duration = Duration::from_secs(3);
 const EMPTY_LINE_LIMIT: Duration = Duration::from_secs(15);
+const FRAME_INTERVAL: Duration = Duration::from_millis(16);
+
+fn frame_wait(next: &mut Option<Instant>, now: Instant) -> Duration {
+    let deadline = next.get_or_insert(now + FRAME_INTERVAL);
+    let wait = deadline.saturating_duration_since(now);
+    if wait.is_zero() {
+        *deadline = now + FRAME_INTERVAL;
+    }
+    wait
+}
 
 #[derive(Clone, Eq, PartialEq)]
 pub struct Scope {
@@ -306,6 +316,7 @@ struct Tab {
     view: View,
     pty: PtySession,
     dirty: mpsc::SyncSender<()>,
+    next_frame: Option<Instant>,
 }
 
 impl Tab {
@@ -331,6 +342,13 @@ impl Tab {
         if !self.detached {
             let _ = self.dirty.try_send(());
         }
+    }
+
+    fn schedule_with_response(&mut self) {
+        // The response creates, rebinds or clears the client tab. Preserve the
+        // coalescing window for its first frame, even after a long startup.
+        self.next_frame = None;
+        self.schedule();
     }
 
     fn frame(&mut self) -> Value {
@@ -382,6 +400,7 @@ impl Tab {
             folder,
             pty,
             dirty,
+            next_frame: None,
             name: redact_log_text(&launch.name),
             shell: launch.name,
             created: SystemTime::now()
@@ -405,18 +424,22 @@ impl Tab {
             .name("kettu-pty-view".into())
             .spawn(move || {
                 // At most one pending frame. Never hold a tab lock across client backpressure.
-                while pending.recv().is_ok() {
-                    thread::sleep(Duration::from_millis(16));
-                    let Some(tab) = weak.upgrade() else { break };
-                    let (id, data) = {
-                        let Ok(mut tab) = tab.lock() else { break };
+                'frames: while pending.recv().is_ok() {
+                    let (id, data) = loop {
+                        let Some(handle) = weak.upgrade() else { return };
+                        let Ok(mut tab) = handle.lock() else { return };
                         if tab.detached {
-                            continue;
+                            continue 'frames;
                         }
-                        let _ = pending.try_recv();
-                        (tab.scope.id, tab.frame())
+                        let wait = frame_wait(&mut tab.next_frame, Instant::now());
+                        if wait.is_zero() {
+                            let _ = pending.try_recv();
+                            break (tab.scope.id, tab.frame());
+                        }
+                        drop(tab);
+                        drop(handle);
+                        thread::sleep(wait);
                     };
-                    drop(tab);
                     emit(id, data);
                 }
             })
@@ -545,7 +568,10 @@ impl Tab {
                 if !self.pty.write(text.as_bytes().to_vec()) {
                     return Err("terminal_unavailable");
                 }
-                self.view.scroll(&self.screen, i32::MAX);
+                // The PTY's own echo (if any) schedules its screen update.
+                if !self.view.scroll(&self.screen, i32::MAX) {
+                    return Ok(());
+                }
             }
             "resize" => {
                 fields(data, &["terminal", "cols", "rows"])?;
@@ -560,7 +586,9 @@ impl Tab {
                     .as_i64()
                     .filter(|v| v.unsigned_abs() <= SCROLLBACK as u64)
                     .ok_or(INVALID)?;
-                self.view.scroll(&self.screen, lines as i32);
+                if !self.view.scroll(&self.screen, lines as i32) {
+                    return Ok(());
+                }
             }
             "search" => {
                 fields(
@@ -574,6 +602,8 @@ impl Tab {
                 self.screen = TerminalScreen::new(self.screen.size(), SCROLLBACK);
                 self.view.changed();
                 self.view.scroll(&self.screen, i32::MAX);
+                self.schedule_with_response();
+                return Ok(());
             }
             "rename" => {
                 fields(data, &["terminal", "name"])?;
@@ -695,7 +725,7 @@ impl Terminals {
             }
             if !tab.detached && tab.scope == *scope {
                 tabs.push(tab.summary());
-                tab.schedule();
+                tab.schedule_with_response();
             }
             true
         });
@@ -817,9 +847,9 @@ impl Terminals {
                     self.emit.clone(),
                 )?;
                 {
-                    let state = tab.lock().map_err(|_| "session_closed")?;
+                    let mut state = tab.lock().map_err(|_| "session_closed")?;
                     result["tab"] = state.summary();
-                    state.schedule();
+                    state.schedule_with_response();
                 }
                 self.tabs.push(tab);
             }
@@ -865,7 +895,7 @@ impl Terminals {
                     let mut state = tab.lock().map_err(|_| "session_closed")?;
                     state.name = redact_log_text(&script_name);
                     result["tab"] = state.summary();
-                    state.schedule();
+                    state.schedule_with_response();
                 }
                 self.tabs.push(tab);
             }
@@ -957,7 +987,7 @@ impl Terminals {
                             let mut tab = next.lock().map_err(|_| "session_closed")?;
                             tab.name = name;
                             result["tab"] = tab.summary();
-                            tab.schedule();
+                            tab.schedule_with_response();
                         }
                         self.tabs[index] = next;
                     }
@@ -978,6 +1008,29 @@ mod tests {
     use super::*;
     use std::fs;
     use tempfile::TempDir;
+
+    #[test]
+    fn frame_pacing_coalesces_bursts_without_delaying_idle_output() {
+        let start = Instant::now();
+        let mut next = None;
+        let first = start + FRAME_INTERVAL;
+        assert_eq!(frame_wait(&mut next, start), FRAME_INTERVAL);
+        assert!(frame_wait(&mut next, first).is_zero());
+        assert_eq!(frame_wait(&mut next, first), FRAME_INTERVAL);
+        assert_eq!(
+            frame_wait(&mut next, first + FRAME_INTERVAL / 2),
+            FRAME_INTERVAL / 2
+        );
+        assert!(frame_wait(&mut next, first + FRAME_INTERVAL).is_zero());
+        let idle = first + Duration::from_secs(1);
+        assert!(frame_wait(&mut next, idle).is_zero());
+        assert_eq!(frame_wait(&mut next, idle), FRAME_INTERVAL);
+        next = None;
+        assert_eq!(
+            frame_wait(&mut next, idle + Duration::from_secs(1)),
+            FRAME_INTERVAL
+        );
+    }
 
     #[test]
     fn validates_create_folder_folder_key_and_put_command() {

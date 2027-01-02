@@ -973,7 +973,7 @@ impl Host {
 }
 
 impl Workbench {
-    #[cfg(feature = "visual-tests")]
+    #[cfg(all(test, feature = "visual-tests"))]
     pub(crate) fn fixture_native_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.apply_update(Update::Native, window, cx).unwrap();
     }

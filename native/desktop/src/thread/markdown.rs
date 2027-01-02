@@ -725,7 +725,7 @@ impl InlineAcc {
             if link.range.start > cursor {
                 self.push_styled(&s[cursor..link.range.start], false);
             }
-            self.push_autolink(&s[link.range.clone()], link.url);
+            self.push_autolink(&s[link.range.clone()], link.url, link.host.into());
             cursor = link.range.end;
         }
         if cursor < s.len() {
@@ -733,11 +733,10 @@ impl InlineAcc {
         }
     }
 
-    fn push_autolink(&mut self, label: &str, url: String) {
+    fn push_autolink(&mut self, label: &str, url: String, icon: LinkIcon) {
         if label.is_empty() {
             return;
         }
-        let icon = link_icon_for_url(&url);
         self.link_stack.push((url.into(), icon, false));
         self.push_styled(label, false);
         self.link_stack.pop();
@@ -1297,7 +1296,8 @@ fn parse_blocks(
                         && let Some(web_url) =
                             crate::links::autolink::parse_inline_code_web_url(&code)
                     {
-                        inline.push_autolink(code.trim(), web_url);
+                        let icon = link_icon_for_url(&web_url);
+                        inline.push_autolink(code.trim(), web_url, icon);
                     } else {
                         if inline.link_stack.is_empty() {
                             inline
