@@ -42,18 +42,18 @@ export async function signInToMuse(options: {
     child.once('close', resolve)
   })
   signal.throwIfAborted()
-  if (code === 0) return
+  // Exit 5 can mean the VM is still asleep. Both paths must pass the caller's account check.
+  if (code === 0 || code === 5) return
   const reason = failureText(out) ?? failureText(err) ?? (err.trim().split('\n').at(-1) || '')
-  // The sign-in is kept before the assistant's computer is woken, which may still be asleep.
-  if (code === 5) return
+  // The helper's output may contain cookies or other credentials.
   if (
     /\bbrowser\b.*\b(?:not found|no |install)|no (?:chrom|supported browser)|\bdisplay\b/i.test(
       reason,
     )
   ) {
-    throw new NoBrowserError(reason)
+    throw new NoBrowserError('No supported browser was found for Muse')
   }
-  throw new ExternalError('signed_out', reason || 'The sign-in did not finish')
+  throw new ExternalError('signed_out', 'The Muse sign-in did not finish')
 }
 
 function failureText(output: string): string | null {

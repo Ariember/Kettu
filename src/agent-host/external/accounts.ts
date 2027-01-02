@@ -5,7 +5,7 @@
 
 import { randomBytes } from 'node:crypto'
 import { constants } from 'node:fs'
-import { copyFile, link, mkdir, readdir, readFile, rename, rm, stat } from 'node:fs/promises'
+import { copyFile, link, mkdir, readdir, readFile, rm, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import path from 'node:path'
 import {
@@ -19,8 +19,9 @@ import type { Platform } from '@shared/platform'
 import type { AgentId, FromSession } from '@shared/thread'
 import type { AgentDefinition } from '../catalog'
 import type { HostedContext } from '../driver'
-import type { Env } from '../find-command'
+import { deleteEnv, type Env } from '../find-command'
 import { heldBack, type HarnessRule } from '../harness-manifest'
+import { placeState, replaceFolder } from '../replace-folder'
 import { corruptName, writeFileAtomic } from '../storage'
 import { ExternalChats } from './chats'
 import { ExternalConnection, type HeardSince } from './connection'
@@ -200,6 +201,13 @@ export class ExternalAccounts {
     for (const agentId of this.accounts.keys()) this.listenTo(agentId)
   }
 
+  hasActiveListeners(): boolean {
+    for (const agentId of this.running.keys()) {
+      if (this.deps.bots.receives(agentId)) return true
+    }
+    return false
+  }
+
   has(agentId: AgentId): boolean {
     return this.accounts.has(agentId)
   }
@@ -296,11 +304,12 @@ export class ExternalAccounts {
   }
 
   codexSignIn(
-    account: Pick<ExternalAccount, 'agentId' | 'ownCodex'>,
+    account: Pick<ExternalAccount, 'agentId' | 'ownCodex'> & { accountId?: string },
     spawn: HostedContext['spawn'],
   ): CodexSignIn {
     return new CodexSignIn({
       spawn,
+      ...(account.accountId ? { accountId: account.accountId } : {}),
       origin: this.deps.fake?.server ?? null,
       launch: async () => {
         const codex = await this.deps.codex()
@@ -311,9 +320,16 @@ export class ExternalAccounts {
         const home = path.join(this.folder(account.agentId), 'codex')
         await mkdir(home, { recursive: true, mode: 0o700 })
         // Its own sign-in, never the key or token the user's Codex goes by.
-        const own: Env = { ...env, CODEX_HOME: home }
-        delete own.OPENAI_API_KEY
-        delete own.CODEX_ACCESS_TOKEN
+        const own: Env = { ...env }
+        for (const name of [
+          'CODEX_HOME',
+          'OPENAI_API_KEY',
+          'CODEX_API_KEY',
+          'CODEX_ACCESS_TOKEN',
+        ]) {
+          deleteEnv(own, name, this.deps.platform)
+        }
+        own.CODEX_HOME = home
         return { command: program, args: [], env: own }
       },
     })
@@ -402,6 +418,11 @@ export class ExternalAccounts {
   ): Promise<void> {
     this.assertWritable()
     const { agents, secrets } = this.deps
+    const part = account.provider === 'muse' ? 'config' : sign.ownCodex ? 'codex' : null
+    const staged = part && path.join(this.folder(from), part)
+    if (staged && (await placeState(staged)) !== 'folder') {
+      throw new ExternalError('signed_out', 'The new sign-in was not saved')
+    }
     await agents.stop(account.agentId)
     this.running.delete(account.agentId)
     const next: ExternalAccount = { ...account, name: info.name, email: info.email }
@@ -411,11 +432,15 @@ export class ExternalAccounts {
       await secrets.set(next.secret, { apiKey: sign.apiKey })
     }
     if (sign.ownCodex) next.ownCodex = true
-    for (const part of account.provider === 'muse' ? ['config'] : sign.ownCodex ? ['codex'] : []) {
-      const to = path.join(this.folder(account.agentId), part)
-      await rm(to, { recursive: true, force: true })
-      await mkdir(path.dirname(to), { recursive: true, mode: 0o700 })
-      await rename(path.join(this.folder(from), part), to)
+    if (part && staged) {
+      const folder = this.folder(account.agentId)
+      try {
+        await mkdir(folder, { recursive: true, mode: 0o700 })
+        await replaceFolder(staged, path.join(folder, part))
+      } catch (error) {
+        this.listenTo(account.agentId)
+        throw error
+      }
     }
     this.accounts.set(account.agentId, next)
     await this.save()

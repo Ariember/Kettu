@@ -1033,9 +1033,15 @@ impl LiveBot {
         self.external_state.as_ref().is_some_and(|st| {
             matches!(
                 st.state.as_str(),
-                "disconnected" | "needs_sign_in" | "error"
+                "signed_out" | "unreachable" | "disconnected" | "needs_sign_in" | "error"
             )
         })
+    }
+
+    pub(crate) fn external_needs_sign_in(&self) -> bool {
+        self.external_state
+            .as_ref()
+            .is_some_and(|st| matches!(st.state.as_str(), "signed_out" | "needs_sign_in"))
     }
 
     pub(crate) fn external_can_start_chat(&self) -> bool {
@@ -3151,6 +3157,10 @@ pub(super) enum ApplyOutcome {
     DeletedBotContinueIdle,
     ProposalSettled(Result<(), String>),
     OpenCreatePrefill(Box<BotCreatePrefill>),
+    OpenExternalSignIn,
+    CancelExternalSignIn {
+        connect_id: String,
+    },
     ExternalConnected {
         bot_id: String,
     },
@@ -3922,41 +3932,7 @@ impl State {
                 self.bot_groups.apply_snapshot(state, true);
                 ApplyOutcome::Updated
             }
-            PushEvent::ExternalConnect { state } => {
-                let matches_active = self.external_connect.connect_id.as_deref()
-                    == Some(state.connect_id.as_str())
-                    || (self.external_connect.connect_id.is_none()
-                        && self.external_connect.connect_pending.is_some());
-                if !matches_active {
-                    return ApplyOutcome::Ignored;
-                }
-                if self.external_connect.connect_id.is_none() {
-                    self.external_connect.connect_id = Some(state.connect_id.clone());
-                }
-                self.external_connect.error = None;
-                match state.phase {
-                    external::ExternalConnectPhase::Connected { bot_id } => {
-                        self.external_connect.reset_flow();
-                        self.dirty = true;
-                        ApplyOutcome::ExternalConnected { bot_id }
-                    }
-                    external::ExternalConnectPhase::Cancelled => {
-                        self.external_connect.reset_flow();
-                        ApplyOutcome::Updated
-                    }
-                    external::ExternalConnectPhase::Failed { reason, message } => {
-                        self.external_connect.connect_pending = None;
-                        self.external_connect.connect_id = None;
-                        self.external_connect.phase =
-                            Some(external::ExternalConnectPhase::Failed { reason, message });
-                        ApplyOutcome::Updated
-                    }
-                    other => {
-                        self.external_connect.phase = Some(other);
-                        ApplyOutcome::Updated
-                    }
-                }
-            }
+            PushEvent::ExternalConnect { state } => self.external_connect.receive(state),
         }
     }
 
@@ -4353,11 +4329,24 @@ impl State {
             if self.external_connect.options_provider == Some(provider) {
                 match result {
                     Ok(value) => match serde_json::from_value::<ExternalOptionsResponse>(value) {
-                        Ok(parsed) => {
+                        Ok(parsed)
+                            if match provider {
+                                external::ExternalProvider::Muse => parsed.options.muse.is_some(),
+                                external::ExternalProvider::Dots => {
+                                    parsed.options.dots.as_ref().is_some_and(|d| {
+                                        matches!(
+                                            d.codex.as_str(),
+                                            "signed_in" | "signed_out" | "missing"
+                                        )
+                                    })
+                                }
+                                external::ExternalProvider::Cue => false,
+                            } =>
+                        {
                             self.external_connect.options = Some(parsed.options);
                             self.external_connect.options_error = None;
                         }
-                        Err(_) => {
+                        _ => {
                             self.external_connect.options_error = Some("invalid_response".into());
                         }
                     },
@@ -4370,35 +4359,34 @@ impl State {
             return ApplyOutcome::Ignored;
         }
 
-        if let Some((slot, provider)) = self
-            .external_connect
-            .connect_pending
-            .take_if(|(s, _)| s.token == token && s.id == id)
-        {
-            let _ = slot;
-            match result {
-                Ok(value) => match serde_json::from_value::<ExternalConnectResponse>(value) {
-                    Ok(parsed) => {
-                        self.external_connect.connect_id = Some(parsed.connect_id);
-                        self.external_connect.connect_provider = Some(provider);
-                        self.external_connect.error = None;
-                        if self.external_connect.phase.is_none() {
-                            self.external_connect.phase =
-                                Some(external::ExternalConnectPhase::Preparing { percent: None });
-                        }
-                        return ApplyOutcome::Updated;
-                    }
-                    Err(_) => {
-                        self.external_connect.error = Some("invalid_response".into());
-                        return ApplyOutcome::Updated;
-                    }
-                },
-                Err(code) => {
-                    self.external_connect.error = Some(code);
-                    self.external_connect.phase = None;
-                    return ApplyOutcome::Updated;
-                }
+        let rt = &mut self.external_connect;
+        let slot = PendingSlot { token, id };
+        let cancelled = rt.cancelled_starts.iter().position(|s| *s == slot);
+        if cancelled.is_some() || rt.connect_pending == Some(slot) {
+            let response = result.and_then(|value| {
+                serde_json::from_value::<ExternalConnectResponse>(value)
+                    .ok()
+                    .filter(|r| !r.connect_id.is_empty())
+                    .ok_or_else(|| "invalid_response".to_owned())
+            });
+            if let Some(index) = cancelled {
+                rt.cancelled_starts.swap_remove(index);
+                return match response {
+                    Ok(parsed) => ApplyOutcome::CancelExternalSignIn {
+                        connect_id: parsed.connect_id,
+                    },
+                    Err(_) => ApplyOutcome::Ignored,
+                };
             }
+            rt.connect_pending = None;
+            return match response {
+                Ok(parsed) => rt.started(parsed.connect_id),
+                Err(code) => {
+                    rt.reset_flow();
+                    rt.error = Some(code);
+                    ApplyOutcome::Updated
+                }
+            };
         }
 
         if self.bot_groups.apply_pending_response(id, token, &result) {
@@ -5178,6 +5166,18 @@ pub(crate) fn bots_error_label(code: &str, t: Theme) -> &'static str {
             "Conflict: the handle is already taken or ROLE.md was modified externally. Refresh and retry.",
             "发生冲突：代号已被占用或 ROLE.md 已被外部修改，请刷新后重试。",
         ),
+        "external_host_required" if !cfg!(feature = "bundled-host") => t.tr(
+            "The local account service is missing. Check Node.js and your desktop source files.",
+            "找不到本机账号服务，请检查 Node.js 和桌面端源码是否完整。",
+        ),
+        "external_host_required" => t.tr(
+            "External accounts require the Oinas compatibility package (-compat) with the account service.",
+            "连接外部账号需要带账号服务的 Oinas 兼容版（-compat）。",
+        ),
+        "session_busy" => t.tr(
+            "A local task is running. Try again when it finishes.",
+            "本机任务正在运行，请在任务结束后重试。",
+        ),
         "agent_unavailable" => t.tr(
             "The selected agent cannot run a Bot right now. Check its installation and sign-in.",
             "所选智能体当前不可用于运行 Bot，请检查安装和登录状态。",
@@ -5914,6 +5914,7 @@ impl Workbench {
             self.cancel_live_external_connect(cx);
         }
         self.live_bots.external_connect.reset_flow();
+        self.live_bots.external_connect.renew_bot_id = None;
         self.live_bots.mode = LiveBotMode::ConnectExternal(step);
         self.live_bots.narrow_detail_open = true;
         self.live_bots.action_error = None;
@@ -5949,9 +5950,6 @@ impl Workbench {
             if let Some(inp) = self.live_bots.external_connect.name_input.clone() {
                 inp.update(cx, |st, cx| st.set_value(suggested_name, window, cx));
             }
-            if let Some(inp) = self.live_bots.external_connect.api_key_input.clone() {
-                inp.update(cx, |st, cx| st.set_value(String::new(), window, cx));
-            }
             self.fetch_live_external_options(provider, cx);
         }
         cx.notify();
@@ -5966,10 +5964,11 @@ impl Workbench {
         self.live_bots.external_connect.options = None;
         self.live_bots.external_connect.options_error = None;
         self.live_bots.external_connect.options_pending = None;
-        if provider == external::ExternalProvider::Cue {
-            return;
-        }
-        if self.live.is_none() || !self.services_ready() {
+        if !external::ExternalProvider::CONNECTABLE.contains(&provider)
+            || self.live.is_none()
+            || !self.services_ready()
+        {
+            self.live_bots.external_connect.options_error = Some("request_failed".into());
             return;
         }
         let id = self.active;
@@ -5980,6 +5979,8 @@ impl Workbench {
         if let Some(token) = self.send_service("bots", id, payload, cx) {
             self.live_bots.external_connect.options_pending =
                 Some((PendingSlot { token, id }, provider));
+        } else {
+            self.live_bots.external_connect.options_error = Some("request_failed".into());
         }
     }
 
@@ -6001,11 +6002,24 @@ impl Workbench {
             .iter()
             .filter(|b| b.external_provider() == Some(provider))
             .count();
-        let another = connected_count > 0;
+        let rt = &self.live_bots.external_connect;
+        let another = connected_count > 0 && rt.renew_bot_id.is_none();
+        let Some(mut sign_in) = rt
+            .options
+            .as_ref()
+            .and_then(|o| o.sign_in(provider, another))
+        else {
+            return;
+        };
+        if own_sign_in && provider == external::ExternalProvider::Dots {
+            sign_in = external::ExternalSignIn::SeparateChatGpt;
+        }
         let mut payload = serde_json::Map::new();
         payload.insert("action".into(), json!("externalConnect"));
         payload.insert("provider".into(), json!(provider.as_wire()));
-        if another {
+        if let Some(bot_id) = &rt.renew_bot_id {
+            payload.insert("botId".into(), json!(bot_id));
+        } else if another {
             let taken: Vec<&str> = self
                 .live_bots
                 .bots
@@ -6029,41 +6043,26 @@ impl Workbench {
                 payload.insert("color".into(), json!(color.as_wire()));
             }
         }
-        if provider == external::ExternalProvider::Cue {
-            let key = self
-                .live_bots
-                .external_connect
-                .api_key_input
-                .as_ref()
-                .map(|e| e.read(cx).value().trim().to_string())
-                .unwrap_or_default();
-            if key.is_empty() {
-                return;
-            }
-            payload.insert("apiKey".into(), json!(key));
-        }
-        if own_sign_in || (provider == external::ExternalProvider::Dots && another) {
+        if sign_in == external::ExternalSignIn::SeparateChatGpt {
             payload.insert("ownSignIn".into(), json!(true));
         }
 
         let id = self.active;
         if let Some(token) = self.send_service("bots", id, Value::Object(payload), cx) {
-            self.live_bots.external_connect.connect_pending =
-                Some((PendingSlot { token, id }, provider));
+            self.live_bots.external_connect.connect_pending = Some(PendingSlot { token, id });
             self.live_bots.external_connect.connect_id = None;
-            self.live_bots.external_connect.connect_provider = Some(provider);
+            self.live_bots.external_connect.sign_in = Some(sign_in);
             self.live_bots.external_connect.error = None;
             self.live_bots.external_connect.phase =
                 Some(external::ExternalConnectPhase::Preparing { percent: None });
-            cx.notify();
+        } else {
+            self.live_bots.external_connect.error = Some("request_failed".into());
         }
+        cx.notify();
     }
 
-    pub(crate) fn cancel_live_external_connect(&mut self, cx: &mut Context<Self>) {
-        if let Some(connect_id) = self.live_bots.external_connect.connect_id.take()
-            && self.live.is_some()
-            && self.services_ready()
-        {
+    fn cancel_external_sign_in(&mut self, connect_id: String, cx: &mut Context<Self>) {
+        if self.live.is_some() && self.services_ready() {
             let _ = self.send_service(
                 "bots",
                 self.active,
@@ -6074,7 +6073,18 @@ impl Workbench {
                 cx,
             );
         }
-        self.live_bots.external_connect.reset_flow();
+    }
+
+    pub(crate) fn cancel_live_external_connect(&mut self, cx: &mut Context<Self>) {
+        let rt = &mut self.live_bots.external_connect;
+        if let Some(slot) = rt.connect_pending.take() {
+            rt.cancelled_starts.push(slot);
+        }
+        let connect_id = rt.connect_id.take();
+        rt.reset_flow();
+        if let Some(id) = connect_id {
+            self.cancel_external_sign_in(id, cx);
+        }
         cx.notify();
     }
 
@@ -7761,7 +7771,7 @@ impl Workbench {
         let Some(bot) = self.live_bots.bots.iter().find(|b| b.id == bot_id) else {
             return;
         };
-        if bot.paused || bot.relocated_to.is_some() {
+        if bot.paused || bot.is_external() || bot.relocated_to.is_some() {
             return;
         }
         let key = format!(
@@ -9497,7 +9507,21 @@ impl Workbench {
             ApplyOutcome::OpenCreatePrefill(prefill) => {
                 self.open_live_bot_create_prefilled(*prefill, window, cx);
             }
+            ApplyOutcome::OpenExternalSignIn => {
+                if let Some(external::ExternalConnectPhase::Waiting { url: Some(url) }) =
+                    &self.live_bots.external_connect.phase
+                {
+                    cx.open_url(url);
+                }
+                cx.notify();
+            }
+            ApplyOutcome::CancelExternalSignIn { connect_id } => {
+                self.cancel_external_sign_in(connect_id, cx);
+                cx.notify();
+            }
             ApplyOutcome::ExternalConnected { bot_id } => {
+                self.live_bots.detail_tab = LiveDetailTab::Chat;
+                self.live_bots.dirty = true;
                 self.ensure_live_bots_list(cx);
                 self.select_live_bot(bot_id, window, cx);
             }
@@ -9647,6 +9671,97 @@ impl AvatarStatePreviewHost for Workbench {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn external_sign_in_waits_for_its_id_before_opening_the_browser() {
+        let mut state = State::default();
+        state.external_connect.sign_in = Some(external::ExternalSignIn::SeparateChatGpt);
+        state.external_connect.connect_pending = Some(PendingSlot { id: 1, token: 2 });
+        let waiting = json!({"event":"externalConnect","state":{
+            "connectId":"new", "phase":"waiting","url":"https://auth.openai.com/oauth/authorize"
+        }});
+        assert_eq!(
+            state.apply_push_event(waiting.clone()),
+            ApplyOutcome::Ignored
+        );
+        assert_eq!(
+            state.apply_push_event(json!({"event":"externalConnect","state":{
+                "connectId":"old","phase":"cancelled"
+            }})),
+            ApplyOutcome::Ignored
+        );
+        assert_eq!(
+            state.apply_response(1, 2, Ok(json!({"connectId":"new"}))),
+            ApplyOutcome::OpenExternalSignIn
+        );
+        assert_eq!(state.apply_push_event(waiting), ApplyOutcome::Ignored);
+        assert_eq!(
+            state.apply_push_event(json!({"event":"externalConnect","state":{
+                "connectId":"new","phase":"connected","botId":"bot-123456"
+            }})),
+            ApplyOutcome::ExternalConnected {
+                bot_id: "bot-123456".into()
+            }
+        );
+        assert!(!state.external_connect.is_under_way());
+    }
+
+    #[test]
+    fn external_sign_in_rejects_unexpected_urls_and_malformed_responses() {
+        use external::{ExternalConnectPhase, ExternalSignIn};
+        let mut state = State::default();
+        for (sign_in, url) in [
+            (ExternalSignIn::LocalCodex, "https://auth.openai.com/login"),
+            (
+                ExternalSignIn::SeparateChatGpt,
+                "https://auth.openai.com.example.org",
+            ),
+            (
+                ExternalSignIn::SeparateChatGpt,
+                "https://example.org@auth.openai.com",
+            ),
+            (ExternalSignIn::SeparateChatGpt, "http://auth.openai.com"),
+        ] {
+            state.external_connect.sign_in = Some(sign_in);
+            state.external_connect.connect_id = Some("current".into());
+            let event = json!({"event":"externalConnect", "state":{"connectId":"current","phase":"waiting","url":url}});
+            assert_eq!(
+                state.apply_push_event(event),
+                ApplyOutcome::CancelExternalSignIn {
+                    connect_id: "current".into()
+                }
+            );
+            assert!(!state.external_connect.is_under_way());
+        }
+        state.external_connect.connect_pending = Some(PendingSlot { id: 1, token: 2 });
+        state.external_connect.phase = Some(ExternalConnectPhase::Preparing { percent: None });
+        assert_eq!(
+            state.apply_response(1, 2, Ok(json!({}))),
+            ApplyOutcome::Updated
+        );
+        assert_eq!(
+            state.external_connect.error.as_deref(),
+            Some("invalid_response")
+        );
+        assert!(!state.external_connect.is_under_way());
+    }
+
+    #[test]
+    fn external_login_expiry_and_network_failure_have_different_actions() {
+        let mut raw = sample_bot_json("bot-123456", "dots", false);
+        raw["external"] = json!({"provider":"dots"});
+        for (status, away, sign_in) in [
+            ("ready", false, false),
+            ("signed_out", true, true),
+            ("unreachable", true, false),
+        ] {
+            raw["externalState"] = json!({"state":status});
+            let bot: LiveBot = serde_json::from_value(raw.clone()).unwrap();
+            assert_eq!(bot.external_away(), away);
+            assert_eq!(bot.external_needs_sign_in(), sign_in);
+            assert!(!bot.external_can_start_chat());
+        }
+    }
 
     #[test]
     fn settings_shortlist_uses_need_then_activity_for_equal_status() {

@@ -56,6 +56,20 @@ pub fn service(profile: &Path, data: &Value) -> Result<Value, &'static str> {
     service_at(profile, data, now_ms, &tz)
 }
 
+/// Only a verified local Muse or dots Bot may wake the external account service.
+pub fn is_external_bot(profile: &Path, bot_id: &str) -> bool {
+    if !is_bot_id(bot_id) || validate_profile_root(profile) != Ok(true) {
+        return false;
+    }
+    let Ok(Some(entry)) = load_bot_dir(profile, bot_id) else {
+        return false;
+    };
+    project::parse_stored_bot(&entry.raw_json, bot_id, &[]).is_ok_and(|bot| {
+        bot.external
+            .is_some_and(|account| matches!(account.provider.as_str(), "muse" | "dots"))
+    })
+}
+
 pub(crate) fn service_at(
     profile: &Path,
     data: &Value,

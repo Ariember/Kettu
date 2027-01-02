@@ -79,10 +79,7 @@ export class HostExternalBots {
       },
       env: () => options.baseEnv,
       secrets,
-      codex: () =>
-        agents().ids(true).includes('codex')
-          ? agents().harnessProgram('codex')
-          : Promise.resolve(null),
+      codex: () => agents().codexForDots(),
       musedRule: () => ruleFor(agents().manifest(), MUSED_MANIFEST_ID, options.appVersion),
       ...(options.fakeExternal ? { fake: options.fakeExternal } : {}),
       log,
@@ -116,6 +113,10 @@ export class HostExternalBots {
     'bots.externalUpdate': (changes) => bots.update(changes),
     'bots.externalRetry': ({ botId }) => bots.retry(botId),
   })
+
+  hasActiveWork(): boolean {
+    return this.connecting.hasActiveSignIn || this.accounts.hasActiveListeners()
+  }
 
   close(): void {
     this.connecting.close()

@@ -1,6 +1,5 @@
 //! External Bot account connection flow ("Connect external account" tab in New Bot):
-//! provider picker (Muse, cue, dots), per-provider setup (Manus API key, mused status,
-//! Codex login reuse, multi-account name + color swatches), risk notices, and live sign-in card.
+//! Muse browser sign-in, local Codex reuse and separate ChatGPT accounts.
 
 use gpui::{Div, FontWeight, SharedString, div, prelude::*, px};
 use gpui_component::input::Input;
@@ -10,11 +9,12 @@ use crate::{
     bots_live::{
         LiveBotMode,
         external::{
-            CUE_KEY_PAGE, ExternalColor, ExternalConnectPhase, ExternalProvider, NewBotConnectStep,
-            external_bot_name, external_connect_failure_label, render_external_face,
+            ExternalColor, ExternalConnectPhase, ExternalProvider, ExternalSignIn,
+            NewBotConnectStep, external_bot_name, external_connect_failure_label,
+            render_external_face,
         },
     },
-    pages::kit::{mix, pill_badge, status_dot},
+    pages::kit::{mix, pill_badge},
     settings::controls::{primary_btn, secondary_btn, segments},
     ui::{Theme, col, icon, row},
 };
@@ -122,12 +122,26 @@ impl Workbench {
     ) -> Div {
         let t = self.theme;
         match step {
-            NewBotConnectStep::Choose => self.render_external_choose(t, cx),
+            NewBotConnectStep::Choose => col()
+                .w_full()
+                .gap(px(22.0))
+                .child(render_new_bot_header(
+                    NewBotKind::External,
+                    true,
+                    t.tr("New Bot", "新建 Bot"),
+                    t,
+                    cx,
+                ))
+                .child(self.render_external_choose(t, cx)),
             NewBotConnectStep::Provider(provider) => self.render_external_provider(provider, t, cx),
         }
     }
 
-    fn render_external_choose(&self, t: Theme, cx: &mut gpui::Context<Self>) -> Div {
+    pub(in crate::pages::bots) fn render_external_choose(
+        &self,
+        t: Theme,
+        cx: &mut gpui::Context<Self>,
+    ) -> Div {
         let mut rows_card = col()
             .w_full()
             .rounded(px(12.0))
@@ -136,7 +150,7 @@ impl Workbench {
             .bg(t.c("bg-surface"))
             .overflow_hidden();
 
-        for (idx, provider) in ExternalProvider::ALL.into_iter().enumerate() {
+        for (idx, provider) in ExternalProvider::CONNECTABLE.into_iter().enumerate() {
             let connected_count = self
                 .live_bots
                 .bots
@@ -160,30 +174,15 @@ impl Workbench {
                 t.tr("Connect", "连接")
             };
 
-            let badge = if provider == ExternalProvider::Cue {
-                row()
-                    .gap(px(5.0))
-                    .items_center()
-                    .child(status_dot(t.c("success"), 6.0))
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(t.c("text-secondary"))
-                            .child(provider.kind_label(t)),
-                    )
-                    .into_any_element()
-            } else {
-                div()
-                    .px(px(7.0))
-                    .py(px(1.5))
-                    .rounded_full()
-                    .bg(t.c("bg-subtle"))
-                    .text_size(px(11.0))
-                    .line_height(px(15.0))
-                    .text_color(t.c("text-secondary"))
-                    .child(provider.kind_label(t))
-                    .into_any_element()
-            };
+            let badge = div()
+                .px(px(7.0))
+                .py(px(1.5))
+                .rounded_full()
+                .bg(t.c("bg-subtle"))
+                .text_size(px(11.0))
+                .line_height(px(15.0))
+                .text_color(t.c("text-secondary"))
+                .child(provider.kind_label(t));
 
             let row_el = row()
                 .id(("live-ext-provider-row", idx))
@@ -223,76 +222,76 @@ impl Workbench {
                                 )
                                 .child(
                                     div()
-                                        .truncate()
+                                        .whitespace_normal()
                                         .text_size(px(12.5))
                                         .text_color(t.c("text-tertiary"))
                                         .child(sub_text),
                                 ),
                         ),
                 )
-                .child(secondary_btn(
-                    t,
-                    ("live-ext-connect-btn", idx),
-                    btn_label,
-                    None,
-                    cx,
-                    move |this, window, cx| {
-                        this.open_live_bot_connect_external(
-                            NewBotConnectStep::Provider(provider),
-                            window,
+                .child(
+                    crate::ui::test_target(div().flex_none(), provider.as_wire()).child(
+                        secondary_btn(
+                            t,
+                            ("live-ext-connect-btn", idx),
+                            btn_label,
+                            None,
                             cx,
-                        );
-                    },
-                ));
+                            move |this, window, cx| {
+                                if this.live.is_none() {
+                                    let message = this.theme.tr(
+                                        "Connect to Oinas to link an account.",
+                                        "连接外部账号需要先接入本机 Oinas 服务。",
+                                    );
+                                    this.notice(message, cx);
+                                    return;
+                                }
+                                this.open_live_bot_connect_external(
+                                    NewBotConnectStep::Provider(provider),
+                                    window,
+                                    cx,
+                                );
+                            },
+                        ),
+                    ),
+                );
 
             rows_card = rows_card.child(row_el);
         }
 
         col()
             .w_full()
-            .gap(px(22.0))
-            .child(render_new_bot_header(
-                NewBotKind::External,
-                true,
-                t.tr("New Bot", "新建 Bot"),
-                t,
-                cx,
-            ))
+            .gap(px(12.0))
             .child(
                 col()
-                    .w_full()
-                    .gap(px(12.0))
-                    .child(
-                        col()
-                            .gap(px(4.0))
-                            .child(
-                                div()
-                                    .text_size(px(16.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(t.c("text-primary"))
-                                    .child(t.tr("Choose an account", "选一个账号")),
-                            )
-                            .child(
-                                div()
-                                    .whitespace_normal()
-                                    .text_size(px(12.5))
-                                    .text_color(t.c("text-tertiary"))
-                                    .child(t.tr(
-                                        "Opens straight into its main chat. Talking to it is talking to your account there.",
-                                        "连上就直接进它的主对话。跟它说话，就是跟你在那边的账号说话。",
-                                    )),
-                            ),
-                    )
-                    .child(rows_card)
+                    .gap(px(4.0))
                     .child(
                         div()
+                            .text_size(px(16.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.c("text-primary"))
+                            .child(t.tr("Choose an account", "选一个账号")),
+                    )
+                    .child(
+                        div()
+                            .whitespace_normal()
                             .text_size(px(12.5))
                             .text_color(t.c("text-tertiary"))
                             .child(t.tr(
-                                "Sign-in details stay on this computer and never go through Kettu's servers.",
-                                "登录信息只存在这台电脑上，不经过 Kettu 的服务器。",
+                                "Once connected, the account’s main chat opens here.",
+                                "连接后会在这里打开该账号的主对话。",
                             )),
                     ),
+            )
+            .child(rows_card)
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(t.c("text-tertiary"))
+                    .child(t.tr(
+                        "The computer running the Bot manages your sign-in. No API key is needed.",
+                        "登录由运行 Bot 的电脑管理，无需填写 API 密钥。",
+                    )),
             )
     }
 
@@ -309,7 +308,7 @@ impl Workbench {
             .iter()
             .filter(|b| b.external_provider() == Some(provider))
             .count();
-        let another = connected_count > 0;
+        let another = connected_count > 0 && rt.renew_bot_id.is_none();
         let color = if another { rt.color } else { None };
         let taken: Vec<&str> = self
             .live_bots
@@ -322,7 +321,14 @@ impl Workbench {
             .as_ref()
             .map(|e| e.read(cx).value().trim().to_string())
             .unwrap_or_default();
-        let display_name = if another && !entered_name.is_empty() {
+        let display_name = if let Some(bot) = self
+            .live_bots
+            .bots
+            .iter()
+            .find(|b| Some(&b.id) == rt.renew_bot_id.as_ref())
+        {
+            bot.name.clone()
+        } else if another && !entered_name.is_empty() {
             entered_name
         } else {
             external_bot_name(provider, &taken)
@@ -371,10 +377,14 @@ impl Workbench {
             .text_color(t.c("text-tertiary"))
             .hover(|s| s.text_color(t.c("text-primary")))
             .on_click(cx.listener(|this, _, window, cx| {
-                this.open_live_bot_connect_external(NewBotConnectStep::Choose, window, cx);
+                this.leave_external_provider(window, cx);
             }))
             .child(icon("ArrowLeft01Icon", 13.5, t.c("text-tertiary")))
-            .child(t.tr("Connect external account", "连接外部账号"));
+            .child(if rt.renew_bot_id.is_some() {
+                t.tr("Back to Bot", "返回 Bot")
+            } else {
+                t.tr("Connect external account", "连接外部账号")
+            });
 
         let ident = row()
             .gap(px(16.0))
@@ -427,6 +437,15 @@ impl Workbench {
             .child(row().child(back_btn))
             .child(ident)
             .child(body)
+    }
+
+    fn leave_external_provider(&mut self, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) {
+        if let Some(bot_id) = self.live_bots.external_connect.renew_bot_id.take() {
+            self.cancel_live_external_connect(cx);
+            self.select_live_bot(bot_id, window, cx);
+        } else {
+            self.open_live_bot_connect_external(NewBotConnectStep::Choose, window, cx);
+        }
     }
 
     fn render_external_setup_body(
@@ -518,90 +537,7 @@ impl Workbench {
         }
 
         match provider {
-            ExternalProvider::Cue => {
-                let key_control = rt.api_key_input.as_ref().map(|key_ent| {
-                    row()
-                        .w(px(240.0))
-                        .h(px(30.0))
-                        .px(px(9.0))
-                        .rounded(px(7.0))
-                        .border_1()
-                        .border_color(t.c("border-default"))
-                        .bg(t.c("bg-app"))
-                        .child(
-                            Input::new(key_ent)
-                                .appearance(false)
-                                .bordered(false)
-                                .focus_bordered(false)
-                                .w_full()
-                                .text_size(px(12.5))
-                                .text_color(t.c("text-primary"))
-                                .px_0()
-                                .py_0(),
-                        )
-                        .into_any_element()
-                });
-                let key_row = row()
-                    .w_full()
-                    .px(px(16.0))
-                    .py(px(13.0))
-                    .gap(px(12.0))
-                    .items_center()
-                    .justify_between()
-                    .when(row_count > 0, |el| {
-                        el.border_t_1().border_color(t.c("border-subtle"))
-                    })
-                    .child(
-                        row()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(px(12.0))
-                            .items_center()
-                            .when(!another, |el| {
-                                el.child(icon("Key01Icon", 16.0, t.c("text-secondary")))
-                            })
-                            .child(
-                                col()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap(px(2.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(13.0))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(t.c("text-primary"))
-                                            .child("Manus API key"),
-                                    )
-                                    .child(
-                                        row()
-                                            .flex_wrap()
-                                            .gap(px(4.0))
-                                            .text_size(px(12.0))
-                                            .text_color(t.c("text-tertiary"))
-                                            .child(t.tr("Create one in", "在"))
-                                            .child(
-                                                div()
-                                                    .id("live-ext-cue-key-link")
-                                                    .cursor_pointer()
-                                                    .text_color(t.c("control-on"))
-                                                    .hover(|s| s.underline())
-                                                    .on_click(cx.listener(|_, _, _, cx| {
-                                                        cx.open_url(CUE_KEY_PAGE);
-                                                    }))
-                                                    .child(t.tr(
-                                                        "Manus developer settings",
-                                                        "Manus 开发者设置",
-                                                    )),
-                                            )
-                                            .child(
-                                                t.tr("and paste it here.", "中生成后粘贴到这里。"),
-                                            ),
-                                    ),
-                            ),
-                    )
-                    .when_some(key_control, |el, ctrl| el.child(ctrl));
-                facts_card = facts_card.child(key_row);
-            }
+            ExternalProvider::Cue => return div(),
             ExternalProvider::Muse => {
                 let muse = opts.and_then(|o| o.muse.as_ref());
                 let program_fact = muse.map(|m| {
@@ -645,18 +581,11 @@ impl Workbench {
                 row_count += 1;
                 facts_card = facts_card.child(info_row(
                     (!another).then_some("Key01Icon"),
-                    t.tr("Sign-in", "登录凭据"),
-                    if another {
-                        t.tr(
-                            "Uses a separate profile on this computer so accounts do not mix.",
-                            "在本机使用独立配置目录，不会与已有账号互相覆盖。",
-                        )
-                    } else {
-                        t.tr(
-                            "Stored only on this computer; Oinas never sends it to a server.",
-                            "仅保存在这台电脑上，不经过 Kettu 服务器。",
-                        )
-                    },
+                    t.tr("Muse sign-in", "Muse 登录"),
+                    t.tr(
+                        "Sign in to Muse in the browser window opened by mused. Each account keeps its own sign-in on this computer.",
+                        "在 mused 打开的浏览器窗口登录 Muse。每个账号的登录状态单独保存在本机，之后自动复用。",
+                    ),
                     None,
                     row_count > 0,
                     t,
@@ -667,7 +596,7 @@ impl Workbench {
                         Some("BubbleChatIcon"),
                         t.tr("What it can do", "能力范围"),
                         t.tr(
-                            "Continue existing Muse chats, start new ones, and send attachments.",
+                            "Continue your Muse chats or start a new one.",
                             "可继续你 Muse 里的已有对话，也能开新对话。",
                         ),
                         None,
@@ -680,21 +609,27 @@ impl Workbench {
                 let dots = opts.and_then(|o| o.dots.as_ref());
                 let sign_in_note = match dots.map(|d| d.codex.as_str()) {
                     Some("missing") => t.tr(
-                        "Install Codex CLI first to connect your ChatGPT account.",
-                        "请先安装 Codex CLI 再连接 ChatGPT 账号。",
-                    ),
-                    _ if another => t.tr(
-                        "Opens a fresh browser sign-in so this account stays separate.",
-                        "会打开新的浏览器登录页，使多个账号互不干扰。",
-                    ),
+                        "Make sure Codex CLI is installed and enabled, then check again.",
+                        "请确认本机已安装并启用 Codex CLI，然后重新检测。",
+                    ).to_owned(),
+                    Some("signed_out") | Some("signed_in") if another => t.tr(
+                        "Sign in to another ChatGPT account in your browser. Your local Codex sign-in stays unchanged.",
+                        "在浏览器里登录另一个 ChatGPT 账号，不影响本机 Codex 登录。",
+                    ).to_owned(),
                     Some("signed_out") => t.tr(
-                        "Codex is installed but not signed in yet; connecting opens a browser sign-in.",
-                        "已检测到 Codex 但尚未登录，连接时会打开浏览器登录。",
-                    ),
-                    _ => t.tr(
-                        "Reuses your existing Codex sign-in on this computer when available.",
-                        "优先复用这台电脑上已登录的 Codex 账号。",
-                    ),
+                        "Sign in to ChatGPT in your browser. This sign-in stays separate from Codex.",
+                        "未检测到本机 Codex 的 ChatGPT 登录。可在浏览器里单独登录，不影响 Codex。",
+                    ).to_owned(),
+                    Some("signed_in") => {
+                        let account = dots.and_then(|d| d.email.as_deref()).filter(|s| !s.is_empty());
+                        match account {
+                            Some(email) if t.zh => format!("将使用本机 Codex 已登录的 ChatGPT 账号 {email}。"),
+                            Some(email) => format!("Use the ChatGPT account signed in to Codex on this computer ({email})."),
+                            None => t.tr("Use the ChatGPT account signed in to Codex on this computer.", "将使用本机 Codex 已登录的 ChatGPT 账号。").to_owned(),
+                        }
+                    }
+                    _ if !rt.loading_options() => t.tr("Could not check the local Codex sign-in.", "未能检测本机 Codex 登录状态。").to_owned(),
+                    _ => t.tr("Checking local Codex sign-in…", "正在检测本机 Codex 登录状态…").to_owned(),
                 };
                 let pill_ctrl = if another && dots.is_some_and(|d| d.codex != "missing") {
                     None
@@ -713,7 +648,7 @@ impl Workbench {
                         )
                         .into_any_element(),
                         _ => pill_badge(
-                            t.tr("Codex not found", "未安装 Codex"),
+                            t.tr("Codex unavailable", "Codex 不可用"),
                             t.c("bg-subtle"),
                             t.c("text-secondary"),
                         )
@@ -723,7 +658,7 @@ impl Workbench {
                 facts_card = facts_card.child(info_row(
                     (!another).then_some("LoginSquare01Icon"),
                     t.tr("Codex sign-in", "Codex 登录"),
-                    sign_in_note,
+                    &sign_in_note,
                     pill_ctrl,
                     row_count > 0,
                     t,
@@ -731,22 +666,10 @@ impl Workbench {
                 row_count += 1;
                 facts_card = facts_card.child(info_row(
                     (!another).then_some("BubbleChatIcon"),
-                    t.tr("Single conversation", "单一对话"),
+                    t.tr("One text chat", "单一文字对话"),
                     t.tr(
-                        "Maps to one continuous thread; starting extra threads is not supported.",
-                        "只对应一段连续对话，不支持新建多段并行会话。",
-                    ),
-                    None,
-                    row_count > 0,
-                    t,
-                ));
-                row_count += 1;
-                facts_card = facts_card.child(info_row(
-                    (!another).then_some("InformationCircleIcon"),
-                    t.tr("Text only", "仅支持文字"),
-                    t.tr(
-                        "Images and file attachments are not sent through this experimental connector.",
-                        "这个实验性连接目前只发送纯文字消息，不支持附件。",
+                        "Open dots in ChatGPT first. This connection supports one conversation and text only.",
+                        "请先在 ChatGPT 里打开 dots。连接后只能在这一段对话中收发文字。",
                     ),
                     None,
                     row_count > 0,
@@ -755,7 +678,7 @@ impl Workbench {
             }
         }
 
-        let risk_banner = (provider != ExternalProvider::Cue).then(|| {
+        let risk_banner = {
             let text = if provider == ExternalProvider::Muse {
                 t.tr(
                     "Unofficial connection: relies on a local third-party bridge and may break if Muse changes.",
@@ -788,7 +711,7 @@ impl Workbench {
                         .text_color(t.c("text-secondary"))
                         .child(text),
                 )
-        });
+        };
 
         let failure_msg: Option<String> = match rt.phase.as_ref() {
             Some(ExternalConnectPhase::Failed { reason, message }) => {
@@ -825,29 +748,18 @@ impl Workbench {
                 )
         });
 
-        let cue_has_key = rt
-            .api_key_input
-            .as_ref()
-            .is_some_and(|e| !e.read(cx).value().trim().is_empty());
-        let ready = self.services_ready()
-            && !busy
-            && match provider {
-                ExternalProvider::Cue => cue_has_key,
-                ExternalProvider::Muse => opts
-                    .and_then(|o| o.muse.as_ref())
-                    .is_some_and(|m| m.available),
-                ExternalProvider::Dots => opts
-                    .and_then(|o| o.dots.as_ref())
-                    .is_some_and(|d| d.codex != "missing"),
-            };
-        let uses_browser = provider == ExternalProvider::Muse
-            || (provider == ExternalProvider::Dots
-                && (another
-                    || opts
-                        .and_then(|o| o.dots.as_ref())
-                        .is_some_and(|d| d.codex == "signed_out")));
-        let submit_label = if uses_browser {
+        let sign_in = opts.and_then(|o| o.sign_in(provider, another));
+        let ready = self.services_ready() && !busy && sign_in.is_some();
+        let uses_browser = matches!(
+            sign_in,
+            Some(ExternalSignIn::MuseBrowser | ExternalSignIn::SeparateChatGpt)
+        );
+        let submit_label = if rt.loading_options() {
+            t.tr("Checking…", "正在检测…")
+        } else if uses_browser {
             t.tr("Sign in with browser", "用浏览器登录")
+        } else if sign_in == Some(ExternalSignIn::LocalCodex) {
+            t.tr("Use Codex account", "使用 Codex 账号")
         } else {
             t.tr("Connect", "连接")
         };
@@ -860,7 +772,11 @@ impl Workbench {
                 uses_browser.then_some("ArrowUpRight01Icon"),
                 cx,
                 move |this, _, cx| {
-                    this.start_live_external_connect(provider, false, cx);
+                    this.start_live_external_connect(
+                        provider,
+                        sign_in == Some(ExternalSignIn::SeparateChatGpt),
+                        cx,
+                    );
                 },
             )
             .into_any_element()
@@ -873,12 +789,13 @@ impl Workbench {
             .w_full()
             .gap(px(14.0))
             .child(facts_card)
-            .when_some(risk_banner, |el, b| el.child(b))
+            .child(risk_banner)
             .when_some(error_banner, |el, b| el.child(b))
             .child(
                 row()
                     .w_full()
                     .pt(px(6.0))
+                    .flex_wrap()
                     .justify_end()
                     .gap(px(8.0))
                     .child(secondary_btn(
@@ -888,14 +805,40 @@ impl Workbench {
                         None,
                         cx,
                         |this, window, cx| {
-                            this.open_live_bot_connect_external(
-                                NewBotConnectStep::Choose,
-                                window,
-                                cx,
-                            );
+                            this.leave_external_provider(window, cx);
                         },
                     ))
-                    .child(submit_btn),
+                    .when(ready && sign_in == Some(ExternalSignIn::LocalCodex), |el| {
+                        el.child(secondary_btn(
+                            t,
+                            "live-ext-separate",
+                            t.tr("Sign in separately", "单独登录"),
+                            Some("ArrowUpRight01Icon"),
+                            cx,
+                            move |this, _, cx| this.start_live_external_connect(provider, true, cx),
+                        ))
+                    })
+                    .when(
+                        !rt.loading_options()
+                            && !busy
+                            && self.services_ready()
+                            && (provider == ExternalProvider::Dots || rt.options_error.is_some()),
+                        |el| {
+                            el.child(secondary_btn(
+                                t,
+                                "live-ext-recheck",
+                                t.tr("Check again", "重新检测"),
+                                Some("RefreshIcon"),
+                                cx,
+                                move |this, _, cx| {
+                                    this.live_bots.external_connect.reset_flow();
+                                    this.fetch_live_external_options(provider, cx);
+                                    cx.notify();
+                                },
+                            ))
+                        },
+                    )
+                    .child(crate::ui::test_target(div(), "external-submit").child(submit_btn)),
             )
     }
 
@@ -962,6 +905,7 @@ impl Workbench {
                             cx,
                             move |this, window, cx| {
                                 this.cancel_live_external_connect(cx);
+                                this.live_bots.detail_tab = crate::bots_live::LiveDetailTab::Chat;
                                 this.select_live_bot(open_id.clone(), window, cx);
                             },
                         ))
@@ -969,22 +913,11 @@ impl Workbench {
                             t,
                             "live-ext-dup-other",
                             t.tr("Use another account", "换个账号"),
-                            (provider != ExternalProvider::Cue).then_some("ArrowUpRight01Icon"),
+                            Some("ArrowUpRight01Icon"),
                             cx,
-                            move |this, window, cx| {
-                                if provider == ExternalProvider::Cue {
-                                    if let Some(inp) =
-                                        this.live_bots.external_connect.api_key_input.clone()
-                                    {
-                                        inp.update(cx, |st, cx| {
-                                            st.set_value(String::new(), window, cx)
-                                        });
-                                    }
-                                    this.cancel_live_external_connect(cx);
-                                } else {
-                                    this.cancel_live_external_connect(cx);
-                                    this.start_live_external_connect(provider, true, cx);
-                                }
+                            move |this, _, cx| {
+                                this.cancel_live_external_connect(cx);
+                                this.start_live_external_connect(provider, true, cx);
                             },
                         )),
                 );

@@ -3231,22 +3231,39 @@ if (import.meta.main) {
       provider: 'dots',
       options: { dots: { codex: 'signed_in', email: 'dev@example.com' } },
     })
-    const connRes = await extSvc.handle(0, 3003, {
-      action: 'externalConnect',
-      provider: 'cue',
-      name: 'cue 2',
-      color: 'teal',
-      apiKey: 'sk-test-key',
-    })
-    assert.deepEqual(connRes, {
-      action: 'externalConnect',
-      provider: 'cue',
-      connectId: 'conn_ext_1',
-    })
-    assert.deepEqual(extCalls[2], [
-      'bots.externalConnect',
-      { provider: 'cue', name: 'cue 2', color: 'teal', apiKey: 'sk-test-key' },
-    ])
+    for (const fields of [
+      { provider: 'dots' },
+      { provider: 'dots', name: 'dots 2', color: 'teal', ownSignIn: true },
+      { provider: 'muse', botId: 'bot_ext_1' },
+    ]) {
+      const connRes = await extSvc.handle(0, 3003, { action: 'externalConnect', ...fields })
+      assert.deepEqual(connRes, {
+        action: 'externalConnect',
+        provider: fields.provider,
+        connectId: 'conn_ext_1',
+      })
+      assert.deepEqual(extCalls.at(-1), ['bots.externalConnect', fields])
+    }
+    for (const data of [
+      { action: 'externalOptions', provider: 'cue' },
+      { action: 'externalConnect', provider: 'cue' },
+      { action: 'externalConnect', provider: 'muse', ownSignIn: true },
+    ]) {
+      await assert.rejects(() => extSvc.handle(0, 3003, data), {
+        name: 'PreviewError',
+        code: 'invalid_request',
+      })
+    }
+    await assert.rejects(
+      () =>
+        extSvc.handle(0, 3003, {
+          action: 'externalConnect',
+          provider: 'dots',
+          apiKey: 'unexpected',
+        }),
+      { name: 'PreviewError', code: 'unexpected_field' },
+    )
+    assert.equal(extCalls.length, 5)
     await assert.rejects(
       () =>
         extSvc.handle(0, 3004, {

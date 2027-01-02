@@ -7,15 +7,14 @@ use gpui_component::{
 };
 
 use super::kit::{
-    BotPalette, action_btn, agent_display_name, kettu_checkbox, pill_badge, status_dot,
-    surface_card,
+    BotPalette, action_btn, agent_display_name, kettu_checkbox, pill_badge, surface_card,
 };
 use crate::{
     Page, Workbench,
     bots_live::{
         BotLevel,
         avatar::{BotPreset, render_origami_tile},
-        external::{ExternalProvider, render_external_face, role_summary},
+        external::role_summary,
     },
     settings::controls::{primary_btn, secondary_btn, segments},
     sidebar::{agent_mark_color, popover_shadows},
@@ -340,147 +339,13 @@ impl Workbench {
 
     fn render_preview_external_connect(&self, cx: &mut gpui::Context<Self>) -> Div {
         let t = self.theme;
-        let mut rows_card = col()
-            .w_full()
-            .rounded(px(12.0))
-            .border_1()
-            .border_color(t.c("border-subtle"))
-            .bg(t.c("bg-surface"))
-            .overflow_hidden();
-
-        for (idx, provider) in ExternalProvider::ALL.into_iter().enumerate() {
-            let badge = if provider == ExternalProvider::Cue {
-                row()
-                    .gap(px(5.0))
-                    .items_center()
-                    .child(status_dot(t.c("success"), 6.0))
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(t.c("text-secondary"))
-                            .child(provider.kind_label(t)),
-                    )
-                    .into_any_element()
-            } else {
-                div()
-                    .px(px(7.0))
-                    .py(px(1.5))
-                    .rounded_full()
-                    .bg(t.c("bg-subtle"))
-                    .text_size(px(11.0))
-                    .line_height(px(15.0))
-                    .text_color(t.c("text-secondary"))
-                    .child(provider.kind_label(t))
-                    .into_any_element()
-            };
-
-            rows_card = rows_card.child(
-                row()
-                    .id(("preview-ext-provider", idx))
-                    .w_full()
-                    .px(px(16.0))
-                    .py(px(14.0))
-                    .gap(px(12.0))
-                    .items_center()
-                    .justify_between()
-                    .when(idx > 0, |el| {
-                        el.border_t_1().border_color(t.c("border-subtle"))
-                    })
-                    .child(
-                        row()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(px(12.0))
-                            .items_center()
-                            .child(render_external_face(provider, None, false, 34.0, t))
-                            .child(
-                                col()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap(px(3.0))
-                                    .child(
-                                        row()
-                                            .gap(px(7.0))
-                                            .items_center()
-                                            .child(
-                                                div()
-                                                    .text_size(px(13.5))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(t.c("text-primary"))
-                                                    .child(provider.display_name()),
-                                            )
-                                            .child(badge),
-                                    )
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .text_size(px(12.5))
-                                            .text_color(t.c("text-tertiary"))
-                                            .child(provider.what_label(t)),
-                                    ),
-                            ),
-                    )
-                    .child(secondary_btn(
-                        t,
-                        ("preview-ext-connect", idx),
-                        t.tr("Connect", "连接"),
-                        None,
-                        cx,
-                        |this, _, cx| {
-                            this.notice(
-                                this.theme.tr(
-                                    "Connect to a live Oinas host to link external accounts.",
-                                    "连接外部账号需要先接入本机 Oinas 服务。",
-                                ),
-                                cx,
-                            );
-                        },
-                    )),
-            );
-        }
-
         col()
             .w_full()
             .max_w(px(704.0))
             .mx_auto()
             .gap(px(22.0))
             .child(self.render_preview_header(t, cx))
-            .child(
-                col()
-                    .w_full()
-                    .gap(px(12.0))
-                    .child(
-                        col()
-                            .gap(px(4.0))
-                            .child(
-                                div()
-                                    .text_size(px(16.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(t.c("text-primary"))
-                                    .child(t.tr("Choose an account", "选一个账号")),
-                            )
-                            .child(
-                                div()
-                                    .whitespace_normal()
-                                    .text_size(px(12.5))
-                                    .text_color(t.c("text-tertiary"))
-                                    .child(t.tr(
-                                        "Opens straight into its main chat. Talking to it is talking to your account there.",
-                                        "连上就直接进它的主对话。跟它说话，就是跟你在那边的账号说话。",
-                                    )),
-                            ),
-                    )
-                    .child(rows_card)
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .text_color(t.c("text-tertiary"))
-                            .child(t.tr(
-                                "Sign-in details stay on this computer and never go through Kettu's servers.",
-                                "登录信息只存在这台电脑上，不经过 Kettu 的服务器。",
-                            )),
-                    ),
-            )
+            .child(self.render_external_choose(t, cx))
     }
 
     fn render_new_bot_editor(&self, cx: &mut gpui::Context<Self>) -> Div {

@@ -8,14 +8,12 @@ use gpui::{Div, Entity, Hsla, div, prelude::*, px};
 use gpui_component::input::InputState;
 use serde::Deserialize;
 
-use super::{BotLevel, LiveBot, LiveBotAvatar, PendingSlot};
+use super::{ApplyOutcome, BotLevel, LiveBot, LiveBotAvatar, PendingSlot};
 use crate::{
     pages::kit::mix,
     sidebar::agent_mark_color,
     ui::{Theme, icon},
 };
-
-pub(crate) const CUE_KEY_PAGE: &str = "https://manus.im/app#settings/developers";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -26,7 +24,8 @@ pub(crate) enum ExternalProvider {
 }
 
 impl ExternalProvider {
-    pub(crate) const ALL: [Self; 3] = [Self::Muse, Self::Cue, Self::Dots];
+    // Existing cue accounts remain readable, but cannot be added here.
+    pub(crate) const CONNECTABLE: [Self; 2] = [Self::Muse, Self::Dots];
 
     pub(crate) fn as_wire(self) -> &'static str {
         match self {
@@ -84,11 +83,14 @@ impl ExternalProvider {
     pub(crate) fn what_label(self, t: Theme) -> &'static str {
         match self {
             Self::Muse => t.tr(
-                "Go on with your Muse chats, or start new ones",
-                "接着聊你 Muse 里的对话，也能开新的",
+                "Sign in with your browser to continue or start Muse chats",
+                "在浏览器登录 Muse，继续已有对话或新建对话",
             ),
             Self::Cue => t.tr("Go on with your cue chats", "接着聊你 cue 里的对话"),
-            Self::Dots => t.tr("One chat, text only", "只有一段对话，只能发文字"),
+            Self::Dots => t.tr(
+                "Use your local Codex sign-in for one text chat",
+                "复用本机 Codex 登录，仅支持一段文字对话",
+            ),
         }
     }
 
@@ -332,18 +334,126 @@ pub(crate) struct ExternalConnectRuntime {
     pub(crate) options: Option<ExternalConnectOptions>,
     pub(crate) options_error: Option<String>,
     pub(super) options_pending: Option<(PendingSlot, ExternalProvider)>,
-    pub(super) connect_pending: Option<(PendingSlot, ExternalProvider)>,
+    pub(super) connect_pending: Option<PendingSlot>,
     pub(crate) connect_id: Option<String>,
-    pub(crate) connect_provider: Option<ExternalProvider>,
+    pub(super) sign_in: Option<ExternalSignIn>,
     pub(crate) phase: Option<ExternalConnectPhase>,
     pub(crate) error: Option<String>,
     pub(crate) color: Option<ExternalColor>,
-    pub(crate) api_key_input: Option<Entity<InputState>>,
+    pub(crate) renew_bot_id: Option<String>,
+    pub(super) early_phases: std::collections::HashMap<String, ExternalConnectPhase>,
+    pub(super) cancelled_starts: Vec<PendingSlot>,
     pub(crate) name_input: Option<Entity<InputState>>,
     pub(crate) grant_search_input: Option<Entity<InputState>>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExternalSignIn {
+    MuseBrowser,
+    LocalCodex,
+    SeparateChatGpt,
+}
+
+impl ExternalConnectOptions {
+    pub(crate) fn sign_in(
+        &self,
+        provider: ExternalProvider,
+        another: bool,
+    ) -> Option<ExternalSignIn> {
+        match provider {
+            ExternalProvider::Muse => self
+                .muse
+                .as_ref()?
+                .available
+                .then_some(ExternalSignIn::MuseBrowser),
+            ExternalProvider::Dots => match self.dots.as_ref()?.codex.as_str() {
+                "signed_in" if !another => Some(ExternalSignIn::LocalCodex),
+                "signed_in" | "signed_out" => Some(ExternalSignIn::SeparateChatGpt),
+                _ => None,
+            },
+            ExternalProvider::Cue => None,
+        }
+    }
+}
+
+pub(super) fn valid_sign_in_url(raw: &str) -> bool {
+    url::Url::parse(raw).is_ok_and(|url| {
+        url.scheme() == "https"
+            && url.host_str() == Some("auth.openai.com")
+            && url.port().is_none()
+            && url.username().is_empty()
+            && url.password().is_none()
+    })
+}
+
 impl ExternalConnectRuntime {
+    pub(super) fn receive(&mut self, state: ExternalConnectState) -> ApplyOutcome {
+        // Notifications are broadcast and can beat the response to our request.
+        // Wait for its ID before opening a browser or selecting any Bot.
+        if self.connect_pending.is_some() {
+            if self.early_phases.len() < 20 || self.early_phases.contains_key(&state.connect_id) {
+                self.early_phases.insert(state.connect_id, state.phase);
+            }
+            return ApplyOutcome::Ignored;
+        }
+        if self.connect_id.as_deref() != Some(state.connect_id.as_str()) {
+            return ApplyOutcome::Ignored;
+        }
+        self.apply_phase(state.phase)
+    }
+
+    pub(super) fn started(&mut self, id: String) -> ApplyOutcome {
+        let phase = self.early_phases.remove(&id);
+        self.early_phases.clear();
+        self.connect_id = Some(id);
+        phase.map_or(ApplyOutcome::Updated, |phase| self.apply_phase(phase))
+    }
+
+    fn apply_phase(&mut self, phase: ExternalConnectPhase) -> ApplyOutcome {
+        use ExternalConnectPhase::*;
+        self.error = None;
+        match phase {
+            Connected { bot_id } => {
+                self.reset_flow();
+                self.renew_bot_id = None;
+                return ApplyOutcome::ExternalConnected { bot_id };
+            }
+            Cancelled => self.reset_flow(),
+            Failed { .. } | Duplicate { .. } => {
+                self.reset_flow();
+                self.phase = Some(phase);
+            }
+            Waiting { ref url } => {
+                if matches!(self.phase, Some(Waiting { .. })) {
+                    return ApplyOutcome::Ignored;
+                }
+                match self.sign_in {
+                    Some(ExternalSignIn::SeparateChatGpt)
+                        if url.as_deref().is_some_and(valid_sign_in_url) =>
+                    {
+                        self.phase = Some(phase);
+                        return ApplyOutcome::OpenExternalSignIn;
+                    }
+                    Some(ExternalSignIn::MuseBrowser) if url.is_none() => self.phase = Some(phase),
+                    _ => {
+                        let connect_id = self.connect_id.take();
+                        self.reset_flow();
+                        self.error = Some("invalid_response".into());
+                        if let Some(connect_id) = connect_id {
+                            return ApplyOutcome::CancelExternalSignIn { connect_id };
+                        }
+                    }
+                }
+            }
+            other => self.phase = Some(other),
+        }
+        ApplyOutcome::Updated
+    }
+
+    pub(crate) fn loading_options(&self) -> bool {
+        self.options_pending.is_some()
+    }
+
     pub(crate) fn is_under_way(&self) -> bool {
         self.connect_pending.is_some()
             || matches!(
@@ -358,13 +468,15 @@ impl ExternalConnectRuntime {
 
     pub(crate) fn clear_pending_for_offline(&mut self) {
         self.options_pending = None;
-        self.connect_pending = None;
+        self.cancelled_starts.clear();
+        self.reset_flow();
     }
 
     pub(crate) fn reset_flow(&mut self) {
         self.connect_pending = None;
+        self.early_phases.clear();
         self.connect_id = None;
-        self.connect_provider = None;
+        self.sign_in = None;
         self.phase = None;
         self.error = None;
     }
@@ -668,6 +780,54 @@ pub(crate) fn external_connect_failure_label(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn external_picker_limits_new_accounts_and_preserves_saved_cue() {
+        assert_eq!(
+            ExternalProvider::CONNECTABLE,
+            [ExternalProvider::Muse, ExternalProvider::Dots]
+        );
+        assert_eq!(
+            ExternalProvider::from_wire("cue"),
+            Some(ExternalProvider::Cue)
+        );
+    }
+
+    #[test]
+    fn external_sign_in_uses_only_a_confirmed_local_chatgpt_session() {
+        use ExternalSignIn::*;
+        let options = |codex: &str| ExternalConnectOptions {
+            dots: Some(DotsConnectOptions {
+                codex: codex.into(),
+                email: None,
+            }),
+            muse: Some(MuseConnectOptions {
+                available: true,
+                ..Default::default()
+            }),
+        };
+        let dots = ExternalProvider::Dots;
+        assert_eq!(options("signed_in").sign_in(dots, false), Some(LocalCodex));
+        assert_eq!(
+            options("signed_in").sign_in(dots, true),
+            Some(SeparateChatGpt)
+        );
+        assert_eq!(
+            options("signed_out").sign_in(dots, false),
+            Some(SeparateChatGpt)
+        );
+        for status in ["missing", "", "unexpected"] {
+            assert_eq!(options(status).sign_in(dots, true), None);
+        }
+        assert_eq!(
+            options("missing").sign_in(ExternalProvider::Muse, false),
+            Some(MuseBrowser)
+        );
+        assert_eq!(
+            options("signed_in").sign_in(ExternalProvider::Cue, false),
+            None
+        );
+    }
 
     #[test]
     fn role_summary_skips_headings_rules_and_keeps_first_sentence() {

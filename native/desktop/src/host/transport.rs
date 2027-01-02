@@ -410,12 +410,31 @@ fn serve(
     reap(target, child, reader)
 }
 
+// Source runs have the same host entry as the compatibility package. Only an
+// explicit external account request may start it on the native source path.
+const EXTERNAL_BOT_HOST: bool = cfg!(feature = "compat-host") || !cfg!(feature = "bundled-host");
+
+fn external_bot_host_available(target: Target) -> bool {
+    if cfg!(feature = "bundled-host") {
+        return EXTERNAL_BOT_HOST && target.command().is_ok();
+    }
+    // Check source prerequisites before releasing the native profile.
+    let entry = Path::new(env!("CARGO_MANIFEST_DIR")).join("preview/run-live.mjs");
+    let node = if cfg!(windows) { "node.exe" } else { "node" };
+    entry.is_file()
+        && std::env::var_os("PATH")
+            .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(node).is_file()))
+}
+
 fn spawn(
     target: Target,
     profile: Option<&Path>,
     managed: bool,
 ) -> Result<std::process::Child, &'static str> {
-    if !matches!(target, Target::Test) && !cfg!(feature = "compat-host") {
+    if !matches!(target, Target::Test)
+        && !cfg!(feature = "compat-host")
+        && !(managed && EXTERNAL_BOT_HOST)
+    {
         return Err("unsupported_op");
     }
     let mut command = target.command()?;

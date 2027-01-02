@@ -971,12 +971,12 @@ export class ExternalConnection implements AgentConnection {
     if (this.ended) return
     const { idlePollMs, turnPollMs } = this.options.client
     const working = [...this.open.values()].some((one) => this.works(one))
-    const pace =
-      this.failures > 0
-        ? Math.min(BACKOFF_FIRST_MS * 2 ** (this.failures - 1), BACKOFF_MOST_MS)
-        : working
-          ? turnPollMs * 3
-          : idlePollMs
+    let pace = working ? turnPollMs * 3 : idlePollMs
+    if (this.failures > 0) {
+      const backoff = Math.min(BACKOFF_FIRST_MS * 2 ** (this.failures - 1), BACKOFF_MOST_MS)
+      // With the account already checked, settled chats have nothing to poll before idle time.
+      pace = !working && this.identified ? Math.max(backoff, idlePollMs) : backoff
+    }
     this.timer = setTimeout(() => void this.look(), this.scaled(ms ?? pace))
     this.timer.unref()
   }
@@ -989,6 +989,7 @@ export class ExternalConnection implements AgentConnection {
 
   private async look(): Promise<void> {
     try {
+      let checked = this.identified === null
       await this.identify()
       const { client, chats } = this.options
       const from = this.now() - WATCHED_MS
@@ -1004,10 +1005,14 @@ export class ExternalConnection implements AgentConnection {
         const open = this.open.get(id)
         if (open?.turn || (!all && !(open && this.works(open)))) continue
         if (open) await this.sync(id, open, null)
-        else if (this.options.receives()) await this.peek(id, chat)
+        else if (chat.imported && this.options.receives()) {
+          await this.peek(id, chat)
+          checked = true
+        }
         if (this.ended) return
       }
-      this.reached()
+      // sync() records its own successful reads. A cached identity alone proves nothing new.
+      if (checked) this.reached()
     } catch (error) {
       if (this.ended) return
       this.failures++
@@ -1018,7 +1023,6 @@ export class ExternalConnection implements AgentConnection {
 
   /** Looks at a conversation whose session is closed, which is opened for something new. */
   private async peek(id: string, chat: ExternalChat): Promise<void> {
-    if (!chat.imported) return
     const read = await this.options.client.read(chat.conversation, NEXT_READ)
     if (read.messages.some((one) => one.kind === 'agent' && !chat.seen.has(one.id))) {
       this.options.wake(id)

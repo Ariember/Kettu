@@ -63,6 +63,7 @@ class ConnectFailure extends Error {
 
 export class ExternalConnecting {
   private readonly running = new Map<string, Running>()
+  private active = 0
 
   constructor(
     private readonly accounts: ExternalAccounts,
@@ -70,6 +71,11 @@ export class ExternalConnecting {
     private readonly changed: (state: ExternalConnectState) => void,
     private readonly log: (message: string) => void,
   ) {}
+
+  /** Includes cancelled attempts still cleaning up, excludes remembered results. */
+  get hasActiveSignIn(): boolean {
+    return this.active > 0
+  }
 
   async options(provider: ExternalProvider): Promise<ExternalConnectOptions> {
     const { accounts } = this
@@ -106,14 +112,15 @@ export class ExternalConnecting {
     const state: ExternalConnectState = { connectId, phase: 'preparing', percent: null }
     this.running.set(connectId, { state, abort })
     const tell = (phase: ExternalConnectPhase): void => this.tell(connectId, phase)
-    void this.connect(request, abort.signal, tell).catch((error: unknown) => {
-      if (abort.signal.aborted) return tell({ phase: 'cancelled' })
-      const failure = failureOf(error, request.provider)
-      // The message for another account names that account.
-      const why = failure.reason === 'other_account' ? '' : `: ${failure.message}`
-      this.log(`Could not sign in to ${request.provider} (${failure.reason})${why}`)
-      tell({ phase: 'failed', ...failure })
-    })
+    this.active++
+    void this.connect(request, abort.signal, tell)
+      .catch((error: unknown) => {
+        if (abort.signal.aborted) return tell({ phase: 'cancelled' })
+        const failure = failureOf(error, request.provider)
+        this.log(`Could not sign in to ${request.provider} (${failure.reason})`)
+        tell({ phase: 'failed', ...failure })
+      })
+      .finally(() => this.active--)
     return { connectId }
   }
 
@@ -271,17 +278,17 @@ export function failureOf(
   error: unknown,
   provider: ExternalProvider,
 ): { reason: ExternalConnectFailure; message: string } {
-  const message = error instanceof Error ? error.message : String(error)
-  if (error instanceof ConnectFailure) return { reason: error.reason, message }
-  if (error instanceof NoBrowserError) return { reason: 'no_browser', message }
+  // Only our own messages are safe to show. Bridge errors can contain credentials.
+  if (error instanceof ConnectFailure) return { reason: error.reason, message: error.message }
+  if (error instanceof NoBrowserError) return { reason: 'no_browser', message: '' }
   if (error instanceof ExternalError) {
     if (error.kind === 'signed_out') {
-      return { reason: provider === 'cue' ? 'wrong_key' : 'signed_out', message }
+      return { reason: provider === 'cue' ? 'wrong_key' : 'signed_out', message: '' }
     }
-    if (error.kind === 'not_found' && provider === 'dots') return { reason: 'no_dot', message }
+    if (error.kind === 'not_found' && provider === 'dots') return { reason: 'no_dot', message: '' }
     if (error.kind === 'unreachable' || error.kind === 'rate_limited') {
-      return { reason: 'unreachable', message }
+      return { reason: 'unreachable', message: '' }
     }
   }
-  return { reason: 'failed', message }
+  return { reason: 'failed', message: '' }
 }

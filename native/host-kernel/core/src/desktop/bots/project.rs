@@ -61,6 +61,8 @@ const BOT_AVATAR_PALETTES: &[&str] = &[
     "fox", "slate", "sage", "indigo", "amber", "rose", "cyan", "plum",
 ];
 
+const EXTERNAL_COLORS: &[&str] = &["teal", "violet", "amber", "rose", "green", "slate"];
+
 const BOT_AVATAR_PRESETS: &[&str] = &[
     "whale", "fox", "elephant", "penguin", "rabbit", "bear", "owl", "lion", "turtle", "snail",
     "bat", "lamb",
@@ -767,6 +769,13 @@ pub(crate) struct StoredWebhookMeta {
 }
 
 #[derive(Clone, Debug)]
+pub(super) struct ExternalSummary {
+    pub(super) provider: String,
+    color: Option<&'static str>,
+    receive_off: bool,
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct StoredBot {
     pub(crate) id: String,
     pub(crate) name: String,
@@ -774,6 +783,7 @@ pub(crate) struct StoredBot {
     pub(crate) description: String,
     pub(crate) avatar: StoredBotAvatar,
     pub(crate) agent_id: String,
+    pub(super) external: Option<ExternalSummary>,
     pub(crate) model: Option<String>,
     pub(crate) effort: Option<String>,
     pub(crate) grants: Vec<StoredBotGrant>,
@@ -906,6 +916,20 @@ pub(crate) fn parse_stored_bot(
 
     let is_external =
         harness_of(agent_id) == "external" || o.get("external").is_some_and(|v| !v.is_null());
+    // is_agent_id has checked the provider and suffix. Keep is_external fail-closed
+    // for inbound dispatch even if the account metadata does not match.
+    let external = agent_id
+        .strip_prefix("external~")
+        .and_then(|id| id.split_once('-'))
+        .filter(|(provider, _)| raw["external"]["provider"] == *provider)
+        .map(|(provider, _)| ExternalSummary {
+            provider: provider.to_owned(),
+            color: EXTERNAL_COLORS
+                .iter()
+                .copied()
+                .find(|color| raw["external"]["color"] == *color),
+            receive_off: raw["external"]["receiveOff"] == true,
+        });
     let legacy_topics = !o.get("chats").is_some_and(Value::is_array);
     let legacy_limits = o.get("limitsVersion").and_then(Value::as_i64) != Some(BOT_LIMITS_VERSION);
     let legacy_grants = o
@@ -1094,6 +1118,7 @@ pub(crate) fn parse_stored_bot(
         description,
         avatar,
         agent_id: agent_id.to_owned(),
+        external,
         model: o
             .get("model")
             .and_then(Value::as_str)
@@ -2545,7 +2570,11 @@ pub(crate) fn project_bot(
     handoffs: &[StoredHandoffView],
     now_ms: i64,
 ) -> Option<Value> {
-    if bot.id.is_empty() || has_control(&bot.id) || !is_real_agent(&bot.agent_id) {
+    if bot.id.is_empty()
+        || has_control(&bot.id)
+        || !is_real_agent(&bot.agent_id)
+        || (harness_of(&bot.agent_id) == "external" && bot.external.is_none())
+    {
         return None;
     }
     let name_clean = clean_single_line(&bot.name, BOT_NAME_CHARS);
@@ -3004,6 +3033,16 @@ pub(crate) fn project_bot(
     );
     obj.insert("avatar".into(), project_avatar(&bot.avatar, &name));
     obj.insert("agentId".into(), json!(bot.agent_id));
+    if let Some(external) = &bot.external {
+        let mut summary = json!({"provider": external.provider});
+        if let Some(color) = external.color {
+            summary["color"] = json!(color);
+        }
+        if external.receive_off {
+            summary["receiveOff"] = json!(true);
+        }
+        obj.insert("external".into(), summary);
+    }
     obj.insert("model".into(), json!(model));
     obj.insert("effort".into(), json!(effort));
     obj.insert("paused".into(), json!(bot.paused));

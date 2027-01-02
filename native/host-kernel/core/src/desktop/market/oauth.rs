@@ -213,6 +213,10 @@ enum Outcome {
 }
 
 impl Manager {
+    pub fn busy(&self) -> bool {
+        !self.flows.is_empty()
+    }
+
     fn start(
         &mut self,
         t: Target,

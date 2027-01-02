@@ -4858,7 +4858,10 @@ export class AgentHost {
     options.send({ type: 'host:ready' })
     void host.writeConnect()
     host.reminders.start()
-    host.externalBots.accounts.listen()
+    // A slow catalog may still be loading when the host is ready to accept requests.
+    void botsStep.settled.then(() => {
+      if (!host.stopping) host.externalBots.accounts.listen()
+    })
     if (!botsStep.timedOut) void host.bots.syncChannels()
     if (!tasksStep.timedOut) {
       host.tasks.startRemote()
@@ -7834,6 +7837,7 @@ export class AgentHost {
       this.tasks.hasActiveWork() ||
       this.autofix.hasActiveWork() ||
       this.bots.hasActiveWork() ||
+      this.externalBots.hasActiveWork() ||
       this.webhookConnector.hasActiveConnection() ||
       this.activeWorkflowPlans.size > 0 ||
       this.inFlightListingTranslations.size > 0 ||

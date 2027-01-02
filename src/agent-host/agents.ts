@@ -2346,7 +2346,10 @@ export class AgentManager {
     const { diagnostics } = this.deps
     const agentId = slot.id
     return {
-      stderr: (text) => this.onStderr(slot, text),
+      stderr: (text) => {
+        // External sign-in helpers may print credentials. Their clients classify failures.
+        if (!slot.def.external) this.onStderr(slot, text)
+      },
       event: (event, detail) => diagnostics.event(agentId, event, detail),
       spawned: (child) => {
         if (child.pid !== null) {
@@ -9955,6 +9958,31 @@ export class AgentManager {
     await this.detectAll()
     const program = this.userProgram(slot.h)
     return program ? { program: program.path, env: this.deps.env.agentEnv(agentId) } : null
+  }
+
+  /** Dots can use a local CLI before Codex has been added as a coding agent. */
+  async codexForDots(): Promise<{ program: string; env: Env } | null> {
+    const h = this.harnesses.get('codex')
+    const allowed = (): boolean => {
+      const settings = this.deps.settings().agents.codex
+      return (
+        !this.stopped &&
+        !this.isDisabled('codex') &&
+        settings?.enabled !== false &&
+        !settings?.uninstalled
+      )
+    }
+    if (!h || !allowed()) return null
+    const cached = h.detecting ? null : h.detection
+    await this.detectAll()
+    // Recheck a previous miss after an install. Share a concurrent or first detection.
+    if (h.detecting) await h.detecting
+    else if (cached && cached === h.detection && cached.state !== 'available' && allowed()) {
+      await this.detect(h)
+    }
+    if (!allowed() || h.detection?.state !== 'available') return null
+    const program = binaryProgramOf(h.def, h.detection)
+    return program ? { program, env: this.deps.env.agentEnv('codex') } : null
   }
 
   /** The agent's own configuration folder, as the agent resolves it; null when it has none. */

@@ -76,7 +76,9 @@ fn callbacks_are_bound_to_the_original_login_and_endpoint() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path();
     let mut manager = Manager::default();
+    assert!(!manager.busy());
     let stale = pending(&mut manager);
+    assert!(manager.busy());
     let current = pending(&mut manager);
     assert!(manager.progress(path, &settings(), stale).is_empty());
     let mut changed = settings();
@@ -93,6 +95,7 @@ fn callbacks_are_bound_to_the_original_login_and_endpoint() {
         )
         .unwrap();
     assert_eq!(ack["cancelled"], true);
+    assert!(!manager.busy());
     assert!(manager.progress(path, &settings(), callback).is_empty());
     assert!(!path.join("market-keys.json").exists());
 }

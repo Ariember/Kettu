@@ -19,7 +19,7 @@ use crate::{
     bots_live::{
         BotTakeoverConfirm, LiveBot, LiveBotMode, LiveDetailTab, MoveHomeConfirm, MutationKind,
         bot_status_label, bots_error_label,
-        external::{ExternalProvider, role_summary, sanitize_bot_handle_input},
+        external::{ExternalProvider, NewBotConnectStep, role_summary, sanitize_bot_handle_input},
         slugify_bot_handle,
     },
     host::live as host_live,
@@ -280,25 +280,6 @@ impl Workbench {
             );
             self.live_bots.subscriptions.push(sub);
             self.live_bots.role_input = Some(role_ent);
-        }
-
-        if self.live_bots.external_connect.api_key_input.is_none() {
-            let key_ent = cx.new(|cx| InputState::new(window, cx).masked(true).placeholder("sk-…"));
-            let sub = cx.subscribe_in(
-                &key_ent,
-                window,
-                |this, state, event: &InputEvent, _window, cx| match event {
-                    InputEvent::Change => {
-                        cx.notify();
-                    }
-                    InputEvent::PressEnter { .. } if !state.read(cx).is_composing() => {
-                        this.start_live_external_connect(ExternalProvider::Cue, false, cx);
-                    }
-                    _ => {}
-                },
-            );
-            self.live_bots.subscriptions.push(sub);
-            self.live_bots.external_connect.api_key_input = Some(key_ent);
         }
 
         if self.live_bots.external_connect.name_input.is_none() {
@@ -619,6 +600,7 @@ impl Workbench {
 
         if self.live_bots.bots.is_empty()
             && self.live_bots.mode == LiveBotMode::Browse
+            && !self.live_bots.is_detail_loading()
             && self.live_bots.error.is_none()
         {
             self.open_live_bot_create(window, cx);
@@ -1193,17 +1175,35 @@ impl Workbench {
                             .gap(px(6.0))
                             .when(bot.external_away(), |el| {
                                 let bid_retry = bot.id.clone();
+                                let sign_in = bot.external_provider().filter(|p| {
+                                    ExternalProvider::CONNECTABLE.contains(p)
+                                        && bot.external_needs_sign_in()
+                                });
                                 el.child(
                                     action_btn(
                                         "live-bot-external-retry",
                                         Some("RefreshIcon"),
-                                        t.tr("Reconnect", "重试连接"),
+                                        if sign_in.is_some() {
+                                            t.tr("Sign in again", "重新登录")
+                                        } else {
+                                            t.tr("Reconnect", "重试连接")
+                                        },
                                         true,
                                         t,
                                     )
                                     .on_click(cx.listener(
-                                        move |this, _, _, cx| {
-                                            this.retry_live_external_bot(bid_retry.clone(), cx);
+                                        move |this, _, window, cx| {
+                                            if let Some(provider) = sign_in {
+                                                this.open_live_bot_connect_external(
+                                                    NewBotConnectStep::Provider(provider),
+                                                    window,
+                                                    cx,
+                                                );
+                                                this.live_bots.external_connect.renew_bot_id =
+                                                    Some(bid_retry.clone());
+                                            } else {
+                                                this.retry_live_external_bot(bid_retry.clone(), cx);
+                                            }
                                         },
                                     )),
                                 )

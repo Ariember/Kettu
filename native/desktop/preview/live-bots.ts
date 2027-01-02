@@ -82,9 +82,7 @@ import {
   type BotView,
 } from '@shared/bots'
 import {
-  EXTERNAL_KEY_CHARS,
   isExternalColor,
-  isExternalProvider,
   type ExternalColor,
   type ExternalConnectOptions,
   type ExternalConnectRequest,
@@ -350,15 +348,7 @@ const SET_GROUP_KEYS = new Set(['action', 'botId', 'groupId'])
 const PIN_BOT_KEYS = new Set(['action', 'botId', 'pinned'])
 const PIN_GROUP_KEYS = new Set(['action', 'id', 'pinned'])
 const EXTERNAL_OPTIONS_KEYS = new Set(['action', 'provider'])
-const EXTERNAL_CONNECT_KEYS = new Set([
-  'action',
-  'provider',
-  'botId',
-  'name',
-  'color',
-  'apiKey',
-  'ownSignIn',
-])
+const EXTERNAL_CONNECT_KEYS = new Set(['action', 'provider', 'botId', 'name', 'color', 'ownSignIn'])
 const EXTERNAL_CONNECT_CANCEL_KEYS = new Set(['action', 'connectId'])
 const EXTERNAL_RETRY_KEYS = new Set(['action', 'botId'])
 const UNKNOWN_METHOD_RE = /unknown method|not implemented|unsupported method/i
@@ -1055,7 +1045,6 @@ type ParsedRequest =
       botId?: string
       name?: string
       color?: ExternalColor
-      apiKey?: string
       ownSignIn?: true
     }
   | { action: 'externalConnectCancel'; connectId: string }
@@ -4315,11 +4304,13 @@ export class BotsService {
         }
       case 'externalOptions':
         assertAllowedKeys(data, EXTERNAL_OPTIONS_KEYS)
-        if (!isExternalProvider(data.provider)) throw new PreviewError('invalid_request')
+        if (data.provider !== 'muse' && data.provider !== 'dots')
+          throw new PreviewError('invalid_request')
         return { action: 'externalOptions', provider: data.provider }
       case 'externalConnect': {
         assertAllowedKeys(data, EXTERNAL_CONNECT_KEYS)
-        if (!isExternalProvider(data.provider)) throw new PreviewError('invalid_request')
+        if (data.provider !== 'muse' && data.provider !== 'dots')
+          throw new PreviewError('invalid_request')
         const botId = data.botId === undefined ? undefined : safeId(data.botId)
         const name = data.name === undefined ? undefined : parseName(data.name)
         const color =
@@ -4330,16 +4321,10 @@ export class BotsService {
               : (() => {
                   throw new PreviewError('invalid_request')
                 })()
-        let apiKey: string | undefined
-        if (data.apiKey !== undefined) {
-          if (typeof data.apiKey !== 'string') throw new PreviewError('invalid_request')
-          const trimmed = data.apiKey.trim()
-          if (!trimmed || trimmed.length > EXTERNAL_KEY_CHARS || hasControlOrSurrogate(trimmed)) {
-            throw new PreviewError('invalid_request')
-          }
-          apiKey = trimmed
-        }
-        if (data.ownSignIn !== undefined && typeof data.ownSignIn !== 'boolean') {
+        if (
+          data.ownSignIn !== undefined &&
+          (data.provider !== 'dots' || typeof data.ownSignIn !== 'boolean')
+        ) {
           throw new PreviewError('invalid_request')
         }
         return {
@@ -4348,7 +4333,6 @@ export class BotsService {
           ...(botId !== undefined ? { botId } : {}),
           ...(name !== undefined ? { name } : {}),
           ...(color !== undefined ? { color } : {}),
-          ...(apiKey !== undefined ? { apiKey } : {}),
           ...(data.ownSignIn === true ? { ownSignIn: true as const } : {}),
         }
       }
@@ -6566,21 +6550,31 @@ export class BotsService {
       throw new PreviewError(classifyBotError(error, 'request_failed'))
     }
     const options: ExternalConnectOptions = {}
-    if (raw.muse) {
+    if (
+      provider === 'muse' &&
+      raw?.muse &&
+      typeof raw.muse.available === 'boolean' &&
+      typeof raw.muse.installed === 'boolean'
+    ) {
       options.muse = {
-        available: raw.muse.available === true,
-        installed: raw.muse.installed === true,
+        available: raw.muse.available,
+        installed: raw.muse.installed,
         version: cleanSingleLine(raw.muse.version, 40),
       }
-    }
-    if (raw.dots) {
+    } else if (
+      provider === 'dots' &&
+      raw?.dots &&
+      ['signed_in', 'signed_out', 'missing'].includes(raw.dots.codex)
+    ) {
       options.dots = {
-        codex:
-          raw.dots.codex === 'signed_in' || raw.dots.codex === 'signed_out'
-            ? raw.dots.codex
-            : 'missing',
-        email: raw.dots.email ? cleanSingleLine(raw.dots.email, 160) : null,
+        codex: raw.dots.codex,
+        email:
+          raw.dots.codex === 'signed_in' && raw.dots.email
+            ? cleanSingleLine(raw.dots.email, 160)
+            : null,
       }
+    } else {
+      throw new PreviewError('request_failed')
     }
     return { action: 'externalOptions', provider, options }
   }
@@ -6593,7 +6587,6 @@ export class BotsService {
       ...(req.botId !== undefined ? { botId: req.botId } : {}),
       ...(req.name !== undefined ? { name: req.name } : {}),
       ...(req.color !== undefined ? { color: req.color } : {}),
-      ...(req.apiKey !== undefined ? { apiKey: req.apiKey } : {}),
       ...(req.ownSignIn === true ? { ownSignIn: true as const } : {}),
     }
     let res: { connectId: string }

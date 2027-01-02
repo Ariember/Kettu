@@ -67,6 +67,160 @@ afterEach(() => {
   vi.useRealTimers()
 })
 
+function withServer(
+  onRequest: NonNullable<Parameters<typeof createFakeChild>[1]>,
+  origin: string | null = null,
+  accountId?: string,
+) {
+  return new CodexSignIn({
+    launch: async () => LAUNCH,
+    origin,
+    accountId,
+    spawn: ({ signal }) =>
+      createFakeChild(signal, (req, self) => {
+        if (req.method === 'initialize') self.send({ id: req.id, result: {} })
+        else if (req.id !== undefined) onRequest(req, self)
+      }).child,
+  })
+}
+
+describe('dots account access', () => {
+  const workspaceRouting = { chatgptAccountId: 'acc-1', backendOrigin: 'https://chatgpt.com' }
+  const account = { type: 'chatgpt', email: 'ada@example.com' }
+
+  it('reads local account metadata before requesting any token and uses top-level routing', async () => {
+    const methods: string[] = []
+    const signIn = withServer(({ method, id }, self) => {
+      methods.push(method)
+      const result =
+        method === 'account/read'
+          ? { account, workspaceRouting }
+          : { authMethod: 'chatgpt', authToken: 'test-token' }
+      self.send({ id, result })
+    })
+    await expect(signIn.account()).resolves.toEqual({
+      id: 'acc-1',
+      name: null,
+      email: account.email,
+    })
+    expect(methods).toEqual(['account/read'])
+    await expect(signIn.credentials()).resolves.toEqual({
+      accountId: 'acc-1',
+      origin: workspaceRouting.backendOrigin,
+      token: 'test-token',
+    })
+    expect(methods).toEqual(['account/read', 'account/read', 'getAuthStatus'])
+    signIn.close()
+  })
+
+  it('rejects a different local account on restart and recovers when the saved account returns', async () => {
+    let chatgptAccountId = 'acc-2'
+    const signIn = withServer(
+      ({ id }, self) =>
+        self.send({
+          id,
+          result: { account, workspaceRouting: { ...workspaceRouting, chatgptAccountId } },
+        }),
+      null,
+      'acc-1',
+    )
+    await expect(signIn.account()).rejects.toMatchObject({ kind: 'signed_out' })
+    chatgptAccountId = 'acc-1'
+    await expect(signIn.account()).resolves.toMatchObject({ id: 'acc-1' })
+    signIn.close()
+  })
+
+  it('never requests a token from another account during renewal', async () => {
+    const expired = `x.${Buffer.from('{"exp":1}').toString('base64url')}.x`
+    let tokens = 0
+    const signIn = withServer(({ method, id, params }, self) => {
+      if (method === 'getAuthStatus') {
+        tokens++
+        self.send({ id, result: { authMethod: 'chatgpt', authToken: expired } })
+        return
+      }
+      const refresh = (params as { refreshToken: boolean }).refreshToken
+      const routing = refresh
+        ? { ...workspaceRouting, chatgptAccountId: 'acc-2' }
+        : workspaceRouting
+      self.send({ id, result: { account, workspaceRouting: routing } })
+    })
+    await expect(signIn.account()).resolves.toMatchObject({ id: 'acc-1' })
+    await expect(signIn.credentials()).rejects.toMatchObject({
+      kind: 'signed_out',
+      message: 'Another ChatGPT account is signed in now',
+    })
+    expect(tokens).toBe(1)
+    signIn.close()
+  })
+
+  it.each([null, { type: 'apiKey' }])(
+    'does not reuse a non-ChatGPT account (%j)',
+    async (other) => {
+      const signIn = withServer(({ id }, self) =>
+        self.send({ id, result: { account: other, workspaceRouting } }),
+      )
+      await expect(signIn.signedIn()).resolves.toBe(false)
+      signIn.close()
+    },
+  )
+
+  it('reports missing routing for a signed-in account as a protocol error', async () => {
+    const signIn = withServer(({ id }, self) => self.send({ id, result: { account } }))
+    await expect(signIn.signedIn()).rejects.toMatchObject({ kind: 'refused' })
+    signIn.close()
+  })
+
+  it('reports a failed account probe without returning its RPC diagnostics', async () => {
+    const signIn = withServer(({ id }, self) =>
+      self.send({ id, error: { code: -32000, message: 'private diagnostic' } }),
+    )
+    await expect(signIn.signedIn()).rejects.toMatchObject({
+      kind: 'unreachable',
+      message: 'Codex could not complete account/read',
+    })
+    signIn.close()
+  })
+
+  it.each([
+    'http://auth.openai.com/login',
+    'https://auth.openai.com.example.org/login',
+    'https://user@auth.openai.com/login',
+    'https://auth.openai.com:8443/login',
+    'blob:https://auth.openai.com/login',
+    'http://127.0.0.1:4790/login',
+    '',
+  ])('does not send an untrusted URL to the browser (%s)', async (authUrl) => {
+    const signIn = withServer(({ id }, self) =>
+      self.send({ id, result: { loginId: 'login', authUrl } }),
+    )
+    const open = vi.fn()
+    await expect(signIn.signIn(open, new AbortController().signal)).rejects.toMatchObject({
+      kind: 'refused',
+    })
+    expect(open).not.toHaveBeenCalled()
+    signIn.close()
+  })
+
+  it.each([
+    ['https://auth.openai.com/oauth/authorize?state=example', null],
+    ['http://127.0.0.1:4790/login', 'http://127.0.0.1:4790'],
+  ] as const)('opens the sign-in page and waits for completion (%s)', async (authUrl, origin) => {
+    const loginId = 'login'
+    let child!: FakeChildRecord
+    const signIn = withServer(({ id }, self) => {
+      child = self
+      self.send({ id, result: { loginId, authUrl } })
+    }, origin)
+    const open = vi.fn(() =>
+      child.send({ method: 'account/login/completed', params: { loginId, success: true } }),
+    )
+    await signIn.signIn(open, new AbortController().signal)
+    expect(open).toHaveBeenCalledExactlyOnceWith(authUrl)
+    signIn.close()
+  })
+})
+
 describe('CodexSignIn process lifecycle', () => {
   it('closes rpc and aborts spawn signal when initialize returns an error, then recovers on retry', async () => {
     const spawned: FakeChildRecord[] = []
@@ -107,7 +261,10 @@ describe('CodexSignIn process lifecycle', () => {
 
     const signIn = new CodexSignIn({ spawn, launch: async () => LAUNCH })
 
-    await expect(signIn.account()).rejects.toThrow('codex init failed')
+    await expect(signIn.account()).rejects.toMatchObject({
+      kind: 'unreachable',
+      message: 'Could not start the Codex app server',
+    })
     expect(spawned).toHaveLength(1)
     expect(spawned[0]!.signal).toBeDefined()
     expect(spawned[0]!.signal?.aborted).toBe(true)

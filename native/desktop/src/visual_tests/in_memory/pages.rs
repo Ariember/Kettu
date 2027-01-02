@@ -166,6 +166,105 @@ fn page(zh: bool, dark: bool, width: f32, height: f32, page: Page) -> Harness {
 }
 
 #[test]
+fn external_account_picker_connects_muse_and_dots_with_the_selected_sign_in() {
+    use crate::{
+        bots_live::external::NewBotConnectStep,
+        host::{Host, Request},
+    };
+    use gpui::{point, px};
+    use serde_json::json;
+
+    for (zh, dark, width, height) in CASES {
+        let mut h = Harness::new(zh, dark, width, height, vec![]);
+        let (mut host, requests) = Host::fixture();
+        host.ready = true;
+        let request = |action: &str| {
+            std::iter::from_fn(|| requests.try_recv().ok())
+                .find_map(|cmd| {
+                    if let Request::Service {
+                        service: "bots",
+                        token,
+                        data,
+                    } = cmd.request
+                        && data["action"] == action
+                    {
+                        return Some((cmd.id, token, data));
+                    }
+                    None
+                })
+                .unwrap_or_else(|| panic!("missing {action}"))
+        };
+        h.update(|app, window, cx| {
+            app.host = Some(host);
+            app.live = Some(Default::default());
+            app.page = Page::Bots;
+            app.ensure_live_bots_list(cx);
+            let (id, token, _) = request("list");
+            app.receive_bots(id, token, Ok(json!({"bots":[],"requests":[]})), window, cx);
+        });
+        for (provider, options, own) in [
+            (
+                "dots",
+                json!({"dots":{"codex":"signed_in","email":"dev@example.org"}}),
+                false,
+            ),
+            (
+                "dots",
+                json!({"dots":{"codex":"signed_out","email":null}}),
+                true,
+            ),
+            (
+                "muse",
+                json!({"muse":{"available":true,"installed":false,"version":"0.2.2"}}),
+                false,
+            ),
+        ] {
+            h.update(|app, window, cx| {
+                app.open_live_bot_connect_external(NewBotConnectStep::Choose, window, cx);
+            });
+            h.draw();
+            assert!(bounds("cue").is_err());
+            let picker = bounds(provider).unwrap();
+            assert!(picker.left() >= px(0.) && picker.right() <= px(width));
+            h.window.simulate_click(picker.center(), MouseButton::Left);
+            let (id, token, data) = request("externalOptions");
+            assert_eq!(data["provider"], provider);
+            h.update(|app, window, cx| {
+                app.receive_bots(id, token, Ok(json!({"options":options})), window, cx);
+            });
+            h.draw();
+            for _ in 0..5 {
+                if bounds("external-submit").is_ok_and(|r| r.bottom() <= px(height)) {
+                    break;
+                }
+                h.window.simulate_scroll(
+                    point(px(width * 0.7), px(height * 0.65)),
+                    point(px(0.), px(-150.)),
+                );
+                h.draw();
+            }
+            let submit = bounds("external-submit").unwrap();
+            assert!(
+                submit.right() <= px(width) && submit.bottom() <= px(height),
+                "{submit:?}"
+            );
+            h.window.simulate_click(submit.center(), MouseButton::Left);
+            let (id, token, data) = request("externalConnect");
+            let mut expected = json!({"action":"externalConnect","provider":provider});
+            if own {
+                expected["ownSignIn"] = json!(true);
+            }
+            assert_eq!(data, expected);
+            h.update(|app, window, cx| {
+                app.cancel_live_external_connect(cx);
+                app.receive_bots(id, token, Ok(json!({"connectId":"late"})), window, cx);
+            });
+            assert_eq!(request("externalConnectCancel").2["connectId"], "late");
+        }
+    }
+}
+
+#[test]
 fn bot_overview_opens_a_webhook_directly_and_work_skips_channel_loading() {
     use crate::{
         bots_live::LiveDetailTab,

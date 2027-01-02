@@ -225,30 +225,32 @@ impl Workbench {
                         })),
                 )
             })
-            .child(
-                action_btn(
-                    "live-bot-new-chat",
-                    Some("Add01Icon"),
-                    if creating_chat {
-                        t.tr("Opening…", "创建中…")
-                    } else if narrow {
-                        ""
-                    } else {
-                        t.tr("New chat", "新对话")
-                    },
-                    false,
-                    t,
+            .when(bot.external_can_start_chat(), |el| {
+                el.child(
+                    action_btn(
+                        "live-bot-new-chat",
+                        Some("Add01Icon"),
+                        if creating_chat {
+                            t.tr("Opening…", "创建中…")
+                        } else if narrow {
+                            ""
+                        } else {
+                            t.tr("New chat", "新对话")
+                        },
+                        false,
+                        t,
+                    )
+                    .flex_none()
+                    .aria_label(t.tr("New chat", "新对话"))
+                    .tooltip(move |window, cx| {
+                        Tooltip::new(t.tr("New chat", "新对话")).build(window, cx)
+                    })
+                    .when(self.live_bots.is_mutating(), |el| el.opacity(0.55))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.start_live_bot_new_chat(bot_id_new.clone(), cx);
+                    })),
                 )
-                .flex_none()
-                .aria_label(t.tr("New chat", "新对话"))
-                .tooltip(move |window, cx| {
-                    Tooltip::new(t.tr("New chat", "新对话")).build(window, cx)
-                })
-                .when(self.live_bots.is_mutating(), |el| el.opacity(0.55))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.start_live_bot_new_chat(bot_id_new.clone(), cx);
-                })),
-            );
+            });
 
         let archived_total = bot
             .chat_page

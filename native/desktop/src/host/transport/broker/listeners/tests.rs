@@ -66,13 +66,8 @@ fn status_and_rejected_requests_never_consume_an_invitation() {
     assert!(Client::connect((LOOPBACK, port)).is_err());
 }
 
-#[test]
-fn only_the_invited_worker_gets_the_request_and_the_body_once() {
-    let temp = tempfile::tempdir().unwrap();
-    let mut listeners = listeners(temp.path());
-    let header = format!("Authorization: Bearer {}\r\n", listeners.ports.key);
-    let body = r#"{"action":"list"}"#;
-    let client = open(listeners.ports.port, &header, body);
+fn assert_cli_relay(listeners: &mut Listeners, header: &str, body: &str) {
+    let client = open(listeners.ports.port, header, body);
     let invite = smol::block_on(timeout(Duration::from_secs(3), async {
         listeners.next().await.map_err(io::Error::other)
     }))
@@ -107,6 +102,42 @@ fn only_the_invited_worker_gets_the_request_and_the_body_once() {
         .unwrap();
     worker.shutdown(Shutdown::Write).unwrap();
     assert!(response(client).ends_with("\r\n\r\nok"));
+}
+
+#[test]
+fn external_account_worker_handles_cli_until_the_native_host_resumes() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut listeners = None;
+    Listeners::reconcile(
+        &mut listeners,
+        temp.path(),
+        Loopback {
+            cli: true,
+            external: false,
+            http: None,
+        },
+        true,
+    )
+    .unwrap();
+    let mut listeners = listeners.unwrap();
+    let port = listeners.ports.port;
+    let header = format!("Authorization: Bearer {}\r\n", listeners.ports.key);
+    let body = r#"{"action":"status"}"#;
+    listeners.set_hot(true);
+    assert!(response(open(port, "", body)).starts_with("HTTP/1.1 401"));
+    assert_cli_relay(&mut listeners, &header, body);
+    listeners.set_hot(false);
+    assert!(response(open(port, &header, body)).contains(r#""enabled":true"#));
+    assert!(listeners.pending.is_empty());
+}
+
+#[test]
+fn only_the_invited_worker_gets_the_request_and_the_body_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut listeners = listeners(temp.path());
+    let header = format!("Authorization: Bearer {}\r\n", listeners.ports.key);
+    let body = r#"{"action":"list"}"#;
+    assert_cli_relay(&mut listeners, &header, body);
     fs::write(
         temp.path().join("mcp-bridge.txt"),
         b"owned by another service",

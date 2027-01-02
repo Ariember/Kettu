@@ -5,7 +5,7 @@
 
 import type { HostedSpawn } from '../../driver'
 import type { Env } from '../../find-command'
-import { LineRpc, LineRpcError } from '../line-rpc'
+import { LineRpc } from '../line-rpc'
 import { ExternalError, record, text, type ExternalAccountInfo, type Json } from '../types'
 
 export const CHATGPT = 'https://chatgpt.com'
@@ -33,6 +33,8 @@ export interface DotsCredentials {
 export interface CodexSignInOptions {
   spawn: HostedSpawn
   launch(): Promise<CodexLaunch>
+  /** The saved Bot's account, or absent while connecting a new one. */
+  accountId?: string
   /** Another address instead of ChatGPT's, only for development and tests. */
   origin?: string | null
 }
@@ -51,10 +53,17 @@ export function tokenEnd(token: string): number | null {
 
 /** Where the account's requests go. Anything but ChatGPT itself is refused, so no token leaks. */
 export function routingOf(answer: Json, allowed: string): { accountId: string; origin: string } {
-  const routing = record(record(answer.account).workspaceRouting ?? answer.workspaceRouting)
+  const account = record(answer.account)
+  if (answer.account === null || (account.type !== undefined && account.type !== 'chatgpt')) {
+    throw new ExternalError('signed_out', 'Codex is not signed in with a ChatGPT account')
+  }
+  const routing = record(account.workspaceRouting ?? answer.workspaceRouting)
   const accountId = text(routing.chatgptAccountId)
   const url = URL.parse(text(routing.backendOrigin) ?? '')
   if (!accountId || !url) {
+    if (account.type === 'chatgpt') {
+      throw new ExternalError('refused', 'Codex did not provide ChatGPT workspace routing')
+    }
     throw new ExternalError('signed_out', 'Codex is not signed in with a ChatGPT account')
   }
   const whole = url.pathname === '/' && !url.search && !url.hash && !url.username && !url.password
@@ -67,6 +76,7 @@ export function routingOf(answer: Json, allowed: string): { accountId: string; o
 export class CodexSignIn {
   private rpc: Promise<LineRpc> | null = null
   private rpcStop: (() => void) | null = null
+  private accountId: string | null
   private known: DotsCredentials | null = null
   private reading: Promise<DotsCredentials> | null = null
   private renewed: { token: string; at: number } | null = null
@@ -75,7 +85,9 @@ export class CodexSignIn {
   /** The user signs in, which takes longer than the program would otherwise stay. */
   private signingIn = false
 
-  constructor(private readonly options: CodexSignInOptions) {}
+  constructor(private readonly options: CodexSignInOptions) {
+    this.accountId = options.accountId ?? null
+  }
 
   /** Forgets the token, for one ChatGPT did not take. */
   forget(): void {
@@ -91,10 +103,8 @@ export class CodexSignIn {
   }
 
   async account(): Promise<ExternalAccountInfo> {
-    const answer = record(await this.call('account/read', { refreshToken: false }))
-    const { accountId } = routingOf(answer, this.allowed)
-    const email = text(record(answer.account).email)
-    return { id: accountId, name: null, email }
+    const { routing, email } = await this.readAccount(false)
+    return { id: routing.accountId, name: null, email }
   }
 
   /** Whether the Codex program is signed in with a ChatGPT account at all. */
@@ -126,6 +136,7 @@ export class CodexSignIn {
     open: (url: string) => void,
     signal: AbortSignal,
   ): Promise<void> {
+    signal.throwIfAborted()
     let loginId: string | null = null
     const done = new Promise<void>((resolve, reject) => {
       const off = rpc.on((method, params) => {
@@ -133,7 +144,7 @@ export class CodexSignIn {
         if (loginId && text(params.loginId) && params.loginId !== loginId) return
         end()
         if (params.success === true) resolve()
-        else reject(new ExternalError('signed_out', text(params.error) ?? 'Not signed in'))
+        else reject(new ExternalError('signed_out', 'ChatGPT sign-in was not completed'))
       })
       const timer = setTimeout(() => {
         end()
@@ -159,11 +170,16 @@ export class CodexSignIn {
     const started = record(await this.call('account/login/start', { type: 'chatgpt' }))
     loginId = text(started.loginId)
     const url = URL.parse(text(started.authUrl) ?? '')
-    if (url?.protocol !== 'https:' && !this.options.origin) {
+    const trusted = url?.protocol === 'https:' && url.origin === 'https://auth.openai.com'
+    const local =
+      url?.protocol === 'http:' &&
+      url.origin === this.options.origin &&
+      ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)
+    if (!url || url.username || url.password || !(trusted || local)) {
       throw new ExternalError('refused', 'Codex named no page to sign in on')
     }
     signal.throwIfAborted()
-    open(url!.href)
+    open(url.href)
     await done
   }
 
@@ -173,25 +189,27 @@ export class CodexSignIn {
     this.stopProgram()
   }
 
-  private get allowed(): string {
-    return this.options.origin ?? CHATGPT
+  private async readAccount(refreshToken: boolean) {
+    const answer = record(await this.call('account/read', { refreshToken }))
+    const routing = routingOf(answer, this.options.origin ?? CHATGPT)
+    // The user's Codex can change accounts between the first check and a later token renewal.
+    if (this.accountId !== null && this.accountId !== routing.accountId) {
+      this.forget()
+      throw new ExternalError('signed_out', 'Another ChatGPT account is signed in now')
+    }
+    this.accountId = routing.accountId
+    return { routing, email: text(record(answer.account).email) }
   }
 
   private async readCredentials(): Promise<DotsCredentials> {
-    let routing = routingOf(
-      record(await this.call('account/read', { refreshToken: false })),
-      this.allowed,
-    )
+    const { routing } = await this.readAccount(false)
     let auth = await this.token()
     const end = tokenEnd(auth.token)
     if (end !== null && end <= Date.now() + RENEW_MS) {
       const tried = this.renewed?.token === auth.token && Date.now() - this.renewed.at < RENEW_MS
       if (auth.method === 'chatgpt' && !tried) {
         this.renewed = { token: auth.token, at: Date.now() }
-        routing = routingOf(
-          record(await this.call('account/read', { refreshToken: true })),
-          this.allowed,
-        )
+        await this.readAccount(true)
         auth = await this.token()
       }
       const now = tokenEnd(auth.token)
@@ -220,8 +238,9 @@ export class CodexSignIn {
     try {
       return await rpc.request(method, params, CALL_MS)
     } catch (error) {
-      if (error instanceof LineRpcError) throw new ExternalError('signed_out', error.message)
-      throw error
+      if (error instanceof ExternalError) throw error
+      // Never forward Codex RPC diagnostics: they may contain sign-in details.
+      throw new ExternalError('unreachable', `Codex could not complete ${method}`)
     }
   }
 
@@ -273,7 +292,8 @@ export class CodexSignIn {
         this.rpc = null
         this.rpcStop = null
       }
-      throw error
+      if (error instanceof ExternalError) throw error
+      throw new ExternalError('unreachable', 'Could not start the Codex app server')
     })
     this.rpc = starting
     this.rpcStop = stop

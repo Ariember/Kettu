@@ -811,6 +811,31 @@ fn command_error(command: &CommandLine, reason: &'static str) -> ResultOf<Respon
     Ok(Response { v: VERSION, update })
 }
 
+fn needs_external_bot_host(path: &Path, request: &Request) -> bool {
+    let Request::Service {
+        service: "bots",
+        token,
+        data,
+    } = request
+    else {
+        return false;
+    };
+    if *token == 0 {
+        return false;
+    }
+    match data["action"].as_str() {
+        Some("externalOptions" | "externalConnect") => {
+            matches!(data["provider"].as_str(), Some("muse" | "dots"))
+        }
+        Some(
+            "get" | "show" | "chatHistory" | "newChat" | "sendChat" | "externalRetry" | "delete",
+        ) => data["botId"]
+            .as_str()
+            .is_some_and(|id| kettu_host_core::desktop::bots::is_external_bot(path, id)),
+        _ => false,
+    }
+}
+
 fn serve_profile(
     target: Target,
     profile: Option<PathBuf>,
@@ -1181,8 +1206,7 @@ fn serve_profile(
                             continue;
                         }
                         Next::Activate => {
-                            // Only an authenticated compatibility listener explicitly
-                            // requesting a worker can transfer an idle profile.
+                            // Listener activation is limited to compatibility builds.
                             if !compatible {
                                 return Err("listener_bind_failed");
                             }
@@ -1194,6 +1218,26 @@ fn serve_profile(
                 };
                 if requests.is_closed() {
                     break;
+                }
+                // Reuse the host that owns external accounts. Transfer the profile
+                // before dispatch, never replay a request after a failed attempt.
+                if !handoff && needs_external_bot_host(path, &command.request) {
+                    if !external_bot_host_available(target) {
+                        emit(
+                            responses,
+                            command_error(&command, "external_host_required")?,
+                        )?;
+                        continue;
+                    }
+                    if services.turns.busy()
+                        || services.cli.busy()
+                        || services.mcp_workers != 0
+                        || services.mcp_login.busy()
+                    {
+                        emit(responses, command_error(&command, "session_busy")?)?;
+                        continue;
+                    }
+                    handoff = true;
                 }
                 let linked = matches!(&command.request, Request::Service {service:"sessions", data, ..}
                     if data["action"] == "openLinked" && data["sessionId"].as_str().is_some_and(|id| services.turns.interactive_job(id)));
@@ -1325,7 +1369,7 @@ fn serve_profile(
         if requests.is_closed() {
             break;
         }
-        if !compatible {
+        if !EXTERNAL_BOT_HOST {
             return Err("unsupported_op");
         }
         let Some(state) = sidecar(
@@ -1532,6 +1576,15 @@ fn write_requests(
                     && Local::load(target, path)
                         .is_ok_and(|services| services.wake.next().is_none_or(|at| at > now_ms()))
                 {
+                    // Close the worker route before the final check. A CLI request
+                    // that saw it open must finish on this worker.
+                    if let Some(ports) = listeners.as_ref() {
+                        ports.set_hot(false);
+                        if ports.busy() {
+                            ports.set_hot(true);
+                            continue;
+                        }
+                    }
                     return serde_json::from_value(state)
                         .map(Some)
                         .map_err(|_| "Invalid desktop state");
@@ -1687,6 +1740,46 @@ mod tests {
         });
         assert_eq!(result, Err(DISCONNECTED));
         finish(cold(parent.path()));
+    }
+
+    #[test]
+    fn only_supported_external_account_requests_wake_the_host() {
+        let parent = tempfile::tempdir().unwrap();
+        let needs = |data| {
+            needs_external_bot_host(
+                parent.path(),
+                &Request::Service {
+                    service: "bots",
+                    token: 1,
+                    data,
+                },
+            )
+        };
+        assert!(needs(json!({"action":"externalOptions","provider":"muse"})));
+        assert!(needs(json!({"action":"externalConnect","provider":"dots"})));
+        assert!(!needs(json!({"action":"externalConnect","provider":"cue"})));
+        assert!(!needs(json!({"action":"list"})));
+        assert!(!needs(json!({"action":"get","botId":"bot-missing"})));
+    }
+
+    #[cfg(not(feature = "bundled-host"))]
+    #[test]
+    #[ignore = "starts the desktop service with a temporary profile"]
+    fn external_muse_options_reach_the_account_service() {
+        let parent = tempfile::tempdir().unwrap();
+        let connection = cold(parent.path());
+        let reply = integration::ask(
+            &connection,
+            "bots",
+            10,
+            json!({"action":"externalOptions","provider":"muse"}),
+            true,
+        )
+        .unwrap();
+        assert_eq!(reply["provider"], "muse");
+        assert!(reply["options"]["muse"]["available"].is_boolean());
+        assert_eq!(reply["options"]["muse"]["installed"], false);
+        finish(connection);
     }
 
     #[test]

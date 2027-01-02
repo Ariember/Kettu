@@ -50,6 +50,7 @@ async function setUp(def: AgentDefinition = CODEX) {
     } as HostSettings,
     program,
     detections: 0,
+    missing: false,
     /** What each detection waits for. */
     detecting: Promise.resolve(),
     /** Why `initialize` fails, while it does. */
@@ -131,6 +132,9 @@ async function setUp(def: AgentDefinition = CODEX) {
       state.detections++
       const command = state.program
       await state.detecting
+      if (state.missing) {
+        return { state: 'not-installed', detail: 'Missing', reason: { kind: 'not-installed' } }
+      }
       return {
         state: 'available',
         spec: {
@@ -173,6 +177,41 @@ const messageOf = (start: Promise<unknown>): Promise<string | null> =>
     () => null,
     (error: Error) => `${error.constructor.name}: ${error.message}`,
   )
+
+describe('Codex detection for dots', () => {
+  it('shares detection, then finds a newly installed CLI without registering or starting it', async () => {
+    const { agents, launches, state, root, program } = await setUp()
+    state.settings = { ...state.settings, agents: {} }
+    state.missing = true
+    const check = () => Promise.all([agents.codexForDots(), agents.codexForDots()])
+    expect(await check()).toEqual([null, null])
+    expect(state.detections).toBe(1)
+    state.missing = false
+    const found = await check()
+    expect(found).toMatchObject([
+      { program, env: { CODEX_HOME: path.join(root, '.codex') } },
+      { program, env: { CODEX_HOME: path.join(root, '.codex') } },
+    ])
+    expect(await agents.codexForDots()).toEqual(found[0])
+    expect(state.detections).toBe(2)
+    expect(agents.has('codex')).toBe(false)
+    expect(launches).toHaveLength(0)
+  })
+
+  it('does not use a cached CLI after Codex was disabled, removed or uninstalled', async () => {
+    const { agents, launches, state, program } = await setUp()
+    expect((await agents.codexForDots())?.program).toBe(program)
+    const settings = state.settings
+    state.settings = { ...settings, disabledAgents: ['codex'] }
+    expect(await agents.codexForDots()).toBeNull()
+    state.settings = { ...settings, agents: { codex: { enabled: false } } }
+    expect(await agents.codexForDots()).toBeNull()
+    state.settings = { ...settings, agents: { codex: { uninstalled: true } } }
+    expect(await agents.codexForDots()).toBeNull()
+    expect(state.detections).toBe(1)
+    expect(launches).toHaveLength(0)
+  })
+})
 
 describe('AgentManager.ensureReady for callers at the same time', () => {
   it.each([CODEX, CROW_CLI])(

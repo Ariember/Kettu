@@ -6,7 +6,7 @@ use jiff::tz::TimeZone;
 use rusqlite::Connection;
 use serde_json::{Value, json};
 
-use super::{service, service_at, tool_summary};
+use super::{is_external_bot, service, service_at, tool_summary};
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -564,6 +564,68 @@ fn local_bot_snapshot_projects_fields_grants_avatars_chats_requests_and_strips_s
     assert!(reqs[1].get("error").is_none());
     assert!(reqs[1].get("prompt").is_none());
     assert!(reqs[1].get("projectPath").is_none());
+}
+
+#[test]
+fn external_bot_list_and_get_only_expose_the_matching_account_summary() {
+    let p = TempProfile::new("external-summary");
+    for provider in ["muse", "dots", "cue"] {
+        let mut bot = valid_bot_json("bot-ext001", provider, provider);
+        bot["agentId"] = json!(format!("external~{provider}-0123456789ab"));
+        bot["external"] = json!({
+            "provider": provider, "color": "teal", "receiveOff": true,
+            "accountId": "private-account", "handoffAllowed": [{"botId":"private-bot"}]
+        });
+        bot["externalState"] = json!({"state":"ready", "accountName":"private-name"});
+        p.write_json("bots/bot-ext001/bot.json", &bot);
+        let list = call_list(p.path()).unwrap();
+        let get = service(p.path(), &json!({"action":"get","botId":"bot-ext001"})).unwrap();
+        for item in [&list["bots"][0], &get["bot"]] {
+            assert_eq!(
+                item["external"],
+                json!({"provider":provider, "color":"teal", "receiveOff":true})
+            );
+            assert!(item.get("externalState").is_none());
+            assert!(!item.to_string().contains("private-"));
+        }
+        assert_eq!(is_external_bot(p.path(), "bot-ext001"), provider != "cue");
+    }
+}
+
+#[test]
+fn external_bot_routing_requires_a_matching_record_and_drops_invalid_metadata() {
+    let p = TempProfile::new("external-invalid");
+    let mut bot = valid_bot_json("bot-ext001", "Dots", "dots");
+    bot["external"] = json!({"provider":"dots","color":"invalid","receiveOff":"true"});
+    p.write_json("bots/bot-ext001/bot.json", &bot);
+    assert!(!is_external_bot(p.path(), "bot-ext001"));
+    assert!(
+        call_list(p.path()).unwrap()["bots"][0]
+            .get("external")
+            .is_none()
+    );
+
+    bot["agentId"] = json!("external~muse-0123456789ab");
+    p.write_json("bots/bot-ext001/bot.json", &bot);
+    assert!(!is_external_bot(p.path(), "bot-ext001"));
+    assert_eq!(call_list(p.path()).unwrap()["bots"], json!([]));
+    assert_eq!(
+        service(p.path(), &json!({"action":"get","botId":"bot-ext001"})),
+        Err("not_found")
+    );
+
+    bot["agentId"] = json!("external~dots-0123456789ab");
+    p.write_json("bots/bot-ext001/bot.json", &bot);
+    assert_eq!(
+        call_list(p.path()).unwrap()["bots"][0]["external"],
+        json!({"provider":"dots"})
+    );
+    for invalid in ["", "bot-missed", "../bots/bot-ext001", "bot-ext001/.."] {
+        assert!(!is_external_bot(p.path(), invalid));
+    }
+    bot["id"] = json!("bot-other1");
+    p.write_json("bots/bot-ext001/bot.json", &bot);
+    assert!(!is_external_bot(p.path(), "bot-ext001"));
 }
 
 #[test]

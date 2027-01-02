@@ -3,7 +3,7 @@
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   EXTERNAL_ABILITIES,
   type ExternalProvider,
@@ -315,6 +315,52 @@ describe('ExternalConnection', () => {
     connection.retry()
     await settle()
     expect(seen.states.at(-1)).toBe('ready')
+  })
+
+  it.each([
+    { failure: 'signed_out', closed: false },
+    { failure: 'unreachable', closed: true },
+  ] as const)('keeps $failure until dots answers a real read', async ({ failure, closed }) => {
+    vi.useFakeTimers()
+    try {
+      const service = new Service()
+      service.provider = 'dots'
+      const client = { ...service.client(), idlePollMs: 45_000, turnPollMs: 2000 }
+      let receives = true
+      const { connection, chats, seen } = await start(service, newThread(), {
+        client,
+        receives: () => receives,
+        speed: 1,
+        awaitFirstRead: false,
+      })
+      await vi.advanceTimersByTimeAsync(1)
+      await chats.flush()
+      expect(seen.states).toEqual(['ready'])
+      const lastSuccess = connection.reachedAt
+      if (closed) connection.unregister(SESSION)
+      const read = vi.fn().mockRejectedValueOnce(new ExternalError(failure, 'Offline'))
+      service.onRead = read
+      await vi.advanceTimersByTimeAsync(client.idlePollMs)
+      expect(seen.states).toEqual(['ready', failure])
+      await vi.advanceTimersByTimeAsync(10_000)
+      expect(read).toHaveBeenCalledTimes(1)
+      expect(seen.states).toEqual(['ready', failure])
+      expect(connection.reachedAt).toBe(lastSuccess)
+      if (closed) {
+        receives = false
+        await vi.advanceTimersByTimeAsync(client.idlePollMs)
+        expect(read).toHaveBeenCalledTimes(1)
+        expect(seen.states).toEqual(['ready', failure])
+        expect(connection.reachedAt).toBe(lastSuccess)
+        receives = true
+      }
+      await vi.advanceTimersByTimeAsync(client.idlePollMs)
+      expect(read).toHaveBeenCalledTimes(2)
+      expect(seen.states).toEqual(['ready', failure, 'ready'])
+      expect(connection.reachedAt).toBeGreaterThan(lastSuccess!)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('gives the answer of the user on, and only for once where a job asks', async () => {

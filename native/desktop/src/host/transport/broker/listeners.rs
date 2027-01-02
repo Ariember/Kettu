@@ -428,12 +428,17 @@ async fn serve(
                         return;
                     }
                 };
-                if endpoint.native_only {
+                let _active = Count::new(&endpoint.active);
+                // While an account worker owns the profile, it also serves CLI
+                // requests. Keep existing MCP sessions on the native gateway.
+                let worker_cli = !external
+                    && bytes.starts_with(b"POST /cli/agents")
+                    && endpoint.hot.load(Ordering::Acquire);
+                if endpoint.native_only && !worker_cli {
                     if external
                         && let (Some(gateway), Some(port)) =
                             (&endpoint.native_external, &endpoint.ports.external)
                     {
-                        let _active = Count::new(&endpoint.active);
                         gateway.handle(stream, bytes, &endpoint.profile, port).await;
                         return;
                     }
@@ -455,7 +460,6 @@ async fn serve(
                     let _ = http::refuse(&mut stream, 503).await;
                     return;
                 }
-                let _active = Count::new(&endpoint.active);
                 let _external = external.then(|| Count::new(&endpoint.external_active));
                 let Ok(worker) = timeout(STARTUP, rendezvous(&endpoint, external)).await else {
                     let _ = http::refuse(&mut stream, 503).await;
