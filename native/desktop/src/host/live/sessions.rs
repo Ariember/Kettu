@@ -2008,6 +2008,13 @@ impl Workbench {
         let agent_changed = row.live.agent_id != summary.agent_id;
         let was_waiting = row.waiting;
         let was_archived = row.archived;
+        if allow_handoff
+            && !row.live.changing()
+            && let Some(title) = summary.title.as_deref()
+        {
+            self.sidebar
+                .animate_title(id, &row.title, title, self.theme, cx);
+        }
         row.apply_saved_summary(
             summary,
             self.theme.tr("Untitled session", "未命名会话"),
@@ -2248,8 +2255,18 @@ impl Workbench {
                     forked_id = Some(self.catalog_row(reply.session));
                     return Ok(());
                 }
+                let regenerated = matches!(change, Change::RegenerateTitle(_));
                 self.apply_saved_session_update(id, reply.session, false, window, cx)
                     .map_err(String::from)?;
+                if regenerated {
+                    self.sidebar.animate_title(
+                        id,
+                        t.tr("Regenerating title…", "正在重新生成标题…"),
+                        &self.sessions[id].title,
+                        t,
+                        cx,
+                    );
+                }
                 project_failed = reply.project_failed;
                 if let Some(project) = reply.project {
                     let projects = &mut self.live.as_mut().unwrap().projects;

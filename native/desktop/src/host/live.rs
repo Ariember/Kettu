@@ -1199,6 +1199,21 @@ impl Workbench {
                     self.clear_live_draft_after_submit(id, cx);
                 }
             }
+            Update::SessionTitle {
+                session,
+                handle,
+                title,
+            } => {
+                if let Some(&id) = live.rows.get(&session)
+                    && let Some(row) = self.sessions.get_mut(id)
+                    && row.live.live_handle() == Some(handle.as_str())
+                    && row.live.session_key() == Some(session.as_str())
+                {
+                    self.sidebar
+                        .animate_title(id, &row.title, &title, self.theme, cx);
+                    row.title = title;
+                }
+            }
             Update::Summary { session } => {
                 if !host.ready {
                     return Err("unsupported_version");

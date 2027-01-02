@@ -143,6 +143,7 @@ impl Render for Workbench {
         #[cfg(feature = "visual-tests")]
         crate::visual_tests::clear_targets();
         self.theme.reduce_motion = !self.settings.allows_motion(window.is_window_active());
+        self.sidebar.prune_title_changes(self.theme, cx);
         self.sync_stop_shortcut();
         if !self.settings.power_saving || self.host.is_none() {
             self.stream_paint = Default::default();
@@ -1180,7 +1181,7 @@ impl Workbench {
                                 }
                             }))
                     })
-                    .child(div().min_w_0().truncate().child(label))
+                    .child(self.sidebar.session_title(index, label, cx))
                     .when(
                         editable && self.header_hover == Some((index, "session-title-name")),
                         |d| d.child(fill.target()),

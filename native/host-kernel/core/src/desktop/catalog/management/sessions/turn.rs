@@ -571,6 +571,11 @@ impl Writer {
         self.next_pos
     }
 
+    /// The title committed by this prompt, if the session did not already have one.
+    pub fn derived_title(&self) -> Option<&str> {
+        self.derived_title.as_deref()
+    }
+
     /// Persists the user prompt immediately so cancellation or send failures never lose it.
     pub fn start(&mut self, text: &str, now: u64) -> Result<Vec<Value>, &'static str> {
         self.start_with_content(text, now, user_content(&json!({ "text": text }))?)
@@ -1393,7 +1398,7 @@ impl Writer {
         Ok(())
     }
 
-    fn save_session_index(&self, now: u64, update: IndexUpdate) -> ResultOf<()> {
+    fn save_session_index(&mut self, now: u64, update: IndexUpdate) -> ResultOf<()> {
         let mut store = Index::sessions(&self.profile).map_err(|_| FAILED)?;
         let rows = store.value["sessions"].as_array_mut().ok_or(FAILED)?;
         let row = rows
@@ -1458,6 +1463,8 @@ impl Writer {
                 .is_none_or(|t| title_without_ahead(t).trim().is_empty())
         {
             row["title"] = json!(title);
+        } else if matches!(update, IndexUpdate::TurnStart) {
+            self.derived_title = None;
         }
 
         if let Some(model) = self.model.as_deref() {

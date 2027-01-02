@@ -261,6 +261,12 @@ enum Update {
     Summary {
         session: live::Summary,
     },
+    #[serde(skip)]
+    SessionTitle {
+        session: String,
+        handle: String,
+        title: String,
+    },
     Failure(live::Failure),
     ThreadMedia {
         id: usize,
@@ -972,6 +978,27 @@ impl Workbench {
         self.apply_update(Update::Native, window, cx).unwrap();
     }
 
+    #[cfg(all(test, feature = "visual-tests"))]
+    pub(crate) fn fixture_session_title(
+        &mut self,
+        session: &str,
+        handle: &str,
+        title: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_update(
+            Update::SessionTitle {
+                session: session.into(),
+                handle: handle.into(),
+                title: title.into(),
+            },
+            window,
+            cx,
+        )
+        .unwrap();
+    }
+
     #[cfg(feature = "visual-tests")]
     pub(crate) fn fixture_update(
         &mut self,
@@ -1352,6 +1379,7 @@ impl Workbench {
             | Update::Agent { .. }
             | Update::Accepted { .. }
             | Update::Summary { .. }
+            | Update::SessionTitle { .. }
             | Update::Failure(_) => {
                 let notification_seed = match &update {
                     Update::Catalog { .. } => Some(None),

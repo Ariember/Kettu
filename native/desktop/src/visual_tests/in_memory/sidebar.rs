@@ -7,6 +7,89 @@ use gpui::{Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
 use std::time::Duration;
 
 #[test]
+fn generated_title_updates_the_background_row_and_animates_once() {
+    use crate::host::Host;
+    use serde_json::json;
+
+    for (zh, dark, width, height) in CASES {
+        let motion = zh == dark;
+        let mut h = Harness::new(zh, dark, width, height, vec![]);
+        let (host, _commands) = Host::fixture();
+        let [first, second] = h.update(|app, window, cx| {
+            app.demo = false;
+            app.host = Some(host);
+            app.live = Some(Default::default());
+            app.settings.usage_local_scan = false;
+            app.fixture_native_host(window, cx);
+            let sessions = ["first", "second"].map(|id| json!({
+                "id":id, "handle":id, "projectPath":"example", "agentId":"codex",
+                "title":null, "createdAt":100, "updatedAt":500, "permissionCount":0, "status":"closed"
+            }));
+            app.fixture_update(json!({
+                "op":"catalog","projects":[{"path":"example","name":"Example","missing":false,"handle":"example"}],
+                "sessions":sessions
+            }),window,cx);
+            let ids = ["first", "second"].map(|key| app.session_index_by_key(key).unwrap());
+            for id in ids {
+                app.open_session(id, window, cx);
+            }
+            if app.layout.narrow && !app.layout.drawer {
+                app.toggle_sidebar(cx);
+            }
+            ids
+        });
+        // Open the narrow drawer before enabling motion so its rows are in view.
+        h.draw();
+        h.update(|app, _, cx| {
+            app.settings.set_system_motion(!motion);
+            app.settings.always_reduce_motion = !motion;
+            app.settings.background_motion = motion;
+            cx.set_reduce_motion(!motion);
+            cx.notify();
+        });
+        h.draw();
+        let row = format!("sidebar-session-{first}");
+        let animation = format!("title-transition-{first}");
+        let before = bounds(&row).unwrap();
+        let title = if zh {
+            "检查标题更新"
+        } else {
+            "Review title updates"
+        };
+        h.update(|app, window, cx| {
+            assert_eq!(app.active, second);
+            let other = app.sessions[second].title.clone();
+            app.fixture_session_title("first", "first", title, window, cx);
+            app.fixture_session_title("first", "stale", "Wrong title", window, cx);
+            assert_eq!(app.sessions[first].title, title);
+            assert_eq!(app.sessions[second].title, other);
+            assert_eq!(app.active, second);
+        });
+        h.draw();
+        assert_eq!(
+            bounds(&animation).is_ok(),
+            motion,
+            "erase {width} {zh} {dark} {before:?}"
+        );
+        h.app.advance_clock(Duration::from_millis(220));
+        h.draw();
+        assert_eq!(
+            bounds(&animation).is_ok(),
+            motion,
+            "reveal {width} {zh} {dark}"
+        );
+        assert_eq!(bounds(&row).unwrap(), before);
+        h.app.advance_clock(Duration::from_millis(250));
+        h.update(|app, window, cx| {
+            app.fixture_session_title("first", "first", title, window, cx);
+        });
+        h.draw();
+        assert!(bounds(&animation).is_err());
+        assert_eq!(bounds(&row).unwrap(), before);
+    }
+}
+
+#[test]
 fn remote_access_shortcut_opens_settings_in_both_sidebar_styles() {
     use crate::settings::SectionId;
 

@@ -24,6 +24,7 @@ pub(crate) mod selection;
 mod session_card;
 mod subagents;
 pub(crate) mod tasks;
+mod title;
 mod toolbar;
 pub(crate) use navigation::step_in_order;
 use row_focus::Kind as FocusRow;
@@ -464,6 +465,7 @@ pub(crate) struct SidebarState {
     pending_scroll_active: Cell<bool>,
     reveal: reveal::Reveal,
     dust: dust::Dust,
+    title_changes: HashMap<usize, title::Change>,
     row_focus: row_focus::RowFocus,
     toolbar_fold_count: Cell<Option<usize>>,
     hierarchy: RefCell<children::SessionHierarchy>,
@@ -531,6 +533,7 @@ impl Default for SidebarState {
             pending_scroll_active: Cell::new(false),
             reveal: Default::default(),
             dust: Default::default(),
+            title_changes: Default::default(),
             row_focus: Default::default(),
             toolbar_fold_count: Cell::new(None),
             hierarchy: RefCell::new(children::SessionHierarchy::default()),
@@ -3637,11 +3640,9 @@ impl Workbench {
                                     .child(div().min_w_0().truncate().child(title))
                                     .into_any_element()
                             } else {
-                                div()
+                                self.sidebar
+                                    .session_title(index, title, cx)
                                     .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .child(title)
                                     .into_any_element()
                             }),
                     )

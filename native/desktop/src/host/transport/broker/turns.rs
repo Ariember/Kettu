@@ -137,6 +137,34 @@ impl Active {
             && resume.rows[&self.id.to_string()]["epoch"] == self.epoch
     }
 
+    fn publish_start(
+        &mut self,
+        entries: Vec<Value>,
+        resume: &Resume,
+        responses: &Sender<Event>,
+    ) -> ResultOf<()> {
+        self.publish(entries, true, resume, responses)?;
+        // A sidebar row outlives its transcript subscription. Send the committed
+        // title under the catalog handle even if the user has already left.
+        if let Some(title) = self.writer.derived_title()
+            && let Some((session, handle)) =
+                resume.sessions.iter().find(|(id, _)| *id == self.session)
+        {
+            emit(
+                responses,
+                Response {
+                    v: VERSION,
+                    update: Update::SessionTitle {
+                        session: session.clone(),
+                        handle: handle.clone(),
+                        title: title.to_owned(),
+                    },
+                },
+            )?;
+        }
+        Ok(())
+    }
+
     fn publish(
         &mut self,
         entries: Vec<Value>,
@@ -348,7 +376,7 @@ impl Turns {
             builtin,
             job,
         };
-        if let Err(error) = active.publish(changed, true, resume, responses) {
+        if let Err(error) = active.publish_start(changed, resume, responses) {
             active
                 .writer
                 .finish(Err(error), now_ms() as u64)

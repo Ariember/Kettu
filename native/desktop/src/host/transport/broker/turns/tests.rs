@@ -193,6 +193,93 @@ fn installed_codex_streams_rebinds_cancels_and_resumes() {
 }
 
 #[test]
+fn first_prompt_publishes_the_saved_title_without_a_thread_subscription() {
+    let root = tempfile::tempdir().unwrap();
+    let repo = root.path().join("isolated");
+    fixture(root.path(), &repo);
+    let path = resolve_profile(Some(root.path()), false).unwrap();
+    let _lock = ProfileLock::acquire(&path).unwrap();
+    let mut resume = Resume::new(Some(&catalog::catalog(&path).unwrap()));
+    let mut turns = Turns::default();
+    let (responses, events) = async_channel::unbounded();
+    for initial in [None, Some("Manual title")] {
+        let reply = resume
+            .archives
+            .sessions_with_state(
+                &path,
+                &json!({"action":"createLocal","agentId":"codex","options":{},
+                        "projectPath": repo, "title": initial}),
+                &resume.projects,
+                &resume.sessions,
+                None,
+                now_ms() as u64,
+            )
+            .unwrap();
+        resume.update_directory("sessions", &reply).unwrap();
+        let key = reply["session"]["id"].as_str().unwrap();
+        let writer = Writer::open(&path, key).unwrap();
+        let plan = PlannedTurn {
+            turn: Turn {
+                text: "> Quoted context\nFix the sidebar".into(),
+                cwd: repo.clone(),
+                agent: "codex".into(),
+                program: std::env::current_exe().unwrap(),
+                args: vec![],
+                environment: Default::default(),
+                provider: None,
+                resume: None,
+                model: None,
+                mode: None,
+                effort: None,
+                files: vec![],
+                images: vec![],
+                mcp_servers: vec![],
+            },
+            routes: Default::default(),
+            skill_context: None,
+            submission: None,
+            media: Default::default(),
+            builtin: None,
+            job: None,
+        };
+        // Hold the turn at worktree setup, before a driver or final summary can run.
+        turns
+            .start(
+                writer,
+                plan,
+                1,
+                1,
+                key,
+                0,
+                false,
+                Some("setup".into()),
+                &resume,
+                &responses,
+            )
+            .unwrap();
+        if initial.is_none() {
+            let Update::SessionTitle {
+                session,
+                handle,
+                title,
+            } = events.try_recv().unwrap().unwrap().update
+            else {
+                panic!("expected a session title");
+            };
+            assert_eq!(session, key);
+            assert_eq!(handle, reply["session"]["handle"]);
+            assert_eq!(title, "Fix the sidebar");
+            assert_eq!(
+                catalog::catalog(&path).unwrap()["sessions"][0]["title"],
+                title
+            );
+        }
+        assert!(events.is_empty());
+        turns.shutdown().unwrap();
+    }
+}
+
+#[test]
 fn a_partial_job_response_is_never_a_successful_report() {
     let mut progress = jobs::Progress::default();
     progress.record(&runtime::Event::Text("x".repeat(4 * 1024 * 1024)));
