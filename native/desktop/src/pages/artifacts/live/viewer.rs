@@ -609,6 +609,14 @@ impl Workbench {
             }
             match &frame.status {
                 FrameStatus::Error(code) => {
+                    let id = "artifact-retry-frame";
+                    let retry =
+                        action_btn(id, Some("RefreshIcon"), t.tr("Retry", "重试"), false, t)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if !this.artifact_navigation_blocked(cx) {
+                                    this.retry_inline_artifact_frame(cx);
+                                }
+                            }));
                     pane = pane.child(
                         notice_banner(
                             "Alert02Icon",
@@ -616,21 +624,7 @@ impl Workbench {
                             artifact_error_label(code, t),
                             true,
                             t,
-                            Some(
-                                action_btn(
-                                    "artifact-retry-frame",
-                                    Some("RefreshIcon"),
-                                    t.tr("Retry", "重试"),
-                                    false,
-                                    t,
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if !this.artifact_navigation_blocked(cx) {
-                                        this.retry_inline_artifact_frame(cx);
-                                    }
-                                }))
-                                .into_any_element(),
-                            ),
+                            Some(ui::test_target(div(), id).child(retry).into_any_element()),
                         )
                         .flex_none(),
                     );

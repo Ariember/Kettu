@@ -1966,6 +1966,40 @@ mod tests {
 
     #[test]
     #[ignore = "requires Windows WebView2"]
+    fn hidden_webview2_rust_artifact_reaches_live() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("profile");
+        let file = dir.path().join("metrics.csv");
+        std::fs::write(&file, "Name,Score\nAlice,95\n").unwrap();
+        let request = |data| {
+            kettu_host_core::desktop::artifacts::service(&profile, &data, None, &[], &[]).unwrap()
+        };
+        let imported = request(json!({"action":"import", "path":file}));
+        assert_eq!(imported["status"], "imported");
+        let read = request(json!({"action":"read","id":imported["id"],"markSeen":true}));
+        let detail: crate::artifacts_live::ArtifactDetail =
+            serde_json::from_value(read["detail"].clone()).unwrap();
+        assert_eq!(detail.summary.id, imported["id"]);
+        let frame = request(json!({
+            "action":"openFrame", "id":detail.summary.id, "version":detail.version, "inline":true,
+            "theme":"light", "locale":"en"
+        }));
+        assert_eq!(frame["kind"], "sheet");
+        let document = frame["document"].as_str().unwrap();
+        assert!(document.contains("Alice"));
+        let (_window, events) = open(
+            "Artifact test".into(),
+            document.to_owned(),
+            frame["bridgeToken"].as_str().unwrap().to_owned(),
+            false,
+            Some(Surface::default()),
+        )
+        .unwrap();
+        assert_eq!(receive(&events), ArtifactFrameEvent::Live);
+    }
+
+    #[test]
+    #[ignore = "requires Windows WebView2"]
     fn hidden_webview2_inline_artifact_large_page_and_modes() {
         let token = "1".repeat(protocol::BRIDGE_TOKEN_LEN);
         let doc = format!(

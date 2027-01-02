@@ -728,10 +728,15 @@ pub(crate) fn handle_open_frame(
         dark,
         legacy_page,
     )?;
-    let inner_csp = format!(
-        "<meta http-equiv=\"Content-Security-Policy\" content=\"{INNER_FRAME_CSP}\"><meta http-equiv=\"x-dns-prefetch-control\" content=\"off\">"
+    // An iframe can dispatch load even when navigation failed. Wait for the
+    // sandboxed document itself and keep the host token in the parent.
+    let inner_head = format!(
+        r#"<meta http-equiv="Content-Security-Policy" content="{INNER_FRAME_CSP}"><meta http-equiv="x-dns-prefetch-control" content="off">
+<script>document.addEventListener('DOMContentLoaded', () => {{
+  parent.postMessage({{t: 'kettu-artifact-ready'}}, '*');
+}}, {{once: true}});</script>"#
     );
-    let inner_doc = inject_after_doctype(&neutralize_srcdoc(&inner_raw), &inner_csp);
+    let inner_doc = inject_after_doctype(&neutralize_srcdoc(&inner_raw), &inner_head);
 
     let strict = db::is_strict_artifact(conn, &head.artifact.id, head.artifact.head)?;
     let frame_id = random_hex(16)?;
@@ -779,7 +784,17 @@ pub(crate) fn handle_open_frame(
     let cfg_json = safe_inline_json(&cfg)?;
 
     let shell_script = format!(
-        "(function(){{var CFG={cfg_json};var frame=document.getElementById('kaf-frame');if(frame){{frame.srcdoc=CFG.innerDoc;}}if(window.chrome&&window.chrome.webview){{window.chrome.webview.postMessage(JSON.stringify({{token:CFG.bridgeToken,t:'ready',frameId:CFG.frameId}}));}}}})();"
+        r#"(function(){{
+  const CFG = {cfg_json};
+  const frame = document.getElementById('kaf-frame');
+  window.addEventListener('message', function ready(event) {{
+    if (event.source !== frame.contentWindow || event.origin !== 'null' ||
+        event.data?.t !== 'kettu-artifact-ready') return;
+    window.removeEventListener('message', ready);
+    window.chrome.webview.postMessage(JSON.stringify({{token: CFG.bridgeToken, data: {{t: 'live'}}}}));
+  }});
+  frame.srcdoc = CFG.innerDoc;
+}})();"#
     );
 
     let css_vars = theme_css_vars(dark);

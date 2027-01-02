@@ -275,6 +275,40 @@ fn card_opens_inline_and_switcher_returns_to_gallery() {
 
 #[cfg(windows)]
 #[test]
+fn failed_inline_preview_stays_readable_and_retries_the_selected_version() {
+    for (zh, dark, width, height) in [(false, false, 1380., 860.), (true, true, 680., 640.)] {
+        let (mut h, rx) = open(zh, dark, width, height);
+        h.update(|app, _, cx| app.reload_live_artifact_frame(cx));
+        let (id, token, request) = command(&rx, "openFrame");
+        receive(&mut h, id, token, Err("request_failed".into()));
+        h.draw();
+        h.read(|app, _| {
+            let state = &app.live_artifacts;
+            assert!(!state.is_detail_loading());
+            assert_eq!(state.detail.as_ref().unwrap().summary.id, FIRST);
+            assert_eq!(
+                state.frame.status,
+                FrameStatus::Error("request_failed".into())
+            );
+            assert!(state.frame.inline_surface().is_none());
+        });
+        click(&mut h, "artifact-retry-frame");
+        assert!(bounds("artifact-retry-frame").is_err());
+        let (row, next, retry) = command(&rx, "openFrame");
+        assert_eq!(row, id);
+        assert_ne!(next, token);
+        assert_eq!(retry, request);
+        assert_eq!(retry["version"], 1);
+        assert_eq!(retry["id"], FIRST);
+        assert_eq!(
+            h.read(|app, _| app.live_artifacts.frame.status.clone()),
+            FrameStatus::Opening
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
 fn static_html_script_offer_does_not_open_a_webview_until_requested() {
     use std::time::{Duration, Instant};
 
