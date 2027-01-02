@@ -2,6 +2,7 @@
 //! infer counts from percentages or show another model's quota on the tray.
 
 use std::{
+    borrow::Cow,
     cell::Cell,
     cmp::Reverse,
     f32::consts::{FRAC_PI_2, TAU},
@@ -20,7 +21,9 @@ use crate::{
         UsageCost, UsagePlan,
     },
     settings::TokenUnit,
+    sidebar::plan_ring::{limits_for_model, to_session_plan_limits},
     ui::{Theme, col, icon, motion::Tween, row, test_target},
+    usage_live::PlanCard,
 };
 use gpui::{
     Anchor, Context, Div, FontWeight, Hsla, LineCap, MouseButton, MouseDownEvent, PathBuilder,
@@ -123,28 +126,70 @@ impl ContextMeter {
     }
 }
 
+// Local native sessions receive plan updates separately from their thread frames.
+pub(super) fn plan_for_session<'a>(
+    session: &'a Session,
+    local_cards: Option<&[PlanCard]>,
+) -> Option<Cow<'a, UsagePlan>> {
+    if let Some(plan) = &session.host_info.plan {
+        return Some(Cow::Borrowed(plan));
+    }
+    let cards = local_cards?;
+    let agent = session.live.agent_id.as_str();
+    let model = session.active_model_name();
+    let route = session.host_info.model.as_deref().or(model);
+    if session.is_draft()
+        || agent.is_empty()
+        || route.is_some_and(|m| m.starts_with("kettu-provider:"))
+    {
+        return None;
+    }
+    let provider = route.and_then(|m| m.split_once('/')).map(|(id, _)| id);
+    let card = cards.iter().find(|card| {
+        card.agent_id == agent
+            && (card.card_key() == agent
+                || card
+                    .card_key()
+                    .split_once(':')
+                    .is_some_and(|(id, source)| id == agent && Some(source) == provider))
+    })?;
+    let holding = limits_for_model(&card.limits, model);
+    if holding.is_empty() {
+        return None;
+    }
+    Some(Cow::Owned(UsagePlan {
+        label: card.tier.clone(),
+        limits: to_session_plan_limits(card, |limit| {
+            holding.iter().any(|m| std::ptr::eq(*m, limit))
+        }),
+    }))
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Tray<'a> {
     session: &'a Session,
     context: Option<ContextMeter>,
+    plan: Option<&'a UsagePlan>,
     quota: Option<&'a PlanLimit>,
     now: i64,
 }
 
 impl<'a> Tray<'a> {
-    pub(super) fn for_session(session: &'a Session, indicators: [bool; 5]) -> Option<Self> {
+    pub(super) fn for_session(
+        session: &'a Session,
+        indicators: [bool; 5],
+        plan: Option<&'a UsagePlan>,
+    ) -> Option<Self> {
         let now = (OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64;
         let context = ContextMeter::for_session(session, indicators[0]);
-        let quota = session
-            .host_info
-            .plan
-            .as_ref()
+        let quota = plan
             .filter(|_| indicators[1] || indicators[2])
             .and_then(|plan| active_quota(&plan.limits, now))
             .filter(|limit| limit.used_percent.is_some());
         (context.is_some() || quota.is_some()).then_some(Self {
             session,
             context,
+            plan,
             quota,
             now,
         })
@@ -1014,7 +1059,7 @@ impl Workbench {
                     })),
             );
         }
-        if let Some(plan) = info.plan.as_ref().filter(|p| !p.limits.is_empty()) {
+        if let Some(plan) = tray.plan.filter(|p| !p.limits.is_empty()) {
             body = body.child(self.plan_section(plan, tray.now, pop_width, cx));
         }
         self.render_popup_surface(
@@ -2159,6 +2204,68 @@ mod tests {
     }
 
     #[test]
+    fn tray_and_popover_follow_the_local_sessions_account_model_and_refreshes() {
+        let mut session = Session::new(String::new(), "Chat", "CodexMark", vec![]);
+        session.live.bind_test_hierarchy("chat", None, false);
+        session.live.agent_id = "codex~work".into();
+        session.host_info.model = Some("gpt-5".into());
+        session.context_percent = Some(37);
+        let mut cards: Vec<PlanCard> = serde_json::from_value(serde_json::json!([
+            {"agentId":"codex","harnessId":"codex","name":"Personal","limits":[
+                {"window":"seven_day","label":"Weekly","state":"ok","usedPercent":80}
+            ]},
+            {"agentId":"codex~work","harnessId":"codex","name":"Work","tier":"Pro","limits":[
+                {"window":"seven_day","label":"Weekly","state":"ok","usedPercent":22},
+                {"window":"five_hour","label":"5-hour","state":"ok","usedPercent":98,"resetsAt":0},
+                {"window":"claude","label":"Claude","state":"ok","usedPercent":99,"models":["Claude"]}
+            ]}
+        ])).unwrap();
+        for used in [22, 42] {
+            cards[1].limits[0].used_percent = Some(used as f64);
+            let plan = plan_for_session(&session, Some(&cards));
+            let tray = Tray::for_session(&session, [true; 5], plan.as_deref()).unwrap();
+            assert_eq!(tray.context.unwrap().percent, 37);
+            assert_eq!(shown_percent(tray.quota.unwrap(), false), Some(used));
+            let popover = tray.plan.unwrap();
+            assert_eq!(popover.label.as_deref(), Some("Pro"));
+            assert!(!popover.limits[2].holding);
+        }
+        assert!(plan_for_session(&session, None).is_none());
+        assert!(plan_for_session(&session, Some(&cards[..1])).is_none());
+        cards[1].limits.drain(..2);
+        assert!(plan_for_session(&session, Some(&cards)).is_none());
+        session.host_info.plan = Some(UsagePlan {
+            label: Some("Session".into()),
+            limits: vec![limit("five_hour", 55.)],
+        });
+        assert_eq!(
+            plan_for_session(&session, None).unwrap().label.as_deref(),
+            Some("Session")
+        );
+    }
+
+    #[test]
+    fn tray_never_substitutes_a_different_providers_plan() {
+        let mut session = Session::new(String::new(), "Chat", "CodexMark", vec![]);
+        session.live.bind_test_hierarchy("chat", None, false);
+        session.live.agent_id = "opencode".into();
+        let cards: Vec<PlanCard> = serde_json::from_value(serde_json::json!([
+            {"id":"opencode:openai","agentId":"opencode","harnessId":"opencode","name":"OpenAI",
+             "limits":[{"window":"seven_day","label":"Weekly","state":"ok","usedPercent":25}]},
+            {"id":"codex","agentId":"codex","harnessId":"codex","name":"Codex",
+             "limits":[{"window":"seven_day","label":"Weekly","state":"ok","usedPercent":35}]}
+        ]))
+        .unwrap();
+        session.host_info.model = Some("openai/gpt-5".into());
+        assert!(plan_for_session(&session, Some(&cards)).is_some());
+        session.host_info.model = Some("other/gpt-5".into());
+        assert!(plan_for_session(&session, Some(&cards)).is_none());
+        session.live.agent_id = "codex".into();
+        session.host_info.model = Some("kettu-provider:relay/gpt-5".into());
+        assert!(plan_for_session(&session, Some(&cards)).is_none());
+    }
+
+    #[test]
     fn tray_respects_indicators_and_uses_only_the_active_models_unexpired_windows() {
         let mut session =
             Session::new(String::new(), "Context", crate::session::FAKE_AGENT, vec![]);
@@ -2172,7 +2279,7 @@ mod tests {
             ..limit("monthly", 99.)
         });
         session.host_info.plan = Some(plan);
-        assert!(Tray::for_session(&session, [true; 5]).is_none());
+        assert!(Tray::for_session(&session, [true; 5], session.host_info.plan.as_ref()).is_none());
         session
             .host_info
             .plan
@@ -2180,9 +2287,10 @@ mod tests {
             .unwrap()
             .limits
             .push(limit("seven_day", 32.));
-        assert!(Tray::for_session(&session, [false; 5]).is_none());
-        assert!(Tray::for_session(&session, [true, false, false, false, false]).is_none());
-        let tray = Tray::for_session(&session, [true; 5]).unwrap();
+        let plan = session.host_info.plan.as_ref();
+        assert!(Tray::for_session(&session, [false; 5], plan).is_none());
+        assert!(Tray::for_session(&session, [true, false, false, false, false], plan).is_none());
+        let tray = Tray::for_session(&session, [true; 5], plan).unwrap();
         assert!(tray.context.is_none());
         let quota = tray.quota.unwrap();
         assert_eq!(shown_percent(quota, false), Some(32));

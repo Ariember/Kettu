@@ -391,13 +391,17 @@ impl Workbench {
         };
 
         stack = stack.child(usage_toolbar);
-        if self.live_usage.error.is_some() {
+        if let Some(code) = self.live_usage.error.as_deref() {
             stack = stack.child(self.render_live_notice_card(
                 t.tr("The usage could not be read", "无法读取用量"),
-                t.tr(
-                    "The figures below are the last ones read.",
-                    "下面是上次读取到的数据。",
-                ),
+                if code == "log_read_failed" {
+                    usage_error_label(code, t)
+                } else {
+                    t.tr(
+                        "The figures below are the last ones read.",
+                        "下面是上次读取到的数据。",
+                    )
+                },
                 Some(("live-usage-retry-kept", t.tr("Retry", "重试"), false)),
                 cx,
             ));
@@ -485,7 +489,7 @@ impl Workbench {
                             if reconnect {
                                 this.retry_live(this.active, window, cx);
                             } else {
-                                this.request_live_usage(false, cx);
+                                this.request_live_usage(this.settings.usage_local_scan, cx);
                             }
                         },
                     )),
@@ -1480,6 +1484,13 @@ impl Workbench {
                 meta_parts.push(format!("read {ago}"));
             }
         }
+        let refresh_failed = self.live_usage.limits_failed || self.live_usage.external_failed;
+        if refresh_failed {
+            meta_parts.push(
+                t.tr("Some quotas could not be refreshed", "部分额度未能刷新")
+                    .into(),
+            );
+        }
         let count_note: SharedString = meta_parts.join(" · ").into();
 
         let paced = view == LimitView::Used
@@ -1574,7 +1585,11 @@ impl Workbench {
                         el.child(
                             div()
                                 .text_size(px(11.5))
-                                .text_color(t.c("text-tertiary"))
+                                .text_color(t.c(if refresh_failed {
+                                    "warning"
+                                } else {
+                                    "text-tertiary"
+                                }))
                                 .child(count_note),
                         )
                     })

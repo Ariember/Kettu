@@ -175,6 +175,40 @@ pub(super) fn fixture(parent: &Path, repo: &Path) {
 }
 
 #[test]
+fn usage_refresh_uses_the_registered_desktop_binary() {
+    let parent = tempfile::tempdir().unwrap();
+    let profile = resolve_profile(Some(parent.path()), false).unwrap();
+    let lock = ProfileLock::acquire(&profile).unwrap();
+    // A deliberately invalid executable proves the probe reached the configured
+    // binary, without starting an installed CLI or using any account.
+    let binary = parent.path().join("codex.exe");
+    fs::write(&binary, b"not executable").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    fs::write(
+        profile.join("settings.json"),
+        json!({"version":1, "agentBinaries":{"codex":binary},
+            "agentOverrides":{"antigravity":{"enabled":false}}})
+        .to_string(),
+    )
+    .unwrap();
+    lock.release().unwrap();
+    let connection = cold(parent.path());
+    let result = ask(
+        &connection,
+        "usage",
+        3,
+        json!({"action":"limits","refresh":true,"agentId":"codex"}),
+        false,
+    );
+    finish(connection);
+    assert_eq!(result, Err("request_failed".into()));
+}
+
+#[test]
 fn terminal_input_completes_while_usage_refresh_waits_for_http() {
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;

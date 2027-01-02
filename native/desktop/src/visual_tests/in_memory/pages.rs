@@ -265,6 +265,80 @@ fn bot_overview_opens_a_webhook_directly_and_work_skips_channel_loading() {
 }
 
 #[test]
+fn native_usage_reloads_after_turns_and_shows_the_local_plan_in_chat() {
+    use crate::usage_live::fixture::sample_snapshot_json;
+    use serde_json::json;
+
+    for (zh, dark, width, height) in CASES {
+        let mut h = Harness::new(zh, dark, width, height, vec![]);
+        let _requests = super::composer::connect_session_fixture(&mut h);
+        h.update(|app, window, cx| {
+            app.fixture_native_host(window, cx);
+            app.settings.usage_local_scan = true;
+            app.settings.usage_composer_pills = [true; 5];
+            app.sessions[0].live.agent_id = "codex".into();
+            app.sessions[0].context_percent = Some(37);
+            app.navigate(Page::Usage, window, cx);
+        });
+        h.draw();
+        let mut data = sample_snapshot_json();
+        data["limits"][0]["limits"][0]["resetsAt"] = json!(null);
+        h.update(|app, window, cx| {
+            let saved = app.live_usage.in_flight.as_ref().unwrap();
+            assert!(!saved.sync);
+            app.receive_usage(saved.id, saved.token, Ok(data.clone()), window, cx);
+            let request = app.live_usage.in_flight.as_ref().unwrap();
+            assert!(request.sync);
+            app.receive_usage(
+                request.id,
+                request.token,
+                Err("request_failed".into()),
+                window,
+                cx,
+            );
+            assert!(app.live_usage.error.is_some());
+            assert!(app.live_usage.snapshot.is_some());
+            assert!(!app.live_usage.is_loading());
+            app.receive_usage(
+                0,
+                0,
+                Ok(json!({"event":"changed","agentId":"codex"})),
+                window,
+                cx,
+            );
+            let request = app.live_usage.in_flight.as_ref().unwrap();
+            assert!(request.sync);
+            let (load_id, load_token) = (request.id, request.token);
+            let (token, id) = app.live_usage.limits_in_flight.unwrap();
+            let old = data.clone();
+            data["limits"][0]["limits"][0]["usedPercent"] = json!(49.);
+            app.receive_usage(id, token, Ok(data.clone()), window, cx);
+            app.receive_usage(load_id, load_token, Ok(old), window, cx);
+            assert_eq!(
+                app.live_usage.plan_cards()[0].limits[0].used_percent,
+                Some(49.)
+            );
+        });
+        h.draw();
+        let tile = bounds("live-usg-tile-quota").unwrap();
+        h.window.simulate_click(tile.center(), MouseButton::Left);
+        h.draw();
+        h.update(|app, window, cx| {
+            let (token, id) = app.live_usage.limits_in_flight.unwrap();
+            app.receive_usage(id, token, Err("request_failed".into()), window, cx);
+            assert!(app.live_usage.limits_failed);
+            assert!(!app.live_usage.is_loading());
+            app.navigate(Page::Chat, window, cx);
+        });
+        h.draw();
+        let tray = bounds("composer-context").unwrap();
+        h.window.simulate_click(tray.center(), MouseButton::Left);
+        h.draw();
+        assert!(bounds("composer-plan-used").is_ok());
+    }
+}
+
+#[test]
 fn usage_all_time_includes_older_requests_with_unknown_usage() {
     use crate::{
         host::Host,

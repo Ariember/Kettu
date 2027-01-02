@@ -332,6 +332,7 @@ fn refresh_limits_with(
         agent_id.map_or_else(|| reg.keys().cloned().collect(), |t| vec![t.into()]);
     ids.sort();
     let mut targets = Vec::new();
+    let mut refresh_failed = false;
     for id in ids {
         let Some(harness) = reg.get(&id) else {
             if agent_id.is_some() {
@@ -390,7 +391,12 @@ fn refresh_limits_with(
                         }
                         continue;
                     }
-                    Err("agent_unavailable") if agent_id.is_none() => continue,
+                    Err("agent_unavailable") if agent_id.is_none() => {
+                        // An optional CLI need not be installed, but an old reading
+                        // for an unavailable CLI must not look freshly confirmed.
+                        refresh_failed |= meta.limits().iter().any(|card| card.id == id);
+                        continue;
+                    }
                     Err(err) => return Err(err),
                 }
             } else {
@@ -479,12 +485,12 @@ fn refresh_limits_with(
                 entry.updated_at = entry.updated_at.max(now.max(0) as u64);
             }
             CliProbeResult::TransientFailure if agent_id.is_some() => return Err("request_failed"),
-            CliProbeResult::TransientFailure => {}
+            CliProbeResult::TransientFailure => refresh_failed = true,
         }
     }
     let (limits, external_quotas) = cached_reconciled_quotas(profile, &meta);
     Ok(Refresh {
-        response: json!({ "action": "limits", "limits": limits, "externalQuotas": external_quotas, "quotaPrefs": read_quota_prefs(profile), "agentNames": meta.agent_names() }),
+        response: json!({ "action": "limits", "limits": limits, "externalQuotas": external_quotas, "quotaPrefs": read_quota_prefs(profile), "agentNames": meta.agent_names(), "refreshFailed": refresh_failed }),
         readings,
     })
 }
@@ -2931,6 +2937,18 @@ mod tests {
         .expect("cached");
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert_eq!(cached["limits"][0]["id"], "codex");
+        let failed = refresh_limits_with(
+            profile.path(),
+            &settings,
+            None,
+            now + 6_000,
+            &cipher,
+            Some(&|_, _, _| CliProbeResult::TransientFailure),
+        )
+        .unwrap();
+        assert_eq!(failed.response["refreshFailed"], true);
+        assert_eq!(failed.response["limits"], cached["limits"]);
+        assert!(failed.readings.is_empty());
     }
 
     #[test]

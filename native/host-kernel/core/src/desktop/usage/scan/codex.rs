@@ -795,9 +795,18 @@ struct RolloutWork {
     tail: Option<u32>,
 }
 
+// Keep the same cursor when Codex compresses or archives a rollout.
+fn rollout_cursor_id(agent_id: &str, name: &str) -> String {
+    if agent_id == "codex" {
+        name.to_owned()
+    } else {
+        format!("{agent_id}:{name}")
+    }
+}
+
 fn finalize_rollout(
     mut work: RolloutWork,
-    path: &str,
+    name: &str,
 ) -> Option<(Vec<UsageRowInput>, FileCursorInput)> {
     let session_id = work
         .state
@@ -877,7 +886,7 @@ fn finalize_rollout(
     };
     let state_json = serde_json::to_string(&work.state).ok()?;
     let cursor = FileCursorInput {
-        id: path.to_owned(),
+        id: rollout_cursor_id(&work.agent_id, name),
         agent_id: work.agent_id,
         size: work.size,
         mtime_ns: work.mtime_ns,
@@ -1086,7 +1095,7 @@ fn scan_rollout_once(
         });
     }
 
-    match finalize_rollout(work, &file.path) {
+    match finalize_rollout(work, &file.name) {
         Some((rows, next_cursor)) => Ok(RolloutOutcome::Done(rows, next_cursor)),
         None => Ok(RolloutOutcome::Defer),
     }
@@ -1286,12 +1295,14 @@ pub(super) fn scan_codex(
 
     for &idx in &picked_indices {
         let file = &files[idx];
-        let stored = store.cursor(&file.path)?;
-        let cursor = stored.filter(|c| c.agent_id == agent_id);
-        if cursor
-            .as_ref()
-            .is_some_and(|c| c.unchanged(file.size, file.mtime_ns))
-        {
+        let cursor = match store.cursor(&rollout_cursor_id(agent_id, &file.name))? {
+            Some(c) if c.agent_id == agent_id => Some(c),
+            // Early native builds stored absolute paths. Resume those once, then write by name.
+            _ => store.cursor(&file.path)?.filter(|c| c.agent_id == agent_id),
+        };
+        if cursor.as_ref().is_some_and(|c| {
+            c.unchanged(file.size, file.mtime_ns) && restore_state(c.state.as_deref()).is_some()
+        }) {
             continue;
         }
 
@@ -1376,7 +1387,7 @@ pub(super) fn scan_codex(
                     && replay.open
                 {
                     match_replay(&mut work.tokens, &sigs, replay);
-                    finalize_rollout(work, &file.path)
+                    finalize_rollout(work, &file.name)
                 } else {
                     None
                 }

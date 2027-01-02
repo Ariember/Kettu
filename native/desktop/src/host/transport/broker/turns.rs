@@ -833,6 +833,9 @@ impl Local {
         active.finish_steer(path, resume, responses, false)?;
         let changed_controls = active.writer.has_pending_controls();
         active.finish(outcome, resume, responses)?;
+        if let Some(record) = active.writer.take_usage_record() {
+            self.record_usage(path, record, responses)?;
+        }
         self.insights
             .notify_stale(&active.session, true, true, responses)?;
         // Completion may immediately start the next turn on this binding.

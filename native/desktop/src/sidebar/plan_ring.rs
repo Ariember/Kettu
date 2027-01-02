@@ -1213,8 +1213,10 @@ fn ring_aria_label(
     }
 }
 
-fn to_session_plan_limits(card: &PlanCard, holding: &HashSet<String>) -> Vec<SessionPlanLimit> {
-    let any_holding = !holding.is_empty();
+pub(crate) fn to_session_plan_limits(
+    card: &PlanCard,
+    holding: impl Fn(&PlanLimit) -> bool,
+) -> Vec<SessionPlanLimit> {
     card.limits
         .iter()
         .map(|lim| {
@@ -1243,7 +1245,7 @@ fn to_session_plan_limits(card: &PlanCard, holding: &HashSet<String>) -> Vec<Ses
                 count: lim.count,
                 scope,
                 provider: None,
-                holding: !any_holding || holding.contains(&lim.window),
+                holding: holding(lim),
             }
         })
         .collect()
@@ -1709,7 +1711,9 @@ impl Workbench {
         let card = &resolved.card;
         let mark = crate::host::live::mark(&card.harness_id);
         let has_limits = !card.limits.is_empty();
-        let session_limits = to_session_plan_limits(card, &resolved.holding_windows);
+        let session_limits = to_session_plan_limits(card, |limit| {
+            resolved.holding_windows.is_empty() || resolved.holding_windows.contains(&limit.window)
+        });
 
         let header = row()
             .w_full()

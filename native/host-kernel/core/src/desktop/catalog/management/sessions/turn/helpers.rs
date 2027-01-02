@@ -628,6 +628,7 @@ pub(super) struct SessionUsageState {
 }
 
 pub(super) struct StepUsageDelta {
+    total: u64,
     pub(super) input: u64,
     pub(super) output: u64,
     pub(super) reasoning: u64,
@@ -647,19 +648,9 @@ impl StepUsageDelta {
     }
 }
 
-#[derive(Default)]
-pub(super) struct TurnModelUsageState {
-    input: u64,
-    output: u64,
-    reasoning: u64,
-    cache_read: u64,
-    cache_write: u64,
-    cost_usd: Option<f64>,
-    missing_cost: bool,
-}
-
 impl TurnModelUsageState {
     pub(super) fn add(&mut self, delta: StepUsageDelta) {
+        self.total = self.total.saturating_add(delta.total);
         self.input = self.input.saturating_add(delta.input);
         self.output = self.output.saturating_add(delta.output);
         self.reasoning = self.reasoning.saturating_add(delta.reasoning);
@@ -769,6 +760,7 @@ impl SessionUsageState {
     ) -> Option<StepUsageDelta> {
         let mut changed = false;
         let mut delta = StepUsageDelta {
+            total: 0,
             input: 0,
             output: 0,
             reasoning: 0,
@@ -830,6 +822,7 @@ impl SessionUsageState {
                 .and_then(Value::as_object)
                 .and_then(TokenTotalsState::from_object)
             {
+                delta.total = last.total;
                 delta.input = last.input;
                 delta.output = last.output;
                 delta.reasoning = last.thought;
@@ -851,6 +844,7 @@ impl SessionUsageState {
                     self.used = ctx;
                 }
             }
+            delta.total = step.total;
             delta.input = step.input;
             delta.output = step.output;
             delta.reasoning = step.thought;

@@ -162,7 +162,8 @@ impl Local {
             .try_send(UsageJob {
                 id,
                 token,
-                raw: self.raw.clone(),
+                // The CLI probe needs the same enabled agents and binary overrides as a turn.
+                raw: self.registered_agents(),
                 data: data.clone(),
             })
             .map_err(|err| {

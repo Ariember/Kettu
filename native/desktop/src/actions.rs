@@ -274,6 +274,9 @@ impl Workbench {
             self.close_bot_channels(cx);
             self.clear_live_bot_shown(cx);
         }
+        if page == Page::Usage && self.page != Page::Usage && self.native_host() {
+            self.live_usage.dirty = true;
+        }
         self.page = page;
         self.live_workflows.visible = subpage == SubPage::Workflows;
         self.live_tasks.visible = subpage == SubPage::Tasks;

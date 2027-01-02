@@ -15,13 +15,14 @@ mod tests;
 
 use super::*;
 use crate::desktop::runtime::{Event, Outcome};
+use crate::desktop::usage::{TurnModelUsageState, UsageRecord};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use helpers::{
-    SessionUsageState, TurnModelUsageState, build_turn_usage, check_turn_state,
-    derive_fallback_title, extract_control_values, id_number, infer_tool_kind,
-    is_valid_interrupted, normalize_permission_options, normalize_tool_status,
-    parse_existing_usage, sanitize_id, sanitize_short_text, settle_entry_in_place,
-    sync_config_controls, truncate_utf8, validate_settings_agent_enabled, validate_stored_session,
+    SessionUsageState, build_turn_usage, check_turn_state, derive_fallback_title,
+    extract_control_values, id_number, infer_tool_kind, is_valid_interrupted,
+    normalize_permission_options, normalize_tool_status, parse_existing_usage, sanitize_id,
+    sanitize_short_text, settle_entry_in_place, sync_config_controls, truncate_utf8,
+    validate_settings_agent_enabled, validate_stored_session,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use sha2::{Digest, Sha256};
@@ -120,6 +121,7 @@ pub struct Writer {
     pub effort: Option<String>,
 
     profile: PathBuf,
+    project: String,
     session_id: String,
     conn: Option<Connection>,
     has_json_zstd: bool,
@@ -152,6 +154,7 @@ pub struct Writer {
     dirty_bytes: usize,
     session_usage: Option<SessionUsageState>,
     turn_usage_models: BTreeMap<String, TurnModelUsageState>,
+    usage_entry: Option<String>,
     waiting_for_user: bool,
     pending_options: HashMap<String, String>,
     user_entry: Option<TrackedEntry>,
@@ -525,6 +528,7 @@ impl Writer {
             mode,
             effort,
             profile: profile.to_path_buf(),
+            project: record.project_path.clone(),
             session_id: session_id.to_owned(),
             conn: None,
             has_json_zstd: false,
@@ -559,6 +563,7 @@ impl Writer {
             dirty_bytes: 0,
             session_usage,
             turn_usage_models: BTreeMap::new(),
+            usage_entry: None,
             waiting_for_user: false,
             pending_options: HashMap::new(),
             user_entry: None,
@@ -1189,6 +1194,22 @@ impl Writer {
         Ok(changed)
     }
 
+    /// Available only after both transcript and session index have committed.
+    pub fn take_usage_record(&mut self) -> Option<UsageRecord> {
+        if self.phase != TurnPhase::Finished {
+            return None;
+        }
+        Some(UsageRecord {
+            entry: self.usage_entry.take()?,
+            agent: self.agent.clone(),
+            project: std::mem::take(&mut self.project),
+            session: self.session_id.clone(),
+            acp_session: self.acp_session_id.clone(),
+            at: self.last_flush_at as i64,
+            models: std::mem::take(&mut self.turn_usage_models),
+        })
+    }
+
     fn alloc_entry_id(&mut self) -> String {
         loop {
             self.next_entry_num = self.next_entry_num.saturating_add(1);
@@ -1563,13 +1584,13 @@ impl Writer {
             if let Some(last_req) = step.last_request.take() {
                 self.stored_session["lastRequest"] = last_req;
             }
-            if let Some(model_name) = obj
-                .get("model")
-                .and_then(Value::as_str)
-                .and_then(sanitize_id)
-                .or(self.model.as_deref())
-                && step.has_tokens()
-            {
+            if step.has_tokens() {
+                let model_name = obj
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .and_then(sanitize_id)
+                    .or(self.model.as_deref())
+                    .unwrap_or_default();
                 let bucket = self
                     .turn_usage_models
                     .entry(model_name.to_owned())
@@ -1602,6 +1623,7 @@ impl Writer {
             entry["used"] = json!(used);
         }
         if let Some(usage) = build_turn_usage(&self.turn_usage_models) {
+            self.usage_entry = Some(id);
             entry["usage"] = usage;
         }
         entry

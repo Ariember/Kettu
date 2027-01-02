@@ -721,6 +721,147 @@ fn long_stream_flushes_only_new_bytes_at_a_fixed_clock() {
 }
 
 #[test]
+fn usage_record_counts_committed_deltas_once_per_turn_and_normalized_model() {
+    use crate::desktop::usage;
+
+    let h = TurnHarness::new();
+    h.write_sessions(json!([h.user_row("s1", "codex", "")]));
+    let now = crate::desktop::jobs::storage::now_ms() as u64;
+    let mut w = Writer::open(h.profile(), "s1").unwrap();
+    w.start("First", now).unwrap();
+    w.apply(&Event::Session("upstream".into()), now).unwrap();
+    for model in ["openai/gpt-5.4", "gpt-5.4", "gpt-5.4-mini"] {
+        w.apply(
+            &Event::Usage(json!({
+                "model":model, "tokens":{"input":9000,"output":3000},
+                "last":{"input":10,"cacheRead":5,"output":4,"thought":2}
+            })),
+            now,
+        )
+        .unwrap();
+    }
+    assert!(w.take_usage_record().is_none());
+    let entries = w.finish(Ok(Outcome::Completed), now).unwrap();
+    let record = w.take_usage_record().unwrap();
+    assert_eq!(record.agent(), "codex");
+    assert!(w.take_usage_record().is_none());
+    let file = h.profile().join("state/usage.db");
+    assert!(!file.exists());
+    record.write(h.profile()).unwrap();
+    record.write(h.profile()).unwrap();
+    let key = format!(
+        "ob:s1:{}:gpt-5.4",
+        entries.last().unwrap()["id"].as_str().unwrap()
+    );
+    let conn = Connection::open(&file).unwrap();
+    let recorded: (String, String, i64) = conn
+        .query_row(
+            "SELECT session_id, project, input FROM usage WHERE key = ?1 AND source = 'kettu'",
+            [key],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(recorded, ("upstream".to_owned(), h.project_str(), 20));
+    drop(conn);
+
+    let mut w = Writer::open(h.profile(), "s1").unwrap();
+    w.start("Second", now).unwrap();
+    w.apply(
+        &Event::Usage(json!({"model":"gpt-5.4","input":7,"output":1})),
+        now,
+    )
+    .unwrap();
+    w.finish(Ok(Outcome::Cancelled), now).unwrap();
+    w.take_usage_record().unwrap().write(h.profile()).unwrap();
+    let snap = usage::service(
+        h.profile(),
+        &json!({}),
+        &json!({"action":"load","scope":"kettu","range":"7"}),
+    )
+    .unwrap();
+    let summary = &snap["summary"];
+    assert_eq!(summary["sources"]["codex"], "kettu");
+    let day = &summary["days"][0];
+    assert_eq!(day["turns"], 2);
+    assert_eq!(day["input"], 37);
+    assert_eq!(day["output"], 13);
+    assert_eq!(day["reasoning"], 0);
+    assert_eq!(day["cacheRead"], 15);
+    let models = summary["models"].as_array().unwrap();
+    assert_eq!(models.len(), 2);
+    assert!(
+        models
+            .iter()
+            .any(|m| m["model"] == "gpt-5.4" && m["turns"] == 2)
+    );
+    assert!(
+        models
+            .iter()
+            .any(|m| m["model"] == "gpt-5.4-mini" && m["turns"] == 1)
+    );
+}
+
+#[test]
+fn usage_record_keeps_unnamed_models_and_only_adds_separate_qwen_reasoning() {
+    let h = TurnHarness::new();
+    let mut row = h.user_row("s1", "qwen", "");
+    row["config"] = json!({});
+    h.write_sessions(json!([row]));
+    let mut w = Writer::open(h.profile(), "s1").unwrap();
+    w.start("Run", 100).unwrap();
+    w.apply(
+        &Event::Usage(json!({"input":10,"output":4,"thought":2,"total":16})),
+        101,
+    )
+    .unwrap();
+    w.apply(
+        &Event::Usage(json!({"model":"other","input":10,"output":6,"thought":2,"total":16})),
+        102,
+    )
+    .unwrap();
+    w.finish(Ok(Outcome::Completed), 103).unwrap();
+    w.take_usage_record().unwrap().write(h.profile()).unwrap();
+    let conn = Connection::open(h.profile().join("state/usage.db")).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT model, reasoning FROM usage ORDER BY model")
+        .unwrap();
+    let values = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(values, [("".into(), Some(2)), ("other".into(), None)]);
+}
+
+#[test]
+fn usage_record_preserves_transcript_when_the_statistics_store_fails() {
+    let h = TurnHarness::new();
+    h.write_sessions(json!([h.user_row("s1", "codex", "")]));
+    let mut w = Writer::open(h.profile(), "s1").unwrap();
+    w.start("Context only", 100).unwrap();
+    w.apply(&Event::Usage(json!({"used":123,"size":500})), 101)
+        .unwrap();
+    w.finish(Ok(Outcome::Completed), 102).unwrap();
+    assert!(w.take_usage_record().is_none());
+
+    let mut w = Writer::open(h.profile(), "s1").unwrap();
+    w.start("With usage", 103).unwrap();
+    w.apply(&Event::Usage(json!({"input":10,"output":5})), 104)
+        .unwrap();
+    w.finish(Ok(Outcome::Completed), 105).unwrap();
+    let file = h.profile().join("state/usage.db");
+    fs::write(&file, b"invalid database").unwrap();
+    assert_eq!(
+        w.take_usage_record().unwrap().write(h.profile()),
+        Err("request_failed")
+    );
+    assert_eq!(fs::read(&file).unwrap(), b"invalid database");
+    assert_eq!(h.db_entries("s1").last().unwrap().4["kind"], "turn_end");
+}
+
+#[test]
 fn full_turn_persists_coalesced_entries_permissions_usage_and_replays_via_history() {
     let h = TurnHarness::new();
     let _conn = h.init_threads_db(20);

@@ -4816,7 +4816,13 @@ impl Workbench {
         let bot_handoff_pending = self.composer.bot_handoff.is_pending_for(index);
         let stack = self.queue_stack(index, width, window, cx);
         let session = &self.sessions[index];
-        let context = usage::Tray::for_session(session, self.settings.usage_composer_pills);
+        let plan = usage::plan_for_session(
+            session,
+            (self.live.is_some() && !self.is_remote_workspace())
+                .then(|| self.live_usage.plan_cards()),
+        );
+        let context =
+            usage::Tray::for_session(session, self.settings.usage_composer_pills, plan.as_deref());
         if focused && context.is_none() && self.composer.open_menu == Some(ComposerMenu::Context) {
             self.composer.open_menu = None;
         }

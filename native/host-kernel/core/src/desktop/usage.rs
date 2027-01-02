@@ -13,6 +13,7 @@ mod prefs;
 mod pricing;
 mod profile_meta;
 mod query;
+mod record;
 mod scan;
 mod time_ranges;
 
@@ -34,6 +35,8 @@ use locations::ScanEnv;
 use pricing::{PriceEntry, price_for};
 use profile_meta::default_harness_name;
 pub use query::{Refresh, refresh};
+pub(super) use record::TurnModelUsageState;
+pub use record::UsageRecord;
 use time_ranges::{local_day_bounds_with, local_offset, now_ms};
 
 const SCHEMA_VERSION: i64 = 11;

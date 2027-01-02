@@ -28,6 +28,7 @@ mod thread_media;
 mod tools;
 mod turn_edits;
 mod turns;
+mod usage_db;
 mod webhooks;
 mod workspace;
 use super::super::Request;
@@ -239,6 +240,7 @@ struct Local {
     mcp_workers: usize,
     usage_worker: Option<Sender<services::UsageJob>>,
     usage_pending: usize,
+    usage_db: usage_db::Queue,
     ssh: Ssh,
     ssh_check: Option<remote::Check>,
     hosts: Option<remote::Hosts>,
@@ -336,6 +338,7 @@ impl Local {
             mcp_workers: 0,
             usage_worker: None,
             usage_pending: 0,
+            usage_db: Default::default(),
             ssh: Ssh::default(),
             ssh_check: None,
             hosts: None,
@@ -428,6 +431,17 @@ impl Local {
                     return Ok(vec![]);
                 }
                 let started = match *service {
+                    "usage" if matches!(data["action"].as_str(), Some("sync" | "load")) => {
+                        Some(self.start_usage_query(path, id, *token, service, data))
+                    }
+                    "settings"
+                        if matches!(
+                            data["action"].as_str(),
+                            Some("sync" | "clearRecord" | "reimport")
+                        ) =>
+                    {
+                        Some(self.start_usage_query(path, id, *token, service, data))
+                    }
                     "usage"
                         if data["action"] == "refreshExternalQuotas"
                             || (data["action"] == "limits" && data["refresh"] == true) =>
@@ -656,6 +670,7 @@ enum Next {
     McpLogin(Box<mcp_oauth::Progress>),
     McpWorker(usize, u32, Box<ResultOf<services::McpCompletion>>),
     Usage(usize, u32, ResultOf<usage::Refresh>),
+    UsageData(crate::host::services::Frame),
     Scan(usize, u32, ResultOf<Value>),
     AgentCheck((String, String), ResultOf<Value>),
     Tool(tools::Call),
@@ -1097,6 +1112,17 @@ fn serve_profile(
                         }
                         Next::McpWorker(id, token, result) => {
                             services.finish_mcp_worker(path, id, token, *result, responses)?;
+                            continue;
+                        }
+                        Next::UsageData(frame) => {
+                            services.usage_pending -= 1;
+                            emit(
+                                responses,
+                                Response {
+                                    v: VERSION,
+                                    update: Update::Service(frame),
+                                },
+                            )?;
                             continue;
                         }
                         Next::Usage(id, token, result) => {

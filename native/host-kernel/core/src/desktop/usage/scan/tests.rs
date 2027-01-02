@@ -153,6 +153,93 @@ fn load_cursors(profile: &Path) -> HashMap<String, (String, i64, Option<String>)
     out
 }
 
+#[test]
+fn codex_resumes_rollout_names_and_native_paths_without_replaying_the_prefix() {
+    use super::super::db::{FileCursorInput, UsageStore};
+    use super::codex::scan_codex;
+    use super::stream::sha1_u32_be;
+
+    let id = "11111111-1111-1111-1111-111111111111";
+    let name = format!("rollout-2026-12-30T09-00-00-{id}.jsonl");
+    let now = 1_798_675_200_000;
+    let prefix = b"{}\n";
+    let next = r#"{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":125,"output_tokens":12}}}}"#;
+    let content = format!("{{}}\n{next}\n");
+    for (agent, path_key, compressed) in [
+        ("codex", false, false),
+        ("codex~work", false, true),
+        ("codex~work", true, false),
+    ] {
+        let profile = TempDir::new("codex-resume");
+        let root = profile.path().join("archived_sessions");
+        fs::create_dir_all(&root).unwrap();
+        let file = if compressed {
+            let file = root.join(format!("{name}.zst"));
+            fs::write(
+                &file,
+                zstd::stream::encode_all(content.as_bytes(), 0).unwrap(),
+            )
+            .unwrap();
+            file
+        } else {
+            let file = root.join(&name);
+            fs::write(&file, &content).unwrap();
+            file
+        };
+        let key = if agent == "codex" {
+            name.clone()
+        } else {
+            format!("{agent}:{name}")
+        };
+        let mut store = UsageStore::open(profile.path(), true).unwrap().unwrap();
+        let cursor = FileCursorInput {
+            id: if path_key {
+                file.to_string_lossy().into_owned()
+            } else {
+                key.clone()
+            },
+            agent_id: agent.into(),
+            size: prefix.len() as u64,
+            mtime_ns: 0,
+            offset: prefix.len() as u64,
+            tail: Some(sha1_u32_be(&[prefix])),
+            state: Some(
+                json!({
+                    "v":2, "metaSeen":true, "parent":{"kind":"none"}, "model":"gpt-5.4", "n":1,
+                    "highWater":{"input":100,"cached":0,"cacheWrite":0,"output":10}
+                })
+                .to_string(),
+            ),
+        };
+        store.write_batch(&[], Some(&cursor), None, now).unwrap();
+        let roots = [root.to_string_lossy().into_owned()];
+        if path_key {
+            scan_codex(&mut store, "codex~other", &roots, now).unwrap();
+            assert!(load_usage_rows(profile.path()).is_empty());
+        }
+        assert_eq!(
+            scan_codex(&mut store, agent, &roots, now),
+            Ok((true, false))
+        );
+        let rows = load_usage_rows(profile.path());
+        assert_eq!(rows.len(), 1);
+        let row = &rows[&format!("codex:{id}:2")];
+        assert_eq!(row.agent_id, agent);
+        assert_eq!((row.input, row.output), (25, 2));
+        let saved = store.cursor(&key).unwrap().unwrap();
+        assert_eq!(saved.offset, content.len() as u64);
+        assert_eq!(saved.agent_id, agent);
+        scan_codex(&mut store, agent, &roots, now + 1000).unwrap();
+        let conn = Connection::open(profile.path().join("state/usage.db")).unwrap();
+        let seen: i64 = conn
+            .query_row("SELECT seen_at FROM cursors WHERE id = ?1", [&key], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(seen, now);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Protobuf encoding helpers for synthetic Antigravity tests
 // ---------------------------------------------------------------------------

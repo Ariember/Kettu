@@ -329,6 +329,8 @@ pub(crate) struct UsageStatus {
     pub(crate) found_agents: Vec<String>,
     #[serde(default)]
     pub(crate) log_earliest: Option<i64>,
+    #[serde(default)]
+    pub(crate) has_log_error: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -578,18 +580,7 @@ pub(crate) struct QuotaPrefs {
 #[serde(rename_all = "camelCase")]
 struct LimitsResponse {
     #[serde(default)]
-    limits: Vec<PlanCard>,
-    #[serde(default)]
-    external_quotas: ExternalQuotas,
-    #[serde(default)]
-    quota_prefs: Option<QuotaPrefs>,
-    #[serde(default)]
-    agent_names: BTreeMap<String, String>,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ExternalQuotasResponse {
+    refresh_failed: bool,
     #[serde(default)]
     limits: Vec<PlanCard>,
     #[serde(default)]
@@ -692,6 +683,7 @@ pub(crate) struct InFlight {
     pub(crate) id: usize,
     pub(crate) query: UsageQuery,
     pub(crate) sync: bool,
+    keep_quotas: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -736,6 +728,9 @@ pub(crate) struct State {
     pub(crate) limits_in_flight: Option<(u32, usize)>,
     pub(crate) external_in_flight: Option<(u32, usize)>,
     pub(crate) limits_loaded: bool,
+    pub(crate) limits_failed: bool,
+    pub(crate) external_failed: bool,
+    pending_limit_agents: BTreeSet<String>,
     pub(crate) external_dirty: bool,
     pub(crate) last_expired_refresh: Option<String>,
     pub(crate) status_override: Option<UsageStatus>,
@@ -850,56 +845,41 @@ impl State {
             return false;
         }
 
-        if self.limits_in_flight == Some((token, id)) {
-            self.limits_in_flight = None;
-            if let Ok(value) = result {
-                let provenance = extract_card_provenance(&value);
-                if let Ok(parsed) = serde_json::from_value::<LimitsResponse>(value) {
-                    self.plan_cards = parsed.limits.clone();
-                    self.plan_card_provenance = provenance;
-                    self.plan_agent_names = parsed.agent_names.clone();
-                    self.external_quotas = parsed.external_quotas.clone();
-                    if let Some(prefs) = parsed.quota_prefs {
-                        self.apply_quota_prefs(prefs);
-                    }
-                    self.limits_loaded = true;
-                    self.external_dirty = false;
-                    if let Some(snap) = &mut self.snapshot {
-                        snap.limits = parsed.limits;
-                        snap.external_quotas = parsed.external_quotas;
-                        for (k, v) in parsed.agent_names {
-                            snap.agent_names.insert(k, v);
-                        }
-                    }
-                    return true;
-                }
+        let limits = self.limits_in_flight == Some((token, id));
+        if limits || self.external_in_flight == Some((token, id)) {
+            let failed = if limits {
+                self.limits_in_flight = None;
+                &mut self.limits_failed
+            } else {
+                self.external_in_flight = None;
+                &mut self.external_failed
+            };
+            let Ok(value) = result else {
+                *failed = true;
+                return true;
+            };
+            let provenance = extract_card_provenance(&value);
+            let Ok(parsed) = serde_json::from_value::<LimitsResponse>(value) else {
+                *failed = true;
+                return true;
+            };
+            *failed = parsed.refresh_failed;
+            if let Some(pending) = &mut self.in_flight {
+                pending.keep_quotas = true;
             }
-            return false;
-        }
-
-        if self.external_in_flight == Some((token, id)) {
-            self.external_in_flight = None;
-            if let Ok(value) = result {
-                let provenance = extract_card_provenance(&value);
-                if let Ok(parsed) = serde_json::from_value::<ExternalQuotasResponse>(value) {
-                    self.plan_cards = parsed.limits.clone();
-                    self.plan_card_provenance = provenance;
-                    self.plan_agent_names = parsed.agent_names.clone();
-                    self.external_quotas = parsed.external_quotas.clone();
-                    if let Some(prefs) = parsed.quota_prefs {
-                        self.apply_quota_prefs(prefs);
-                    }
-                    self.limits_loaded = true;
-                    self.external_dirty = false;
-                    if let Some(snap) = &mut self.snapshot {
-                        snap.limits = parsed.limits;
-                        snap.external_quotas = parsed.external_quotas;
-                        for (k, v) in parsed.agent_names {
-                            snap.agent_names.insert(k, v);
-                        }
-                    }
-                    return true;
-                }
+            self.plan_cards = parsed.limits.clone();
+            self.plan_card_provenance = provenance;
+            self.plan_agent_names = parsed.agent_names.clone();
+            self.external_quotas = parsed.external_quotas.clone();
+            if let Some(prefs) = parsed.quota_prefs {
+                self.apply_quota_prefs(prefs);
+            }
+            self.limits_loaded = true;
+            self.external_dirty = false;
+            if let Some(snap) = &mut self.snapshot {
+                snap.limits = parsed.limits;
+                snap.external_quotas = parsed.external_quotas;
+                snap.agent_names.extend(parsed.agent_names);
             }
             return true;
         }
@@ -911,13 +891,14 @@ impl State {
             return false;
         }
         let query = pending.query.clone();
+        let keep_quotas = pending.keep_quotas;
         self.in_flight = None;
 
         match result {
             Ok(value) => {
                 let provenance = extract_card_provenance(&value);
                 match serde_json::from_value::<UsageSnapshot>(value) {
-                    Ok(snapshot) => {
+                    Ok(mut snapshot) => {
                         if let Some(agent_id) = &self.agent_filter
                             && !snapshot.summary.agents.iter().any(|a| a == agent_id)
                         {
@@ -927,16 +908,26 @@ impl State {
                             self.apply_quota_prefs(prefs);
                         }
                         self.status_override = Some(snapshot.status.clone());
-                        self.plan_cards = snapshot.limits.clone();
-                        self.plan_card_provenance = provenance;
-                        self.plan_agent_names = snapshot.agent_names.clone();
-                        self.external_quotas = snapshot.external_quotas.clone();
+                        // History imports and quota probes finish on independent workers.
+                        if keep_quotas {
+                            snapshot.limits = self.plan_cards.clone();
+                            snapshot.external_quotas = self.external_quotas.clone();
+                            snapshot.agent_names.extend(self.plan_agent_names.clone());
+                        } else {
+                            self.plan_cards = snapshot.limits.clone();
+                            self.plan_card_provenance = provenance;
+                            self.plan_agent_names = snapshot.agent_names.clone();
+                            self.external_quotas = snapshot.external_quotas.clone();
+                        }
                         self.limits_loaded = true;
                         self.external_dirty = false;
                         self.snapshot = Some(snapshot);
                         self.loaded_query = Some(query);
                         self.failed_query = None;
-                        self.error = None;
+                        self.error = self
+                            .status()
+                            .is_some_and(|s| s.has_log_error)
+                            .then(|| "log_read_failed".to_owned());
                         true
                     }
                     Err(_) => {
@@ -1023,7 +1014,7 @@ impl Workbench {
         }
     }
 
-    /// Reads plan limits and asks eligible agents to refresh (throttled by the host).
+    /// Reads plan limits and asks eligible agents to refresh.
     pub(crate) fn refresh_live_plan_limits(
         &mut self,
         agent_id: Option<&str>,
@@ -1045,7 +1036,7 @@ impl Workbench {
     }
 
     /// Idempotent on-demand load invoked from the Usage page render path.
-    /// Never runs write operations (`usage.sync`) automatically.
+    /// Only import local logs on entry or after a committed turn, with the setting enabled.
     pub(crate) fn ensure_live_usage_loaded(&mut self, cx: &mut Context<Self>) {
         if self.live.is_none() || !self.services_ready() {
             return;
@@ -1054,7 +1045,6 @@ impl Workbench {
         let dirty = self.live_usage.dirty;
         if let Some(in_flight) = &self.live_usage.in_flight
             && in_flight.query == wanted
-            && !dirty
         {
             return;
         }
@@ -1064,18 +1054,13 @@ impl Workbench {
         {
             return;
         }
-        self.live_usage.dirty = false;
-        self.live_usage.failed_query = None;
-        let id = self.active;
-        let payload = wanted.to_payload(false);
-        if let Some(token) = self.send_service("usage", id, payload, cx) {
-            self.live_usage.in_flight = Some(InFlight {
-                token,
-                id,
-                query: wanted,
-                sync: false,
-            });
-        }
+        let sync = self.native_host()
+            && !self.is_remote_workspace()
+            && self.page == Page::Usage
+            && self.settings.usage_local_scan
+            && dirty
+            && self.live_usage.snapshot.is_some();
+        self.send_usage_query(wanted, sync, cx);
     }
 
     pub(crate) fn request_live_usage(&mut self, sync: bool, cx: &mut Context<Self>) {
@@ -1086,12 +1071,16 @@ impl Workbench {
         if self.live.is_none() || !self.services_ready() {
             return;
         }
-        let wanted = self.live_usage.current_query();
-        self.live_usage.dirty = false;
-        self.live_usage.failed_query = None;
         if !sync {
             self.live_usage.error = None;
         }
+        self.send_usage_query(self.live_usage.current_query(), sync, cx);
+        cx.notify();
+    }
+
+    fn send_usage_query(&mut self, wanted: UsageQuery, sync: bool, cx: &mut Context<Self>) {
+        self.live_usage.dirty = false;
+        self.live_usage.failed_query = None;
         let id = self.active;
         let payload = wanted.to_payload(sync);
         if let Some(token) = self.send_service("usage", id, payload, cx) {
@@ -1100,8 +1089,8 @@ impl Workbench {
                 id,
                 query: wanted,
                 sync,
+                keep_quotas: false,
             });
-            cx.notify();
         }
     }
 
@@ -1199,7 +1188,62 @@ impl Workbench {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let local = self.native_host() && !self.is_remote_workspace();
+        if local && token == 0 && result.is_err() {
+            self.notice(
+                self.theme
+                    .tr("Could not save this turn's usage.", "未能保存本轮用量。"),
+                cx,
+            );
+            return;
+        }
+        // Paint the saved figures first, so an import failure never hides the plan tab.
+        let initial_read = local
+            && self.page == Page::Usage
+            && self.live_usage.snapshot.is_none()
+            && self
+                .live_usage
+                .in_flight
+                .as_ref()
+                .is_some_and(|load| !load.sync && load.id == id && load.token == token);
+        let recorded =
+            local && token == 0 && result.as_ref().is_ok_and(|v| v["event"] == "changed");
+        let agent = if recorded {
+            result
+                .as_ref()
+                .ok()
+                .and_then(|v| v["agentId"].as_str())
+                .map(str::to_owned)
+        } else if local
+            && !self.live_usage.limits_loaded
+            && self.live_usage.limits_in_flight == Some((token, id))
+        {
+            Some(self.sessions[self.active].live.agent_id.clone())
+        } else {
+            None
+        };
         if self.live_usage.apply_response(id, token, result) {
+            if initial_read
+                && self.settings.usage_local_scan
+                && self.live_usage.status().is_some_and(|s| s.from_computer)
+            {
+                self.live_usage.dirty = true;
+            }
+            if recorded {
+                self.refresh_today(cx);
+            }
+            if let Some(agent) = agent
+                && (recorded || self.live_usage.limits_loaded)
+                && matches!(agent.split('~').next(), Some("codex" | "antigravity"))
+            {
+                self.live_usage.pending_limit_agents.insert(agent);
+            }
+            if local
+                && self.live_usage.limits_in_flight.is_none()
+                && let Some(agent) = self.live_usage.pending_limit_agents.pop_first()
+            {
+                self.refresh_live_plan_limits(Some(&agent), cx);
+            }
             if self.page == Page::Usage {
                 if self.live_usage.dirty && self.live_usage.in_flight.is_none() {
                     self.ensure_live_usage_loaded(cx);
@@ -2608,6 +2652,10 @@ pub(crate) fn display_agent_name(agent_id: &str, names: &BTreeMap<String, String
 
 pub(crate) fn usage_error_label(code: &str, t: Theme) -> &'static str {
     match code {
+        "log_read_failed" => t.tr(
+            "Some logs could not be read. Usage may be incomplete.",
+            "部分日志读取失败，用量统计可能不完整。",
+        ),
         "connecting" => t.tr("Connecting to local services…", "正在连接本机服务…"),
         "project_unavailable" | "invalid_path" => t.tr(
             "Selected project is no longer available.",
@@ -2767,6 +2815,31 @@ mod tests {
     }
 
     #[test]
+    fn quota_failures_keep_the_previous_reading_until_a_successful_refresh() {
+        let mut state = State::default();
+        let mut data = sample_snapshot_json();
+        state.limits_in_flight = Some((1, 0));
+        assert!(state.apply_response(0, 1, Ok(data.clone())));
+        state.limits_in_flight = Some((2, 0));
+        assert!(state.apply_response(0, 2, Err("request_failed".into())));
+        assert!(state.limits_failed && !state.is_refreshing_quotas());
+        assert_eq!(state.plan_cards()[0].limits[0].used_percent, Some(22.));
+        state.external_in_flight = Some((3, 0));
+        assert!(state.apply_response(0, 3, Ok(data.clone())));
+        assert!(state.limits_failed);
+        data["refreshFailed"] = json!(true);
+        state.limits_in_flight = Some((4, 0));
+        assert!(state.apply_response(0, 4, Ok(data.clone())));
+        assert!(state.limits_failed);
+        data["refreshFailed"] = json!(false);
+        data["limits"][0]["limits"][0]["usedPercent"] = json!(33.);
+        state.limits_in_flight = Some((5, 0));
+        assert!(state.apply_response(0, 5, Ok(data)));
+        assert!(!state.limits_failed);
+        assert_eq!(state.plan_cards()[0].limits[0].used_percent, Some(33.));
+    }
+
+    #[test]
     fn stale_tokens_and_mismatched_ids_are_dropped() {
         let mut state = State::default();
         let q = state.current_query();
@@ -2775,6 +2848,7 @@ mod tests {
             id: 2,
             query: q.clone(),
             sync: false,
+            keep_quotas: false,
         });
         assert!(!state.apply_response(2, 9, Ok(sample_snapshot_json())));
         assert!(!state.apply_response(1, 10, Ok(sample_snapshot_json())));
@@ -2797,6 +2871,7 @@ mod tests {
             id: 0,
             query: q.clone(),
             sync: false,
+            keep_quotas: false,
         });
         assert!(state.apply_response(0, 1, Ok(sample_snapshot_json())));
 
@@ -2809,6 +2884,7 @@ mod tests {
             id: 0,
             query: q2.clone(),
             sync: false,
+            keep_quotas: false,
         });
         assert!(state.apply_response(0, 2, Err("request_failed".into())));
         assert!(state.snapshot.is_some());
@@ -2826,6 +2902,7 @@ mod tests {
             id: 0,
             query: q,
             sync: false,
+            keep_quotas: false,
         });
         assert!(state.apply_response(0, 1, Ok(sample_snapshot_json())));
 
